@@ -2670,3 +2670,151 @@ for raw in sys.stdin:
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn compact_silences_internal_deltas_and_emits_post_compact_context() {
+    let root = make_temp_env("compact-silent-trace");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+
+    let wal_path = root.join("session.wal.jsonl");
+    let inbox_dir = root.join("inbox");
+    let trace_path = root.join("compact.trace.jsonl");
+    let mock_prov = root.join("mock-compact-prov.py");
+    write_exec(
+        &mock_prov,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    tools = req.get("header", {}).get("tools", [])
+    if not tools:
+        # Internal compaction summarizer emits reasoning + text without trailing newline.
+        print(json.dumps({"type": "reasoning_delta", "text": "INTERNAL_COMPACT_THOUGHT"}), flush=True)
+        print(json.dumps({"type": "text_delta", "text": "Summary line 1\nSummary final line without newline"}), flush=True)
+        print(json.dumps({"type": "usage", "input_tokens": 500, "output_tokens": 40}), flush=True)
+        print(json.dumps({"type": "done", "finish_reason": "stop"}), flush=True)
+    else:
+        print(json.dumps({"type": "reasoning_delta", "text": "USER_TURN_THOUGHT"}), flush=True)
+        print(json.dumps({"type": "text_delta", "text": "USER_REPLY_OK"}), flush=True)
+        print(json.dumps({"type": "usage", "input_tokens": 80, "output_tokens": 12}), flush=True)
+        print(json.dumps({"type": "done", "finish_reason": "stop"}), flush=True)
+"#,
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("compact.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: compact-silent\n---\nTest.\n",
+    );
+
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([
+        "-c",
+        &wal_path.display().to_string(),
+        "--inbox",
+        &inbox_dir.display().to_string(),
+        "--idle-timeout",
+        "2",
+        "--trace-fd",
+        "9",
+        &script.display().to_string(),
+        "hello first turn",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let child = cmd.spawn().expect("spawn inbox worker");
+    drop(trace_file);
+
+    // Wait for first turn cycle_end, then send `Anix-Control: compact` synchronously.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let raw = fs::read_to_string(&trace_path).unwrap_or_default();
+        if raw.contains("\"cycle_end\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for cycle_end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut send_cmd = base_cmd(&home, &work);
+    send_cmd
+        .args([
+            "send",
+            &inbox_dir.display().to_string(),
+            "--control",
+            "compact",
+            "--wait",
+            "--timeout",
+            "10",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let send_out = send_cmd.output().expect("send compact");
+    assert_eq!(
+        send_out.status.code(),
+        Some(0),
+        "compact send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    let out = child.wait_with_output().expect("wait worker");
+    assert_eq!(out.status.code(), Some(0));
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    let events: Vec<anix_proto::trace::TraceEnvelope> = trace_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Internal compaction summary & thought MUST NEVER leak into trace deltas!
+    for ev in &events {
+        if ev.event_type == "text_delta" || ev.event_type == "reasoning_delta" {
+            let txt = ev.fields.get("text").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                !txt.contains("INTERNAL_COMPACT_THOUGHT") && !txt.contains("Summary"),
+                "internal compaction delta leaked to trace: {ev:?}"
+            );
+        }
+    }
+    // Compaction trace event must include updated post-compact `context` watermark.
+    let cmp_ev = events
+        .iter()
+        .find(|e| e.event_type == "compact")
+        .expect("expected compact trace event");
+    let ctx = cmp_ev
+        .fields
+        .get("context")
+        .expect("compact event must emit post-compact context watermark");
+    assert!(ctx.get("tokens").and_then(Value::as_u64).is_some());
+    assert!(ctx.get("max_tokens").and_then(Value::as_u64).is_some());
+
+    let _ = fs::remove_dir_all(&root);
+}

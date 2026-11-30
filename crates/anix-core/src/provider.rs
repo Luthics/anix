@@ -383,6 +383,10 @@ pub enum TextStreamMode {
     /// to `fd 2` on intermediate tool turn / abnormal termination.
     /// Used for `output=reply` + `shell!=none`.
     BufferForReply,
+    /// Suppress stdout/stderr AND `--trace-fd` streaming deltas (`text_delta`, `reasoning_delta`,
+    /// `llm_request_start`, `llm_response`). Used for internal non-user-facing compactor / auto-fold
+    /// calls so internal summaries never leak into user scrollback or corrupt UI streaming state.
+    Silent,
 }
 
 /// Invoke the configured Provider adapter (in `coprocess` or `oneshot` mode) with
@@ -437,16 +441,18 @@ pub fn invoke_provider(
             return Err(ProviderError::Interrupted(code));
         }
 
-        let mut req_fields = Map::new();
-        req_fields.insert("provider".into(), Value::String(provider_cfg.name.clone()));
-        req_fields.insert("model".into(), Value::String(model.to_owned()));
-        req_fields.insert(
-            "mode".into(),
-            Value::String(provider_cfg.mode.as_str().into()),
-        );
-        req_fields.insert("attempt".into(), Value::from(attempt as u64));
-        req_fields.insert("messages".into(), Value::from(stream.messages.len() as u64));
-        tracer.emit_event("llm_request_start", req_fields);
+        if text_stream_mode != TextStreamMode::Silent {
+            let mut req_fields = Map::new();
+            req_fields.insert("provider".into(), Value::String(provider_cfg.name.clone()));
+            req_fields.insert("model".into(), Value::String(model.to_owned()));
+            req_fields.insert(
+                "mode".into(),
+                Value::String(provider_cfg.mode.as_str().into()),
+            );
+            req_fields.insert("attempt".into(), Value::from(attempt as u64));
+            req_fields.insert("messages".into(), Value::from(stream.messages.len() as u64));
+            tracer.emit_event("llm_request_start", req_fields);
+        }
 
         let attempt_result = match provider_cfg.mode {
             ProviderMode::Coprocess => run_coprocess_attempt(
@@ -484,22 +490,24 @@ pub fn invoke_provider(
 
         match attempt_result {
             Ok(result) => {
-                let mut resp_fields = Map::new();
-                resp_fields.insert("provider".into(), Value::String(provider_cfg.name.clone()));
-                resp_fields.insert(
-                    "finish_reason".into(),
-                    Value::String(result.finish_reason.clone()),
-                );
-                resp_fields.insert(
-                    "tool_calls".into(),
-                    Value::from(result.tool_calls.len() as u64),
-                );
-                if let Some(u) = result.usage
-                    && let Ok(val) = serde_json::to_value(u.normalized_5())
-                {
-                    resp_fields.insert("usage".into(), val);
+                if text_stream_mode != TextStreamMode::Silent {
+                    let mut resp_fields = Map::new();
+                    resp_fields.insert("provider".into(), Value::String(provider_cfg.name.clone()));
+                    resp_fields.insert(
+                        "finish_reason".into(),
+                        Value::String(result.finish_reason.clone()),
+                    );
+                    resp_fields.insert(
+                        "tool_calls".into(),
+                        Value::from(result.tool_calls.len() as u64),
+                    );
+                    if let Some(u) = result.usage
+                        && let Ok(val) = serde_json::to_value(u.normalized_5())
+                    {
+                        resp_fields.insert("usage".into(), val);
+                    }
+                    tracer.emit_event("llm_response", resp_fields);
                 }
-                tracer.emit_event("llm_response", resp_fields);
                 return Ok(result);
             }
             Err(fail) => {
@@ -697,14 +705,18 @@ impl TurnAccumulator {
             ProviderEvent::ReasoningDelta { text: delta } => {
                 self.reasoning.push_str(&delta);
                 self.last_delta_ts = Some(posix::timestamp_rfc3339_utc());
-                tracer.emit_delta("reasoning_delta", &delta);
-                self.write_stderr_delta(&delta, stderr_tracker);
+                if self.text_stream_mode != TextStreamMode::Silent {
+                    tracer.emit_delta("reasoning_delta", &delta);
+                    self.write_stderr_delta(&delta, stderr_tracker);
+                }
                 ConsumeOutcome::Activity
             }
             ProviderEvent::TextDelta { text: delta } => {
                 self.text.push_str(&delta);
                 self.last_delta_ts = Some(posix::timestamp_rfc3339_utc());
-                tracer.emit_delta("text_delta", &delta);
+                if self.text_stream_mode != TextStreamMode::Silent {
+                    tracer.emit_delta("text_delta", &delta);
+                }
                 match self.text_stream_mode {
                     TextStreamMode::StderrIfAuto => {
                         self.write_stderr_delta(&delta, stderr_tracker);
@@ -712,7 +724,7 @@ impl TurnAccumulator {
                     TextStreamMode::StdoutDirect => {
                         self.write_stdout_delta(&delta, stderr_tracker);
                     }
-                    TextStreamMode::BufferForReply => {}
+                    TextStreamMode::BufferForReply | TextStreamMode::Silent => {}
                 }
                 ConsumeOutcome::Activity
             }

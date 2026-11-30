@@ -1673,7 +1673,7 @@ fn run_inference_cycle(
                         let _ = out.flush();
                     }
                 }
-                TextStreamMode::StderrIfAuto => {}
+                TextStreamMode::StderrIfAuto | TextStreamMode::Silent => {}
             }
             let delivered_output = match cfg.output {
                 OutputMode::Reply => response.text,

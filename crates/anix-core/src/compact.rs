@@ -12,6 +12,7 @@ use anix_proto::IR_VERSION;
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{HeaderTag, IrHeader, IrMessage, IrMeta, IrStream, StderrMode};
 use anix_proto::provider::TokenUsage;
+use anix_proto::trace::ContextWatermark;
 use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -266,6 +267,14 @@ pub fn run_full_compaction(
     if let Ok(val) = serde_json::to_value(normalized_cumulative) {
         fields.insert("cumulative_usage".into(), val);
     }
+    let post_tokens =
+        estimate_context_tokens(&[system_msg.clone(), summary_msg.clone()], &BTreeMap::new());
+    if let Ok(val) = serde_json::to_value(ContextWatermark {
+        tokens: post_tokens,
+        max_tokens: cfg.max_tokens,
+    }) {
+        fields.insert("context".into(), val);
+    }
     tracer.emit_event("compact", fields);
 
     Ok(CompactionOutcome {
@@ -508,7 +517,7 @@ fn run_builtin_compactor(
         &cfg.paths,
         cfg.stderr,
         false,
-        provider::TextStreamMode::StderrIfAuto,
+        provider::TextStreamMode::Silent,
         signals,
         provider_pool,
         stderr_tracker,
