@@ -12,6 +12,7 @@ use std::io::Write;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anix_proto::TRACE_VERSION;
@@ -27,13 +28,13 @@ enum TraceSink {
     JournalSock(UnixStream),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tracer {
     agent_name: String,
     pid: u32,
     ppid: u32,
     level: TraceLevel,
-    sink: TraceSink,
+    sink: Arc<Mutex<TraceSink>>,
 }
 
 impl Tracer {
@@ -71,7 +72,7 @@ impl Tracer {
                 pid,
                 ppid,
                 level,
-                sink: TraceSink::Fd(file),
+                sink: Arc::new(Mutex::new(TraceSink::Fd(file))),
             };
         }
 
@@ -92,7 +93,7 @@ impl Tracer {
                 pid,
                 ppid,
                 level,
-                sink: TraceSink::JournalSock(stream),
+                sink: Arc::new(Mutex::new(TraceSink::JournalSock(stream))),
             };
         }
 
@@ -101,23 +102,26 @@ impl Tracer {
             pid,
             ppid,
             level: TraceLevel::Events,
-            sink: TraceSink::Disabled,
+            sink: Arc::new(Mutex::new(TraceSink::Disabled)),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        !matches!(self.sink, TraceSink::Disabled)
+        self.sink
+            .lock()
+            .map(|g| !matches!(*g, TraceSink::Disabled))
+            .unwrap_or(false)
     }
 
     pub fn level(&self) -> TraceLevel {
         self.level
     }
 
-    pub fn emit_event(&mut self, event_type: &str, fields: Map<String, Value>) {
+    pub fn emit_event(&self, event_type: &str, fields: Map<String, Value>) {
         self.emit(TraceLevel::Events, event_type, fields);
     }
 
-    pub fn emit_delta(&mut self, event_type: &str, text: &str) {
+    pub fn emit_delta(&self, event_type: &str, text: &str) {
         if self.level < TraceLevel::Deltas {
             return;
         }
@@ -126,16 +130,29 @@ impl Tracer {
         self.emit(TraceLevel::Deltas, event_type, fields);
     }
 
-    pub fn emit_wire(&mut self, event_type: &str, fields: Map<String, Value>) {
-        // Double-guard: never emit `wire` frames to shared `journal.sock`.
-        if self.level < TraceLevel::Wire || matches!(self.sink, TraceSink::JournalSock(_)) {
+    pub fn emit_wire(&self, event_type: &str, fields: Map<String, Value>) {
+        if self.level < TraceLevel::Wire {
+            return;
+        }
+        if self
+            .sink
+            .lock()
+            .map(|g| matches!(*g, TraceSink::JournalSock(_)))
+            .unwrap_or(true)
+        {
             return;
         }
         self.emit(TraceLevel::Wire, event_type, fields);
     }
 
-    fn emit(&mut self, min_level: TraceLevel, event_type: &str, fields: Map<String, Value>) {
-        if matches!(self.sink, TraceSink::Disabled) || self.level < min_level {
+    fn emit(&self, min_level: TraceLevel, event_type: &str, fields: Map<String, Value>) {
+        if self.level < min_level {
+            return;
+        }
+        let Ok(mut guard) = self.sink.lock() else {
+            return;
+        };
+        if matches!(*guard, TraceSink::Disabled) {
             return;
         }
 
@@ -154,7 +171,7 @@ impl Tracer {
         };
         line.push('\n');
 
-        let write_result = match &mut self.sink {
+        let write_result = match &mut *guard {
             TraceSink::Disabled => return,
             TraceSink::Fd(f) => f.write_all(line.as_bytes()).and_then(|_| f.flush()),
             TraceSink::JournalSock(s) => s.write_all(line.as_bytes()),
@@ -168,7 +185,7 @@ impl Tracer {
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::NotConnected
             ) {
-                self.sink = TraceSink::Disabled;
+                *guard = TraceSink::Disabled;
             }
         }
     }

@@ -231,6 +231,8 @@ pub struct RawProviderConfig {
     pub api_key_env: Option<String>,
     pub timeout_sec: Option<u64>,
     pub params: Option<toml::Table>,
+    /// Optional catalog of model IDs surfaced by Layer 3 pickers (e.g. `anix-agent /model`).
+    pub models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -295,6 +297,8 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     pub timeout_sec: u64,
     pub params: BTreeMap<String, serde_json::Value>,
+    /// Static model IDs declared on `[providers.<name>].models` (for providers without `/models`).
+    pub static_models: Vec<String>,
 }
 
 impl std::fmt::Debug for ProviderConfig {
@@ -308,6 +312,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("api_key_env", &self.api_key_env)
             .field("timeout_sec", &self.timeout_sec)
             .field("params", &self.params)
+            .field("static_models", &self.static_models)
             .finish()
     }
 }
@@ -404,10 +409,10 @@ impl ResolvedConfig {
         let mut providers = default_providers();
         merge_providers(&mut providers, &file_cfg.providers)?;
 
-        // 2. Compact config
-        let compact = parse_compact(&file_cfg.compact, &paths.home_dir)?;
+        // 2. Compact config (supports `provider/model` in `[compact].model`)
+        let compact = parse_compact(&file_cfg.compact, &providers, &paths.home_dir)?;
 
-        // 3. Scalar fields following exact 4-layer precedence
+        // 3. Scalar fields following exact 4-layer precedence (CLI=4 > Env=3 > Frontmatter=2 > Config=1).
         let fm = &script.frontmatter;
         let name = fm
             .name
@@ -415,32 +420,24 @@ impl ResolvedConfig {
             .unwrap_or_else(|| script.default_name.clone());
         validate_agent_name(&name).map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
-        let provider = cli
+        let explicit_provider: Option<(u8, String)> = cli
             .provider
             .clone()
-            .or_else(|| env_non_empty("ANIX_PROVIDER"))
-            .or_else(|| fm.provider.clone())
-            .or_else(|| file_cfg.defaults.provider.clone())
-            .unwrap_or_else(|| DEFAULT_PROVIDER.to_owned());
+            .map(|p| (4, p))
+            .or_else(|| env_non_empty("ANIX_PROVIDER").map(|p| (3, p)))
+            .or_else(|| fm.provider.clone().map(|p| (2, p)))
+            .or_else(|| file_cfg.defaults.provider.clone().map(|p| (1, p)));
 
-        if !providers.contains_key(&provider) {
-            return Err(ConfigError::Invalid(format!(
-                "provider `{provider}` is not defined in [providers.{provider}]"
-            )));
-        }
-
-        let model = cli
+        let raw_model: Option<(u8, String)> = cli
             .model
             .clone()
-            .or_else(|| env_non_empty("ANIX_MODEL"))
-            .or_else(|| fm.model.clone())
-            .or_else(|| file_cfg.defaults.model.clone())
-            .unwrap_or_default();
-        if model.trim().is_empty() {
-            return Err(ConfigError::Invalid(
-                "model must be configured via CLI, ANIX_MODEL, frontmatter, or config.toml".into(),
-            ));
-        }
+            .map(|m| (4, m))
+            .or_else(|| env_non_empty("ANIX_MODEL").map(|m| (3, m)))
+            .or_else(|| fm.model.clone().map(|m| (2, m)))
+            .or_else(|| file_cfg.defaults.model.clone().map(|m| (1, m)));
+
+        let (provider, model) =
+            resolve_provider_and_model(explicit_provider, raw_model, &providers)?;
 
         let shell = cli
             .shell
@@ -599,27 +596,17 @@ impl ResolvedConfig {
 
         let context = context_raw.map(|raw| paths.resolve_user_path(&raw));
 
-        let leaf = match cli.leaf {
-            Some(v) => Some(v),
-            None => match env_non_empty("ANIX_LEAF") {
-                Some(raw) => Some(raw.trim().parse::<u64>().map_err(|_| {
-                    ConfigError::Invalid(format!(
-                        "invalid ANIX_LEAF `{raw}` (expected positive integer >= 1)"
-                    ))
-                })?),
-                None => None,
-            },
-        };
+        // HARD RULE: `ANIX_LEAF` is a read-only introspection variable exported to child shells for
+        // `anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF"`; `anix` MUST NEVER read `ANIX_LEAF` as its
+        // own `--leaf` selector (otherwise every child sub-agent inherits parent's leaf ID and fails).
+        let leaf = cli.leaf;
         if let Some(leaf_id) = leaf {
             if leaf_id == 0 {
-                return Err(ConfigError::Invalid(
-                    "--leaf / ANIX_LEAF must be >= 1".into(),
-                ));
+                return Err(ConfigError::Invalid("--leaf must be >= 1".into()));
             }
             if context.is_none() {
                 return Err(ConfigError::Invalid(
-                    "--leaf / ANIX_LEAF requires a persistent WAL context file (-c / --context)"
-                        .into(),
+                    "--leaf requires a persistent WAL context file (-c / --context)".into(),
                 ));
             }
         }
@@ -741,6 +728,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             api_key_env: "OPENAI_API_KEY".into(),
             timeout_sec: DEFAULT_PROVIDER_TIMEOUT_SEC,
             params: BTreeMap::new(),
+            static_models: Vec::new(),
         },
     );
     map
@@ -762,6 +750,7 @@ pub(crate) fn merge_providers(
                 api_key_env: String::new(),
                 timeout_sec: DEFAULT_PROVIDER_TIMEOUT_SEC,
                 params: BTreeMap::new(),
+                static_models: Vec::new(),
             });
         if let Some(ref bin) = raw.bin {
             entry.bin = bin.clone();
@@ -793,6 +782,16 @@ pub(crate) fn merge_providers(
             for (k, v) in map {
                 entry.params.insert(k, v);
             }
+        }
+        if let Some(ref models) = raw.models {
+            let mut dedup = Vec::new();
+            for m in models {
+                let t = m.trim();
+                if !t.is_empty() && !dedup.iter().any(|x: &String| x == t) {
+                    dedup.push(t.to_owned());
+                }
+            }
+            entry.static_models = dedup;
         }
     }
     Ok(())
@@ -865,15 +864,81 @@ fn parse_cli_param(raw: &str) -> Result<(String, serde_json::Value), ConfigError
     Ok((key.to_owned(), value))
 }
 
-fn parse_compact(raw: &RawCompactConfig, home_dir: &Path) -> Result<CompactConfig, ConfigError> {
+/// Resolve effective `(provider, model)` with full support for canonical `provider/model` syntax
+/// across CLI `--model`, `ANIX_MODEL`, `*.agent` frontmatter, and `config.toml` `[defaults]`,
+/// while preserving embedded slashes in provider-native model IDs (e.g. `openrouter` +
+/// `anthropic/claude-opus-4-6`).
+fn resolve_provider_and_model(
+    explicit_provider: Option<(u8, String)>,
+    raw_model: Option<(u8, String)>,
+    providers: &BTreeMap<String, ProviderConfig>,
+) -> Result<(String, String), ConfigError> {
+    let Some((model_rank, raw_m)) = raw_model else {
+        return Err(ConfigError::Invalid(
+            "model must be configured via CLI, ANIX_MODEL, frontmatter, or config.toml".into(),
+        ));
+    };
+    let trimmed_m = raw_m.trim();
+    if trimmed_m.is_empty() {
+        return Err(ConfigError::Invalid(
+            "model must be configured via CLI, ANIX_MODEL, frontmatter, or config.toml".into(),
+        ));
+    }
+
+    let (provider, model) = if let Some((head, tail)) = trimmed_m.split_once('/')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && providers.contains_key(head)
+    {
+        match explicit_provider {
+            None => (head.to_owned(), tail.to_owned()),
+            Some((_, ref ep)) if ep == head => (ep.clone(), tail.to_owned()),
+            Some((prov_rank, _)) if model_rank > prov_rank => (head.to_owned(), tail.to_owned()),
+            Some((_, ep)) => (ep, trimmed_m.to_owned()),
+        }
+    } else {
+        let prov = explicit_provider
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| DEFAULT_PROVIDER.to_owned());
+        (prov, trimmed_m.to_owned())
+    };
+
+    if !providers.contains_key(&provider) {
+        return Err(ConfigError::Invalid(format!(
+            "provider `{provider}` is not defined in [providers.{provider}]"
+        )));
+    }
+    Ok((provider, model))
+}
+
+fn parse_compact(
+    raw: &RawCompactConfig,
+    providers: &BTreeMap<String, ProviderConfig>,
+    home_dir: &Path,
+) -> Result<CompactConfig, ConfigError> {
     if raw.prompt.is_some() && raw.prompt_file.is_some() {
         return Err(ConfigError::Invalid(
             "[compact].prompt and [compact].prompt_file are mutually exclusive".into(),
         ));
     }
+    let mut provider = raw.provider.clone();
+    let mut model = raw.model.clone();
+    if let Some(ref m) = raw.model
+        && let Some((head, tail)) = m.trim().split_once('/')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && providers.contains_key(head)
+    {
+        if provider.is_none() {
+            provider = Some(head.to_owned());
+            model = Some(tail.to_owned());
+        } else if provider.as_deref() == Some(head) {
+            model = Some(tail.to_owned());
+        }
+    }
     Ok(CompactConfig {
-        provider: raw.provider.clone(),
-        model: raw.model.clone(),
+        provider,
+        model,
         prompt: raw.prompt.clone(),
         prompt_file: raw
             .prompt_file
@@ -1027,4 +1092,109 @@ pub fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {
         return home_dir.join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_config_accepts_optional_models_catalog() {
+        let raw: RawConfigFile = toml::from_str(
+            r#"
+[defaults]
+provider = "deepseek"
+model = "deepseek-v4.1"
+
+[providers.deepseek]
+bin = "anix-provider-openai-compat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+models = ["deepseek-v4.1", "deepseek-r1"]
+
+[providers.claude]
+bin = "anix-provider-anthropic"
+models = ["claude-sonnet-4-6", "claude-opus-4-6"]
+"#,
+        )
+        .expect("parse multi-provider config with models");
+        assert_eq!(
+            raw.providers["deepseek"].models.as_deref(),
+            Some(&["deepseek-v4.1".to_owned(), "deepseek-r1".to_owned()][..])
+        );
+        assert_eq!(
+            raw.providers["claude"].models.as_deref(),
+            Some(&["claude-sonnet-4-6".to_owned(), "claude-opus-4-6".to_owned()][..])
+        );
+
+        let mut providers = default_providers();
+        merge_providers(&mut providers, &raw.providers).unwrap();
+        providers.insert(
+            "openrouter".into(),
+            ProviderConfig {
+                name: "openrouter".into(),
+                bin: "anix-provider-openai-compat".into(),
+                mode: ProviderMode::Coprocess,
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key: None,
+                api_key_env: "OPENROUTER_API_KEY".into(),
+                timeout_sec: 120,
+                params: BTreeMap::new(),
+                static_models: Vec::new(),
+            },
+        );
+
+        // 1. Canonical `provider/model` without explicit `provider`
+        assert_eq!(
+            resolve_provider_and_model(
+                None,
+                Some((1, "deepseek/deepseek-v4.1".into())),
+                &providers
+            )
+            .unwrap(),
+            ("deepseek".into(), "deepseek-v4.1".into())
+        );
+
+        // 2. Higher-layer CLI `--model claude/claude-opus-4-6` overrides lower-layer default provider
+        assert_eq!(
+            resolve_provider_and_model(
+                Some((1, "deepseek".into())),
+                Some((4, "claude/claude-opus-4-6".into())),
+                &providers
+            )
+            .unwrap(),
+            ("claude".into(), "claude-opus-4-6".into())
+        );
+
+        // 3. Same-layer `--provider openrouter --model anthropic/claude-opus-4-6` preserves embedded slash
+        assert_eq!(
+            resolve_provider_and_model(
+                Some((4, "openrouter".into())),
+                Some((4, "anthropic/claude-opus-4-6".into())),
+                &providers
+            )
+            .unwrap(),
+            ("openrouter".into(), "anthropic/claude-opus-4-6".into())
+        );
+
+        // 4. `openrouter/anthropic/claude-opus-4-6` cleanly splits only the first `/`
+        assert_eq!(
+            resolve_provider_and_model(
+                Some((1, "deepseek".into())),
+                Some((4, "openrouter/anthropic/claude-opus-4-6".into())),
+                &providers
+            )
+            .unwrap(),
+            ("openrouter".into(), "anthropic/claude-opus-4-6".into())
+        );
+
+        // 5. `[compact] model = "deepseek/deepseek-chat"` auto-sets compact provider & model
+        let compact_raw = RawCompactConfig {
+            model: Some("deepseek/deepseek-chat".into()),
+            ..Default::default()
+        };
+        let compact = parse_compact(&compact_raw, &providers, Path::new("/tmp")).unwrap();
+        assert_eq!(compact.provider.as_deref(), Some("deepseek"));
+        assert_eq!(compact.model.as_deref(), Some("deepseek-chat"));
+    }
 }

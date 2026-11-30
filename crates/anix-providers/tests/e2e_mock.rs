@@ -321,6 +321,7 @@ fn busybox_symlink_openai_compat_end_to_end_and_unauthenticated_local() {
         cached_tokens: Some(30),
         cache_write_tokens: None,
         reasoning_tokens: None,
+        cost: None,
     }));
 }
 
@@ -381,6 +382,7 @@ fn busybox_symlink_anthropic_end_to_end_with_inclusive_usage_and_headers() {
                 cached_tokens: Some(900),
                 cache_write_tokens: Some(50),
                 reasoning_tokens: None,
+                cost: None,
             },
             ProviderEvent::Done {
                 finish_reason: "stop".into()
@@ -964,4 +966,190 @@ fn openai_responses_round_trips_codex_turn_state_via_opaque() {
             .map(String::as_str),
         Some("opaque-turn-token-v1")
     );
+}
+
+fn run_bin_with_timeout(
+    exe: &Path,
+    extra_args: &[&str],
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    timeout_sec: u64,
+    stdin_payload: &str,
+) -> (i32, Vec<ProviderEvent>, String) {
+    let mut child = Command::new(exe)
+        .args(extra_args)
+        .env("ANIX_PROVIDER_BASE_URL", base_url)
+        .env("ANIX_PROVIDER_API_KEY", api_key)
+        .env("ANIX_PROVIDER_TIMEOUT_SEC", timeout_sec.to_string())
+        .env("ANIX_MODEL", model)
+        .env("ANIX_PROVIDER_MODE", "oneshot")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn anix-provider");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_payload.as_bytes())
+            .expect("write stdin");
+    }
+
+    let out = child.wait_with_output().expect("wait anix-provider");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let events: Vec<ProviderEvent> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad event ({e}): {l}")))
+        .collect();
+    (out.status.code().unwrap_or(-1), events, stderr)
+}
+
+#[test]
+fn streaming_response_exceeding_timeout_sec_succeeds_and_emits_heartbeats() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read header");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes).expect("read body");
+
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write headers");
+        let _ = stream.flush();
+
+        // Stream 6 frames spaced 350ms apart (~2.1s total > timeout_sec=1s), including
+        // buffered function_call_arguments.delta chunks that rely on throttled heartbeats.
+        let frames = [
+            "event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking...\"}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"cmd\\\": \"}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"echo ok\\\"\"}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"}\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\": \\\"echo ok\\\"}\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}}\n\n",
+        ];
+        for frame in frames {
+            thread::sleep(Duration::from_millis(350));
+            stream.write_all(frame.as_bytes()).expect("write frame");
+            let _ = stream.flush();
+        }
+    });
+
+    let (code, events, stderr) = run_bin_with_timeout(
+        &provider_bin(),
+        &["openai-responses"],
+        &format!("http://{addr}/v1"),
+        "sk-stream",
+        "qwen38-oa",
+        1,
+        &sample_ir_jsonl(),
+    );
+    handle.join().expect("server");
+
+    assert_eq!(code, 0, "stderr={stderr}, events={events:?}");
+    assert!(
+        events.contains(&ProviderEvent::Heartbeat),
+        "expected throttled Heartbeat during slow argument stream, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::ToolCall { id, name, .. } if id == "call_1" && name == "shell"
+        )),
+        "expected completed ToolCall, got {events:?}"
+    );
+    assert!(
+        events.contains(&ProviderEvent::Done {
+            finish_reason: "tool_calls".into()
+        }),
+        "expected Done(tool_calls), got {events:?}"
+    );
+}
+
+#[test]
+fn stalled_sse_stream_times_out_with_non_retryable_124() {
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read header");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes).expect("read body");
+
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+              event: response.reasoning_text.delta\n\
+              data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"partial\"}\n\n",
+        );
+        let _ = stream.flush();
+        // Stall silently beyond timeout_sec=1s.
+        thread::sleep(Duration::from_secs(3));
+    });
+
+    let started = Instant::now();
+    let (code, events, stderr) = run_bin_with_timeout(
+        &provider_bin(),
+        &["openai-responses"],
+        &format!("http://{addr}/v1"),
+        "sk-stall",
+        "qwen38-oa",
+        1,
+        &sample_ir_jsonl(),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(code, 124, "stderr={stderr}, events={events:?}");
+    assert!(
+        elapsed < Duration::from_millis(2600),
+        "expected per-read idle timeout around 1s, took {elapsed:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::Error { code, retryable: false, .. } if code == "timeout"
+        )),
+        "expected non-retryable timeout error event, got {events:?}"
+    );
+    handle.join().expect("server");
 }

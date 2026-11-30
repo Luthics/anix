@@ -1974,6 +1974,7 @@ mod tests {
                         cached_tokens: None,
                         cache_write_tokens: None,
                         reasoning_tokens: Some(20),
+                        cost: None,
                     }),
                 )
                 .unwrap();
@@ -2006,6 +2007,7 @@ mod tests {
                         cached_tokens: None,
                         cache_write_tokens: None,
                         reasoning_tokens: None,
+                        cost: None,
                     }),
                 )
                 .unwrap();
@@ -2098,6 +2100,7 @@ mod tests {
                     cached_tokens: Some(0),
                     cache_write_tokens: Some(0),
                     reasoning_tokens: Some(0),
+                    cost: None,
                 }),
             )
             .unwrap();

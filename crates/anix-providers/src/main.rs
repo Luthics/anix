@@ -33,8 +33,10 @@ fn main() -> StdExitCode {
             return ExitCode::Success.into();
         }
         Ok(Invocation::Help) => {
-            println!("Usage: anix-provider [<dialect> | --dialect <dialect>] [--version]");
-            println!("       anix-provider-<dialect> [--version]");
+            println!(
+                "Usage: anix-provider [<dialect> | --dialect <dialect>] [--list-models] [--version]"
+            );
+            println!("       anix-provider-<dialect> [--list-models] [--version]");
             println!();
             println!(
                 "Modes (via ANIX_PROVIDER_MODE=coprocess|oneshot, or auto-detected from stdin):"
@@ -45,12 +47,36 @@ fn main() -> StdExitCode {
             println!(
                 "  oneshot            Single Canonical IR v1 JSONL stream terminated by EOF (v1.0 compat)"
             );
+            println!(
+                "  --list-models      Query upstream `/models` endpoint and print standardized JSON"
+            );
             println!();
             println!("Built-in dialects:");
             for d in Dialect::ALL {
                 println!("  {:18} (symlink: {})", d.name(), d.bin_name());
             }
             return ExitCode::Success.into();
+        }
+        Ok(Invocation::ListModels(d)) => {
+            let tag = d.bin_name();
+            let env = match ProviderEnv::from_env_for_mode(d, ProviderMode::Coprocess) {
+                Ok(e) => e,
+                Err((exit, _, message)) => {
+                    eprintln!("{tag}: {message}");
+                    return exit.into();
+                }
+            };
+            return match d.list_models(&env) {
+                Ok(models) => {
+                    let payload = serde_json::json!({ "models": models });
+                    println!("{payload}");
+                    ExitCode::Success.into()
+                }
+                Err(err) => {
+                    eprintln!("{tag}: {err}");
+                    ExitCode::RuntimeError.into()
+                }
+            };
         }
         Ok(Invocation::Run(d)) => d,
         Err(message) => {

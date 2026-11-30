@@ -85,7 +85,8 @@ fn main() -> StdExitCode {
         CtlFrame::Media { .. }
         | CtlFrame::Hold { .. }
         | CtlFrame::Release { .. }
-        | CtlFrame::Plan { .. } => {}
+        | CtlFrame::Plan { .. }
+        | CtlFrame::Subagent { .. } => {}
     }
 
     ExitCode::Success.into()

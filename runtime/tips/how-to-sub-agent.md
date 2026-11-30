@@ -1,44 +1,41 @@
-# How to Orchestrate Sub-Agents via POSIX Pipes, Maildir & `anix fork`
+# How to Launch & Orchestrate Sub-Agents (`asub`, Pipes, Maildir & `anix fork`)
 
-Invoke child `*.agent` scripts directly as ordinary POSIX executables using `-q` (`--stderr explicit`) so `fd 1` returns pure machine-consumable output.
+Use the built-in `asub` CLI (already on `$PATH`) for clean, single-command sub-agents. `asub` automatically inherits your active agent script (`$ANIX_AGENT`), config, `provider/model`, and approval policy, streams live status to the TUI, and returns clean output on `stdout`.
 
-By default (`output: reply`), a child agent's final reply goes directly to `fd 1` (`stdout`) — pure-text filters with `shell: none` stream in real time with zero shell overhead. Pass `-o explicit` when a sub-agent must write binary or large files directly to `$ANIX_OUT`, or `-o none` for silent side-effect-only agents.
+## Quick Recipes (`asub`)
 
-## Patterns
-- **Single sub-agent (clean stdout capture)**:
+- **Fresh one-shot sub-agent (no context bloat — best for independent tasks)**:
   ```sh
-  result=$(./reviewer.agent -q 4< diff.patch -- "Return JSON findings")
+  asub "Check the current date and git status, return a 2-line summary"
   ```
-- **Pipeline composition**:
+- **Context-inheriting sub-agent (`--fork` auto-forks `$ANIX_WAL` @ `$ANIX_LEAF` and cleans up)**:
   ```sh
-  git diff HEAD~1 | ./reviewer.agent -q | ./translator.agent -q > review_en.md
+  asub --fork "Based on our discussion, audit src/config.rs for edge cases"
   ```
-- **Self-fork parallel exploration (inherit your current session context with zero WAL lock contention)**:
-  `anix` exposes three read-only introspection variables to your shell: `$ANIX_WAL` (active WAL path), `$ANIX_LEAF` (latest closed, fork-safe node ID before your current tool call), and `$ANIX_AGENT` (your current `*.agent` script path):
+- **Parallel sub-agents (standard POSIX `&` + `wait`)**:
   ```sh
-  anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF" -o /tmp/branch_a.wal.jsonl
-  anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF" -o /tmp/branch_b.wal.jsonl
-  "$ANIX_AGENT" -q -c /tmp/branch_a.wal.jsonl "Explore approach A" > /tmp/a.out & p1=$!
-  "$ANIX_AGENT" -q -c /tmp/branch_b.wal.jsonl "Explore approach B" > /tmp/b.out & p2=$!
+  asub "Audit crates/anix-core/" > /tmp/a.out & p1=$!
+  asub "Audit crates/anix-providers/" > /tmp/b.out & p2=$!
   wait "$p1" "$p2"
+  cat /tmp/a.out /tmp/b.out
   ```
-  Or asynchronously notify your persistent `--inbox` when a forked branch finishes:
+- **Async background sub-agent (returns immediately; wakes your `$ANIX_INBOX` when done)**:
   ```sh
-  anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF" -o /tmp/audit.wal.jsonl
-  "$ANIX_AGENT" -q -c /tmp/audit.wal.jsonl --notify "$ANIX_INBOX" --notify-id "audit-1" \
-    "Audit auth/ and summarize findings" >/tmp/audit.out 2>&1 &
+  asub --async --fork "Run the full test suite and summarize any failures"
   ```
-- **Persistent worker RPC via `anix send --wait`**:
+- **Override agent, model, working directory, or pure-text mode**:
   ```sh
-  reply=$(anix send /tmp/worker-inbox --wait --timeout 60 "Run tests and report failures")
-  ```
-- **Async specialized child callback into parent `--inbox`**:
-  ```sh
-  ./audit.agent -q --notify "$ANIX_INBOX" --notify-id "audit-1" "Audit auth/" >/tmp/audit.out 2>&1 &
+  asub -a reviewer -m ds/deepseek-chat "Review git diff HEAD~1"
+  git diff HEAD~1 | asub --shell none "Summarize these changes in 3 bullets"
   ```
 
-## Pitfalls
-- `anix` clears all inherited `ANIX_*` env vars before spawning child shells (preserving only `ANIX_LOG`/`ANIX_TRACE_LEVEL` and actively injecting `$ANIX_INBOX`, `$ANIX_WAL`, `$ANIX_LEAF`, and `$ANIX_AGENT`). Child `anix` processes **never** read those variables implicitly as their own CLI/config flags — pass `-c` / `--notify` explicitly.
-- Always pass `--leaf "$ANIX_LEAF"` (not raw EOF) when forking your own active WAL mid-turn so the child starts from a cleanly closed turn.
-- Pass `-c <separate.ctx.jsonl>` (or fork via `anix fork`) when children need independent multi-turn state.
-- Attach `--trace-fd=3 3> /tmp/child.trace.jsonl` when debugging nested runs; `ppid` in the trace envelope links parent and child automatically.
+## Advanced Low-Level Primitives
+
+For custom scripts, pipelines, or persistent worker daemons you can invoke `*.agent` executables and `anix` directly:
+- **Direct pipeline**: `git diff HEAD~1 | ./reviewer.agent -q | ./translator.agent -q > review_en.md`
+- **Manual Tree WAL fork**: `anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF" -o /tmp/branch.wal.jsonl` then `"$ANIX_AGENT" -q -c /tmp/branch.wal.jsonl "Explore approach A"`
+- **Persistent worker RPC**: `reply=$(anix send /tmp/worker-inbox --wait --timeout 60 "Run tests")`
+
+## Notes
+- Introspection variables (`$ANIX_INBOX`, `$ANIX_WAL`, `$ANIX_LEAF`, `$ANIX_AGENT`, `$ANIX_SELF_CONFIG`, `$ANIX_SELF_MODEL`, `$ANIX_SELF_SHELL`) are **read-only** — child `anix` processes never read them implicitly as CLI flags.
+- Attach `--trace-fd=3 3> /tmp/child.trace.jsonl` when debugging nested runs; `ppid` links parent and child automatically.

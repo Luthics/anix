@@ -7,7 +7,7 @@
 #   gh api repos/Luthics/anix/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 #
 # Environment overrides:
-#   ANIX_VERSION=v0.0.8           Pin a specific release tag (default: latest release)
+#   ANIX_VERSION=v0.0.10          Pin a specific release tag (default: latest release)
 #   ANIX_PREFIX=$HOME/.local      Install prefix (default: ~/.local)
 #   ANIX_REPO=Luthics/anix
 #   GITHUB_TOKEN / GH_TOKEN       Optional GitHub token (needed if repo is private and `gh` is absent)
@@ -119,7 +119,7 @@ resolve_latest_version() {
       v*) printf '%s' "$tag"; return 0 ;;
     esac
   fi
-  printf '%s' "v0.0.8"
+  printf '%s' "v0.0.10"
 }
 
 download_release_assets() {
@@ -259,6 +259,9 @@ install -m 0755 "${STAGE}/libexec/anix/tools/aclr" "${PREFIX}/libexec/anix/tools
 if [ -f "${STAGE}/libexec/anix/tools/aplan" ]; then
   install -m 0755 "${STAGE}/libexec/anix/tools/aplan" "${PREFIX}/libexec/anix/tools/aplan"
 fi
+if [ -f "${STAGE}/libexec/anix/tools/asub" ]; then
+  install -m 0755 "${STAGE}/libexec/anix/tools/asub" "${PREFIX}/libexec/anix/tools/asub"
+fi
 
 mkdir -p "${CONFIG_DIR}" "${AGENTS_DIR}" "${CONFIG_DIR}/hooks/pre-context.d"
 chmod 0755 "${CONFIG_DIR}/hooks" "${CONFIG_DIR}/hooks/pre-context.d"
@@ -327,7 +330,7 @@ fi
 say ""
 say "Installed Anix successfully:"
 say "  $("${PREFIX}/bin/anix" --version)"
-say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider{,-openai-responses,-openai-compat,-anthropic},tools/{aview,aclr,aplan}}"
+say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider{,-openai-responses,-openai-compat,-anthropic},tools/{aview,aclr,aplan,asub}}"
 say "  Hooks:    ${CONFIG_DIR}/hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}"
 say "  Config:   ${CONFIG_DIR}/config.toml"
 say "  Agents:   ${AGENTS_DIR}/bash.agent"

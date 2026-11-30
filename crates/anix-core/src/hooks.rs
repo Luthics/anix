@@ -1,19 +1,25 @@
-//! Built-in `00-posix-runtime` contract hook and `pre-context.d/` external hook runner
-//! protected by POSIX `StrictModes` (RFC §§4.4, 7.2 & 8.3).
+//! Built-in `00-posix-runtime` contract hook and optional `pre-context.d/`, `pre-tool.d/`,
+//! and `post-tool.d/` external hook runners protected by POSIX `StrictModes` (RFC §§4.4, 7.2 & 8.3).
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{IrMessage, IrStream, OutputMode, StderrMode};
+use serde_json::json;
 use thiserror::Error;
 
 use crate::platform::posix;
 use crate::strict_modes::{self, StrictModeError};
+
+const DEFAULT_TOOL_HOOK_TIMEOUT_SEC: u64 = 10;
+const POST_TOOL_OUTPUT_STDIN_CAP: usize = 32 * 1024;
 
 #[derive(Debug, Error)]
 pub enum HookError {
@@ -294,4 +300,368 @@ fn run_external_hook(
     }
 
     Ok(stdout)
+}
+
+/// Metadata passed to optional `hooks/pre-tool.d/` executable hooks before shell execution.
+#[derive(Debug, Clone, Copy)]
+pub struct PreToolHookCtx<'a> {
+    pub tool_name: &'a str,
+    pub cmd: &'a str,
+    pub cwd: &'a Path,
+    pub turn_id: u64,
+    pub model: &'a str,
+    pub provider: &'a str,
+    pub session_id: &'a str,
+    pub wal_path: Option<&'a Path>,
+}
+
+/// Decision returned by `hooks/pre-tool.d/` pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreToolOutcome {
+    /// Proceed with shell execution using `cmd` (potentially rewritten by a hook's stdout).
+    Allow { cmd: String },
+    /// Soft deny (exit `126`): return `reason` as a tool error to the model without aborting `anix`.
+    Deny { reason: String },
+    /// Fail-Closed abort (exit `75`, other non-zero, or timeout): halt turn with `EX_TEMPFAIL`.
+    Abort { reason: String },
+}
+
+/// Metadata passed to optional `hooks/post-tool.d/` executable hooks after shell execution.
+#[derive(Debug, Clone, Copy)]
+pub struct PostToolHookCtx<'a> {
+    pub tool_name: &'a str,
+    pub cmd: &'a str,
+    pub exit_code: i32,
+    pub output: &'a str,
+    pub cwd: &'a Path,
+    pub turn_id: u64,
+    pub model: &'a str,
+    pub provider: &'a str,
+    pub session_id: &'a str,
+    pub wal_path: Option<&'a Path>,
+}
+
+/// Collected Fail-Open feedback and warnings from `hooks/post-tool.d/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostToolOutcome {
+    pub feedback: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// Execute optional `hooks/pre-tool.d/` hooks in ASCII lexical order.
+///
+/// Zero forks / zero overhead when `pre-tool.d/` does not exist or has no active hooks.
+pub fn run_pre_tool(
+    hooks_dir: &Path,
+    ctx: &PreToolHookCtx<'_>,
+) -> Result<PreToolOutcome, HookError> {
+    let dir = hooks_dir.join("pre-tool.d");
+    let entries = collect_executable_hooks(&dir);
+    if entries.is_empty() {
+        return Ok(PreToolOutcome::Allow {
+            cmd: ctx.cmd.to_owned(),
+        });
+    }
+    strict_modes::verify_dir(&dir)?;
+
+    let timeout = resolve_tool_hook_timeout();
+    let mut cur_cmd = ctx.cmd.to_owned();
+    let turn_str = ctx.turn_id.to_string();
+    let cwd_str = ctx.cwd.display().to_string();
+    let wal_str = ctx.wal_path.map(|p| p.display().to_string());
+
+    for (name, path) in entries {
+        strict_modes::verify_file(&path)?;
+        let payload = json!({
+            "event": "pre_tool",
+            "tool": ctx.tool_name,
+            "cmd": cur_cmd,
+            "cwd": cwd_str,
+            "turn_id": ctx.turn_id,
+            "model": ctx.model,
+            "provider": ctx.provider,
+            "session_id": ctx.session_id,
+        });
+        let stdin_line = format!("{payload}\n");
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("ANIX_HOOK_EVENT", "pre_tool"),
+            ("ANIX_TOOL_NAME", ctx.tool_name),
+            ("ANIX_TOOL_CMD", &cur_cmd),
+            ("ANIX_TURN_ID", &turn_str),
+            ("ANIX_MODEL", ctx.model),
+            ("ANIX_PROVIDER", ctx.provider),
+            ("ANIX_CWD", &cwd_str),
+            ("ANIX_SESSION_ID", ctx.session_id),
+        ];
+        if let Some(ref w) = wal_str {
+            envs.push(("ANIX_WAL", w));
+        }
+
+        match run_hook_with_timeout(&name, &path, &stdin_line, ctx.cwd, &envs, timeout)? {
+            HookExecResult::TimedOut => {
+                return Ok(PreToolOutcome::Abort {
+                    reason: format!(
+                        "pre-tool hook `{name}` timed out after {}s",
+                        timeout.as_secs()
+                    ),
+                });
+            }
+            HookExecResult::Exited {
+                code: 0, stdout, ..
+            } => {
+                let rewritten = stdout.trim_end_matches(['\r', '\n']);
+                if !rewritten.trim().is_empty() {
+                    cur_cmd = rewritten.to_owned();
+                }
+            }
+            HookExecResult::Exited {
+                code: 126,
+                stdout,
+                stderr,
+            } => {
+                let msg = first_nonempty(&[stdout.trim(), stderr.trim()])
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Denied by pre-tool hook `{name}`"));
+                return Ok(PreToolOutcome::Deny { reason: msg });
+            }
+            HookExecResult::Exited {
+                code,
+                stdout,
+                stderr,
+            } => {
+                let detail = first_nonempty(&[stderr.trim(), stdout.trim()])
+                    .map(|d| format!("pre-tool hook `{name}` failed (exit {code}): {d}"))
+                    .unwrap_or_else(|| format!("pre-tool hook `{name}` aborted with exit {code}"));
+                return Ok(PreToolOutcome::Abort { reason: detail });
+            }
+        }
+    }
+
+    Ok(PreToolOutcome::Allow { cmd: cur_cmd })
+}
+
+/// Execute optional `hooks/post-tool.d/` hooks in ASCII lexical order (Fail-Open except StrictModes).
+///
+/// Zero forks / zero overhead when `post-tool.d/` does not exist or has no active hooks.
+pub fn run_post_tool(
+    hooks_dir: &Path,
+    ctx: &PostToolHookCtx<'_>,
+) -> Result<PostToolOutcome, HookError> {
+    let dir = hooks_dir.join("post-tool.d");
+    let entries = collect_executable_hooks(&dir);
+    if entries.is_empty() {
+        return Ok(PostToolOutcome::default());
+    }
+    strict_modes::verify_dir(&dir)?;
+
+    let timeout = resolve_tool_hook_timeout();
+    let turn_str = ctx.turn_id.to_string();
+    let exit_str = ctx.exit_code.to_string();
+    let cwd_str = ctx.cwd.display().to_string();
+    let wal_str = ctx.wal_path.map(|p| p.display().to_string());
+    let output_slice = truncate_utf8_bytes(ctx.output, POST_TOOL_OUTPUT_STDIN_CAP);
+
+    let payload = json!({
+        "event": "post_tool",
+        "tool": ctx.tool_name,
+        "cmd": ctx.cmd,
+        "exit_code": ctx.exit_code,
+        "output": output_slice,
+        "cwd": cwd_str,
+        "turn_id": ctx.turn_id,
+        "model": ctx.model,
+        "provider": ctx.provider,
+        "session_id": ctx.session_id,
+    });
+    let stdin_line = format!("{payload}\n");
+
+    let mut envs: Vec<(&str, &str)> = vec![
+        ("ANIX_HOOK_EVENT", "post_tool"),
+        ("ANIX_TOOL_NAME", ctx.tool_name),
+        ("ANIX_TOOL_CMD", ctx.cmd),
+        ("ANIX_TOOL_EXIT", &exit_str),
+        ("ANIX_TURN_ID", &turn_str),
+        ("ANIX_MODEL", ctx.model),
+        ("ANIX_PROVIDER", ctx.provider),
+        ("ANIX_CWD", &cwd_str),
+        ("ANIX_SESSION_ID", ctx.session_id),
+    ];
+    if let Some(ref w) = wal_str {
+        envs.push(("ANIX_WAL", w));
+    }
+
+    let mut outcome = PostToolOutcome::default();
+    for (name, path) in entries {
+        strict_modes::verify_file(&path)?;
+        match run_hook_with_timeout(&name, &path, &stdin_line, ctx.cwd, &envs, timeout) {
+            Ok(HookExecResult::Exited {
+                code: 0, stdout, ..
+            }) => {
+                let fb = stdout.trim();
+                if !fb.is_empty() {
+                    outcome.feedback.push((name, fb.to_owned()));
+                }
+            }
+            Ok(HookExecResult::Exited {
+                code,
+                stdout,
+                stderr,
+            }) => {
+                let detail = first_nonempty(&[stderr.trim(), stdout.trim()]).unwrap_or("");
+                let msg = if detail.is_empty() {
+                    format!("post-tool hook `{name}` exited with code {code} (ignored)")
+                } else {
+                    format!("post-tool hook `{name}` exited {code}: {detail}")
+                };
+                outcome.warnings.push(msg);
+            }
+            Ok(HookExecResult::TimedOut) => {
+                outcome.warnings.push(format!(
+                    "post-tool hook `{name}` timed out after {}s (ignored)",
+                    timeout.as_secs()
+                ));
+            }
+            Err(err) => {
+                outcome
+                    .warnings
+                    .push(format!("post-tool hook `{name}` error: {err}"));
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+fn collect_executable_hooks(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if strict_modes::is_hook_mask(&path) {
+            continue;
+        }
+        if posix::is_executable_file(&path) {
+            map.insert(name, path);
+        }
+    }
+    map.into_iter().collect()
+}
+
+fn resolve_tool_hook_timeout() -> Duration {
+    let secs = env::var("ANIX_HOOK_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+        .unwrap_or(DEFAULT_TOOL_HOOK_TIMEOUT_SEC);
+    Duration::from_secs(secs)
+}
+
+enum HookExecResult {
+    Exited {
+        code: i32,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut,
+}
+
+fn run_hook_with_timeout(
+    name: &str,
+    path: &Path,
+    stdin_data: &str,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<HookExecResult, HookError> {
+    let mut cmd = Command::new(path);
+    cmd.current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| HookError::Io {
+        hook: name.to_owned(),
+        source,
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let data = stdin_data.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(HookExecResult::Exited {
+                    code: status.code().unwrap_or(1),
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Ok(HookExecResult::TimedOut);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HookError::Io {
+                    hook: name.to_owned(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn first_nonempty<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|s| !s.is_empty())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }

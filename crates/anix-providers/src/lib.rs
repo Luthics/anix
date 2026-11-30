@@ -146,6 +146,10 @@ impl Dialect {
             ),
         }
     }
+    /// Fetch and standardize available models from the upstream `/models` endpoint.
+    pub fn list_models(self, env: &ProviderEnv) -> Result<Vec<common::ListedModel>, String> {
+        common::fetch_models_http(self, env)
+    }
 }
 
 /// Parsed CLI invocation outcome for `anix-provider`.
@@ -153,6 +157,7 @@ impl Dialect {
 pub enum Invocation {
     Version(Option<Dialect>),
     Help,
+    ListModels(Dialect),
     Run(Dialect),
 }
 
@@ -160,6 +165,7 @@ pub enum Invocation {
 pub fn parse_invocation(args: &[String], env_dialect: Option<&str>) -> Result<Invocation, String> {
     let argv0 = args.first().map(String::as_str).unwrap_or("anix-provider");
     let mut dialect = Dialect::from_name(argv0);
+    let mut list_models = false;
 
     let mut idx = 1;
     while idx < args.len() {
@@ -167,6 +173,7 @@ pub fn parse_invocation(args: &[String], env_dialect: Option<&str>) -> Result<In
         match arg {
             "--version" | "-V" => return Ok(Invocation::Version(dialect)),
             "--help" | "-h" => return Ok(Invocation::Help),
+            "--list-models" => list_models = true,
             "--dialect" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
@@ -211,6 +218,7 @@ pub fn parse_invocation(args: &[String], env_dialect: Option<&str>) -> Result<In
     }
 
     match dialect {
+        Some(d) if list_models => Ok(Invocation::ListModels(d)),
         Some(d) => Ok(Invocation::Run(d)),
         None => Err(
             "no provider dialect selected: invoke via symlink `anix-provider-<dialect>`, pass `<dialect>` / `--dialect <dialect>`, or set ANIX_PROVIDER_DIALECT"

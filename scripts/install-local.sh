@@ -8,7 +8,7 @@ set -euo pipefail
 #   ~/.local/libexec/anix/anix-hook
 #   ~/.local/libexec/anix/anix-provider
 #   ~/.local/libexec/anix/anix-provider-{openai-responses,openai-compat,anthropic} -> anix-provider
-#   ~/.local/libexec/anix/tools/{aview,aclr,aplan}
+#   ~/.local/libexec/anix/tools/{aview,aclr,aplan,asub}
 #   ~/.config/anix/hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips} -> ~/.local/libexec/anix/anix-hook
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,6 +39,7 @@ ln -sf anix-provider "${PREFIX}/libexec/anix/anix-provider-anthropic"
 install -m 0755 "${BIN_DIR}/aview" "${PREFIX}/libexec/anix/tools/aview"
 install -m 0755 "${BIN_DIR}/aclr" "${PREFIX}/libexec/anix/tools/aclr"
 install -m 0755 "${BIN_DIR}/aplan" "${PREFIX}/libexec/anix/tools/aplan"
+install -m 0755 "${BIN_DIR}/asub" "${PREFIX}/libexec/anix/tools/asub"
 
 # Install default Layer 2 pre-context.d hooks (StrictModes-clean 0755, without clobbering masks/overrides).
 install -d -m 0755 "${CONFIG_DIR}/hooks/pre-context.d"
@@ -59,4 +60,5 @@ ls -lh "${PREFIX}/bin/anix" \
        "${PREFIX}/libexec/anix/anix-provider-anthropic" \
        "${PREFIX}/libexec/anix/tools/aview" \
        "${PREFIX}/libexec/anix/tools/aclr" \
-       "${PREFIX}/libexec/anix/tools/aplan"
+       "${PREFIX}/libexec/anix/tools/aplan" \
+       "${PREFIX}/libexec/anix/tools/asub"

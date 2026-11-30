@@ -368,11 +368,13 @@ enabled = false
 strict = false
 ```
 
-### 7.2 钩子目录（`pre-context.d/`）与 POSIX `StrictModes`
+### 7.2 钩子目录（`pre-context.d/` 与可选 `pre-tool.d/` / `post-tool.d/`）与 POSIX `StrictModes`
 
-* 内核仅保留 **`pre-context.d/`** 一个生命周期挂载点，目录位置为 `$ANIX_HOOKS_DIR/pre-context.d`（未设时取生效配置文件同级 `hooks/pre-context.d`）。
-* 按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内具备 `+x` 权限的外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽 `00-posix-runtime`。
-* **POSIX `StrictModes` 强校验（取代 `anix trust`）**：加载任何外部 `pre-context.d/` 脚本、外部 `[compact].bin` 或自定义 `[providers.<name>].bin` 前，内核必须校验该文件及其所在钩子目录：
+* 内核提供精简的三阶段生命周期目录，均位于 `$ANIX_HOOKS_DIR/`（未设时取生效配置文件同级 `hooks/`）：
+  1. **`pre-context.d/`**（核心）：会话启动与全量 `compact` 重建系统前缀前执行；按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内 `+x` 外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽。
+  2. **`pre-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：调用 `shell` 包装链之前执行，通过单行 JSON `stdin` 与环境变量（`ANIX_HOOK_EVENT`/`ANIX_TOOL_CMD`/`ANIX_TURN_ID`/`ANIX_MODEL`/`ANIX_PROVIDER`/`ANIX_SESSION_ID`/`ANIX_WAL`）传入上下文；退出 `0` 放行（非空 `stdout` 可改写命令），退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）。
+  3. **`post-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：`shell` 执行完成后执行，额外注入 `ANIX_TOOL_EXIT` 与截断至 32 KiB 的 `output`；退出 `0` 且非空 `stdout` 以 `<hook_feedback>` 追加回喂模型；非零或超时 Fail-Open 记 `warning`（不中止会话）。工具钩子默认超时 `10s`（可设 `ANIX_HOOK_TIMEOUT_SEC`）。
+* **POSIX `StrictModes` 强校验（取代 `anix trust`）**：加载任何外部 `pre-context.d/`、`pre-tool.d/`、`post-tool.d/` 脚本、外部 `[compact].bin` 或自定义 `[providers.<name>].bin` 前，内核必须校验该文件及其所在钩子目录：
   1. 文件与目录属主（`st_uid`）必须为当前有效用户（`geteuid()`）或 `root`（`0`）；
   2. 文件与目录严禁存在 group/world 写权限（`st_mode & 0o022 == 0`）；
   3. 违规时立即向 `fd 2` 报错并以退出码 **`75`** 退出。

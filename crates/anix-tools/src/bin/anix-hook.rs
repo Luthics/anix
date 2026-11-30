@@ -51,7 +51,7 @@ const BUILTIN_TIPS: &[(&str, &str, &str)] = &[
     ),
     (
         "how-to-sub-agent.md",
-        "self-forking via `anix fork \"$ANIX_WAL\" --leaf \"$ANIX_LEAF\"`, parallel sub-agents & `--notify`",
+        "single-command sub-agents via `asub` (fresh, `--fork` on `$ANIX_WAL`, `--async`, parallel `& wait`)",
         include_str!("../../../../runtime/tips/how-to-sub-agent.md"),
     ),
 ];

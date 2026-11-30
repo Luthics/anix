@@ -190,6 +190,24 @@ pub enum SubCommand {
         #[arg(long = "leaf", value_name = "NODE_ID")]
         leaf: Option<u64>,
     },
+    /// Discover available models across configured providers (merges live `/models` + static lists).
+    Models {
+        /// Emit machine-readable JSON (`schema = 1`, zero API keys).
+        #[arg(long = "json")]
+        json: bool,
+        /// Filter to a single configured provider name.
+        #[arg(long = "provider", value_name = "NAME")]
+        provider: Option<String>,
+        /// Skip network calls and return only configured providers + static `models` lists.
+        #[arg(long = "offline")]
+        offline: bool,
+        /// Per-provider network timeout in seconds (default: 15).
+        #[arg(long = "timeout", value_name = "SEC")]
+        timeout: Option<u64>,
+        /// Explicit path to `config.toml` (overrides `$ANIX_CONFIG` and default).
+        #[arg(long = "config", value_name = "FILE")]
+        config: Option<PathBuf>,
+    },
 }
 
 pub fn run() -> ExitCode {
@@ -240,6 +258,19 @@ pub fn run() -> ExitCode {
             SubCommand::Fork { src, leaf, out } => crate::wal::fork_wal(&src, leaf, &out),
             SubCommand::Fsck { wal } => crate::wal::fsck_wal(&wal),
             SubCommand::Log { wal, leaf } => crate::wal::log_wal(&wal, leaf),
+            SubCommand::Models {
+                json,
+                provider,
+                offline,
+                timeout,
+                config,
+            } => crate::models::run(
+                json,
+                provider.as_deref(),
+                offline,
+                timeout,
+                config.as_deref(),
+            ),
         };
     }
 

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
+use std::time::Duration;
 
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{IrMessage, IrStream, MediaAttachment};
@@ -9,7 +10,8 @@ use anix_proto::provider::ProviderEvent;
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    ProviderEnv, TranslateError, build_http_agent, drive_sse_reader, emit_event,
+    DEFAULT_SSE_HEARTBEAT_INTERVAL, ProviderEnv, TranslateError, build_http_agent,
+    drive_sse_reader_with_heartbeat, emit_event, heartbeat_interval_for_timeout,
     parse_tool_arguments, read_media_base64, resolve_session_header, send_post_with_agent,
 };
 
@@ -366,7 +368,12 @@ where
         .map(ToOwned::to_owned);
 
     let reader = BufReader::new(response.into_body().into_reader());
-    consume_sse_stream_with_turn_state(reader, response_turn_state, &mut sink)
+    consume_sse_stream_with_turn_state(
+        reader,
+        response_turn_state,
+        heartbeat_interval_for_timeout(env.timeout_sec),
+        &mut sink,
+    )
 }
 
 /// Consume an OpenAI Responses SSE stream into canonical [`ProviderEvent`]s.
@@ -375,12 +382,13 @@ where
     R: BufRead,
     F: FnMut(&ProviderEvent),
 {
-    consume_sse_stream_with_turn_state(reader, None, sink)
+    consume_sse_stream_with_turn_state(reader, None, DEFAULT_SSE_HEARTBEAT_INTERVAL, sink)
 }
 
 fn consume_sse_stream_with_turn_state<R, F>(
     reader: R,
     turn_state: Option<String>,
+    heartbeat_interval: Duration,
     sink: &mut F,
 ) -> ExitCode
 where
@@ -391,7 +399,7 @@ where
         turn_state,
         ..Default::default()
     };
-    match drive_sse_reader(TAG, reader, sink, |ev, data, s| {
+    match drive_sse_reader_with_heartbeat(TAG, reader, heartbeat_interval, sink, |ev, data, s| {
         dispatch_sse_frame(ev, data, &mut state, s)
     }) {
         Ok(Some(code)) => code,
@@ -580,12 +588,14 @@ where
                         .get("output_tokens_details")
                         .and_then(|d| d.get("reasoning_tokens"))
                         .and_then(Value::as_u64);
+                    let cost = crate::common::parse_optional_cost(usage);
                     sink(&ProviderEvent::Usage {
                         input_tokens,
                         output_tokens,
                         cached_tokens,
                         cache_write_tokens,
                         reasoning_tokens,
+                        cost,
                     });
                 }
             }
@@ -766,6 +776,7 @@ mod tests {
                     cached_tokens: Some(60),
                     cache_write_tokens: None,
                     reasoning_tokens: Some(5),
+                    cost: None,
                 },
                 ProviderEvent::Done {
                     finish_reason: "stop".into()

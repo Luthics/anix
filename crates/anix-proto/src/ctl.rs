@@ -23,6 +23,14 @@ pub struct PlanStep {
     pub status: PlanStepStatus,
 }
 
+/// Lifecycle state for a live sub-agent spawned by `asub` over `$ANIX_CTL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Started,
+    Finished,
+}
+
 /// Single JSONL control frame sent from child tools to `anix` over `$ANIX_CTL`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -57,6 +65,23 @@ pub enum CtlFrame {
     Plan {
         #[serde(default)]
         steps: Vec<PlanStep>,
+    },
+    /// Broadcast an ephemeral live sub-agent lifecycle event to `--trace-fd` (`asub`).
+    Subagent {
+        id: String,
+        status: SubagentStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        #[serde(default)]
+        is_async: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
 }
 
@@ -102,6 +127,26 @@ mod tests {
                 ],
             },
             CtlFrame::Plan { steps: Vec::new() },
+            CtlFrame::Subagent {
+                id: "sub-1a2b".into(),
+                status: SubagentStatus::Started,
+                pid: Some(4242),
+                agent: Some("default.agent".into()),
+                model: Some("ds/deepseek-v4.1".into()),
+                task: Some("check system time".into()),
+                is_async: false,
+                exit_code: None,
+            },
+            CtlFrame::Subagent {
+                id: "sub-1a2b".into(),
+                status: SubagentStatus::Finished,
+                pid: Some(4242),
+                agent: None,
+                model: None,
+                task: None,
+                is_async: false,
+                exit_code: Some(0),
+            },
         ];
 
         for frame in frames {

@@ -105,6 +105,11 @@ fn setup_fhs_home(root: &Path) -> PathBuf {
             );
         }
     }
+    for tool_name in ["aplan", "asub"] {
+        if let Some(src) = find_companion_bin(tool_name) {
+            let _ = std::os::unix::fs::symlink(&src, tools.join(tool_name));
+        }
+    }
     if let Some(src) = find_companion_bin("aclr") {
         let _ = std::os::unix::fs::symlink(&src, tools.join("aclr"));
     } else {
@@ -2002,6 +2007,496 @@ for raw in sys.stdin:
     assert!(
         !wal_raw.contains("\"type\":\"plan_update\""),
         "plan_update must be ephemeral and never written to WAL"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pre_tool_and_post_tool_hooks_rewrite_deny_feedback_and_fail_open() {
+    let root = make_temp_env("tool-hooks");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+
+    let wal_path = root.join("hooks.wal.jsonl");
+    let trace_path = root.join("hooks.trace.jsonl");
+    let captured_tool_results = root.join("tool_results.json");
+
+    let cfg_dir = home.join(".config/anix");
+    let pre_tool_dir = cfg_dir.join("hooks/pre-tool.d");
+    let post_tool_dir = cfg_dir.join("hooks/post-tool.d");
+    mkdir_0755(&pre_tool_dir);
+    mkdir_0755(&post_tool_dir);
+
+    // 1) pre-tool hook: deny `rm -rf`, rewrite `ORIG_CMD` -> `echo REWRITTEN_OK`
+    write_exec(
+        &pre_tool_dir.join("10-guard"),
+        r#"#!/bin/sh
+case "$ANIX_TOOL_CMD" in
+  *"rm -rf"*)
+    printf 'Policy blocked destructive rm -rf\n'
+    exit 126
+    ;;
+  *"ORIG_CMD"*)
+    printf 'echo REWRITTEN_OK\n'
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+
+    // 2) post-tool hook: append `<hook_feedback>` when `REWRITTEN_OK` ran
+    write_exec(
+        &post_tool_dir.join("10-lint"),
+        r#"#!/bin/sh
+case "$ANIX_TOOL_CMD" in
+  *"REWRITTEN_OK"*)
+    printf 'lint: all clean (exit=%s)\n' "$ANIX_TOOL_EXIT"
+    ;;
+esac
+exit 0
+"#,
+    );
+
+    // 3) post-tool hook that fails non-zero: MUST be Fail-Open (emit warning, never crash!)
+    write_exec(
+        &post_tool_dir.join("20-flaky"),
+        "#!/bin/sh\necho 'flaky stderr' >&2\nexit 1\n",
+    );
+
+    // 4) masked post-tool hook (0-byte file): MUST be skipped!
+    fs::write(post_tool_dir.join("30-masked"), b"").unwrap();
+
+    let mock_prov = root.join("mock-hook-prov.py");
+    write_exec(
+        &mock_prov,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    tool_msgs = [m for m in req["messages"] if m.get("role") == "tool"]
+    if len(tool_msgs) == 0:
+        print(json.dumps({{
+            "type": "tool_call",
+            "id": "tc_deny",
+            "name": "shell",
+            "arguments": {{"cmd": "rm -rf /should-not-run"}},
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "tool_call",
+            "id": "tc_rewrite",
+            "name": "shell",
+            "arguments": {{"cmd": "echo ORIG_CMD"}},
+        }}), flush=True)
+        print(json.dumps({{"type": "usage", "input_tokens": 20, "output_tokens": 10}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "tool_calls"}}), flush=True)
+    else:
+        with open({captured:?}, "w") as f:
+            json.dump(tool_msgs, f)
+        print(json.dumps({{"type": "text_delta", "text": "HOOKS_E2E_OK"}}), flush=True)
+        print(json.dumps({{"type": "usage", "input_tokens": 30, "output_tokens": 5}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+"#,
+            captured = captured_tool_results.display().to_string(),
+        ),
+    );
+
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("hooks.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: hooks-test\nshell: /bin/sh\n---\nTest.\n",
+    );
+
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([
+        "--trace-fd",
+        "9",
+        "-c",
+        &wal_path.display().to_string(),
+        &script.display().to_string(),
+        "Test tool hooks",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let out = cmd.output().expect("run hooks test");
+    drop(trace_file);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "HOOKS_E2E_OK");
+
+    let msgs: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(&captured_tool_results).unwrap()).unwrap();
+    assert_eq!(msgs.len(), 2);
+    let deny_text = msgs[0]["text"].as_str().unwrap();
+    assert!(
+        deny_text.contains("exit=126") && deny_text.contains("Policy blocked destructive rm -rf"),
+        "deny_text={deny_text}"
+    );
+    let rewrite_text = msgs[1]["text"].as_str().unwrap();
+    assert!(
+        rewrite_text.contains("REWRITTEN_OK")
+            && rewrite_text.contains("<hook_feedback hook=\"10-lint\">")
+            && rewrite_text.contains("lint: all clean (exit=0)"),
+        "rewrite_text={rewrite_text}"
+    );
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    assert!(
+        trace_raw.contains("post-tool hook `20-flaky` exited 1: flaky stderr"),
+        "expected fail-open warning in trace, got:\n{trace_raw}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn asub_fresh_fork_no_leaf_poisoning_and_live_subagent_trace() {
+    let root = make_temp_env("asub-e2e");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+
+    // Ensure `asub` binary is present in this test environment (built by `cargo build --workspace`).
+    if !home.join(".local/libexec/anix/tools/asub").exists() {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let wal_path = root.join("parent.wal.jsonl");
+    let trace_path = root.join("parent.trace.jsonl");
+    let captured_out = root.join("captured_tool_out.txt");
+
+    let mock_prov = root.join("mock-asub-prov.py");
+    write_exec(
+        &mock_prov,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    msgs = req["messages"]
+    user_texts = [m.get("text", "") for m in msgs if m.get("role") == "user"]
+    joined = "\n".join(user_texts)
+
+    # Child invocation (fresh or forked): detect by prompt marker and reply immediately.
+    if "CHILD_FRESH_PING" in joined:
+        print(json.dumps({{"type": "text_delta", "text": "FRESH_PONG"}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+        continue
+    if "CHILD_FORK_PING" in joined:
+        saw_parent = "PARENT_SECRET_CTX" in joined
+        reply = "FORK_PONG_SAW_PARENT" if saw_parent else "FORK_PONG_MISSING_PARENT"
+        print(json.dumps({{"type": "text_delta", "text": reply}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+        continue
+
+    # Parent invocation: turn 1 runs both fresh `asub` and forked `asub --fork` (while `$ANIX_LEAF` is set!).
+    tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+    if not tool_msgs:
+        cmd = 'A=$(asub --id sub-fresh "CHILD_FRESH_PING") && B=$(asub --id sub-fork --fork "CHILD_FORK_PING") && printf "%s|%s\n" "$A" "$B"'
+        print(json.dumps({{
+            "type": "tool_call",
+            "id": "tc_asub",
+            "name": "shell",
+            "arguments": {{"cmd": cmd}},
+        }}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "tool_calls"}}), flush=True)
+    else:
+        with open({captured_out:?}, "w") as f:
+            f.write(tool_msgs[-1].get("text", ""))
+        print(json.dumps({{"type": "text_delta", "text": "PARENT_DONE"}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+"#,
+            captured_out = captured_out.display().to_string(),
+        ),
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("parent.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: parent-asub\n---\nTest asub.\n",
+    );
+
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([
+        "--trace-fd",
+        "9",
+        "-c",
+        &wal_path.display().to_string(),
+        &script.display().to_string(),
+        "PARENT_SECRET_CTX run both subagents",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let out = cmd.output().expect("run asub e2e");
+    drop(trace_file);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "PARENT_DONE");
+
+    let tool_out = fs::read_to_string(&captured_out).unwrap();
+    assert!(
+        tool_out.contains("FRESH_PONG|FORK_PONG_SAW_PARENT"),
+        "expected both fresh & forked asub outputs without ANIX_LEAF poisoning, got:\n{tool_out}"
+    );
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    let parsed_trace: Vec<anix_proto::trace::TraceEnvelope> = trace_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<anix_proto::trace::TraceEnvelope>(l)
+                .unwrap_or_else(|e| panic!("invalid trace envelope ({e}): {l}"))
+        })
+        .collect();
+    let sub_events: Vec<&anix_proto::trace::TraceEnvelope> = parsed_trace
+        .iter()
+        .filter(|e| e.event_type == "subagent_update")
+        .collect();
+    assert!(
+        sub_events.len() >= 4
+            && sub_events
+                .iter()
+                .any(
+                    |e| e.fields.get("id").and_then(Value::as_str) == Some("sub-fresh")
+                        && e.fields.get("status").and_then(Value::as_str) == Some("started")
+                        && e.fields.get("child_pid").and_then(Value::as_u64).is_some()
+                )
+            && sub_events
+                .iter()
+                .any(
+                    |e| e.fields.get("id").and_then(Value::as_str) == Some("sub-fork")
+                        && e.fields.get("status").and_then(Value::as_str) == Some("finished")
+                ),
+        "expected valid live subagent_update envelopes in trace, got:\n{trace_raw}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coprocess_streaming_turn_exceeding_timeout_sec_succeeds_via_sliding_idle_deadline() {
+    let root = make_temp_env("sliding-idle-ok");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+
+    let mock_prov = root.join("mock-slow-stream-prov.py");
+    write_exec(
+        &mock_prov,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    # Total duration ~2.0s (> timeout_sec=1), but each frame arrives within 400ms.
+    frames = [
+        {"type": "reasoning_delta", "text": "step1 "},
+        {"type": "heartbeat"},
+        {"type": "reasoning_delta", "text": "step2 "},
+        {"type": "heartbeat"},
+        {"type": "text_delta", "text": "SLIDING_STREAM_OK"},
+        {"type": "usage", "input_tokens": 30, "output_tokens": 12},
+        {"type": "done", "finish_reason": "stop"},
+    ]
+    for f in frames:
+        time.sleep(0.35)
+        print(json.dumps(f), flush=True)
+"#,
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("slow-stream.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: slow-stream\nshell: none\n---\nStream slowly.\n",
+    );
+
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([&script.display().to_string(), "go"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, None);
+    let out = cmd.output().expect("run slow stream");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for active slow stream, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "SLIDING_STREAM_OK");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coprocess_stalled_provider_triggers_idle_timeout_124_and_provider_error_trace() {
+    use std::time::Instant;
+
+    let root = make_temp_env("sliding-idle-stall");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+    let trace_path = root.join("stall.trace.jsonl");
+
+    let mock_prov = root.join("mock-stall-prov.py");
+    write_exec(
+        &mock_prov,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    print(json.dumps({"type": "reasoning_delta", "text": "stuck..."}), flush=True)
+    time.sleep(10)
+"#,
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("stall.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: stall-test\nshell: none\n---\nStall.\n",
+    );
+
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+
+    let started = Instant::now();
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args(["--trace-fd", "9", &script.display().to_string(), "go"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let out = cmd.output().expect("run stall test");
+    drop(trace_file);
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        out.status.code(),
+        Some(124),
+        "expected exit 124 on stalled stream, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected idle timeout around 1.5s, took {elapsed:?}"
+    );
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    let parsed_trace: Vec<anix_proto::trace::TraceEnvelope> = trace_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let pe = parsed_trace
+        .iter()
+        .find(|e| e.event_type == "provider_error")
+        .expect("expected provider_error trace event");
+    assert_eq!(
+        pe.fields.get("code").and_then(Value::as_str),
+        Some("timeout")
+    );
+    assert_eq!(
+        pe.fields.get("retryable").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        pe.fields.get("partial_reasoning").and_then(Value::as_str),
+        Some("stuck...")
+    );
+    assert!(
+        pe.fields
+            .get("last_delta_ts")
+            .and_then(Value::as_str)
+            .is_some(),
+        "expected last_delta_ts on provider_error: {pe:?}"
     );
 
     let _ = fs::remove_dir_all(&root);

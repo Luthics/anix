@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader};
+use std::time::Duration;
 
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{IrMessage, IrStream, MediaAttachment};
@@ -9,8 +10,10 @@ use anix_proto::provider::{ProviderEvent, TokenUsage};
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    ProviderEnv, TranslateError, build_http_agent, drive_sse_reader, emit_event,
-    parse_tool_arguments, read_media_base64, resolve_session_header, send_post_with_agent,
+    DEFAULT_SSE_HEARTBEAT_INTERVAL, ProviderEnv, TranslateError, build_http_agent,
+    drive_sse_reader_with_heartbeat, emit_body_read_error, emit_event,
+    heartbeat_interval_for_timeout, parse_tool_arguments, read_media_base64,
+    resolve_session_header, send_post_with_agent,
 };
 
 const TAG: &str = "anix-provider-openai-compat";
@@ -405,22 +408,17 @@ where
     if content_type.contains("application/json") {
         let raw = match response.into_body().read_to_string() {
             Ok(s) => s,
-            Err(err) => {
-                let msg = format!("failed to read JSON response body: {err}");
-                sink(&ProviderEvent::Error {
-                    code: "stream_interrupted".into(),
-                    message: msg.clone(),
-                    retryable: true,
-                });
-                eprintln!("{TAG}: {msg}");
-                return ExitCode::RuntimeError;
-            }
+            Err(err) => return emit_body_read_error(TAG, &err, &mut sink),
         };
         return consume_json_response(&raw, &mut sink);
     }
 
     let reader = BufReader::new(response.into_body().into_reader());
-    consume_sse_stream_with_sink(reader, &mut sink)
+    consume_sse_stream_with_heartbeat(
+        reader,
+        heartbeat_interval_for_timeout(env.timeout_sec),
+        &mut sink,
+    )
 }
 
 /// Parse a non-streaming `application/json` Chat Completion (or 200-wrapped error) body.
@@ -476,8 +474,20 @@ where
     R: BufRead,
     F: FnMut(&ProviderEvent),
 {
+    consume_sse_stream_with_heartbeat(reader, DEFAULT_SSE_HEARTBEAT_INTERVAL, sink)
+}
+
+fn consume_sse_stream_with_heartbeat<R, F>(
+    reader: R,
+    heartbeat_interval: Duration,
+    sink: &mut F,
+) -> ExitCode
+where
+    R: BufRead,
+    F: FnMut(&ProviderEvent),
+{
     let mut state = StreamState::default();
-    match drive_sse_reader(TAG, reader, sink, |_ev, data, s| {
+    match drive_sse_reader_with_heartbeat(TAG, reader, heartbeat_interval, sink, |_ev, data, s| {
         dispatch_sse_frame(data, &mut state, s)
     }) {
         Ok(Some(code)) => code,
@@ -711,6 +721,7 @@ where
             cached_tokens: u.cached_tokens,
             cache_write_tokens: u.cache_write_tokens,
             reasoning_tokens: u.reasoning_tokens,
+            cost: u.cost,
         });
     }
 
@@ -850,12 +861,15 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
                 .and_then(Value::as_u64)
         });
 
+    let cost = crate::common::parse_optional_cost(usage);
+
     Some(TokenUsage {
         input_tokens,
         output_tokens,
         cached_tokens,
         cache_write_tokens,
         reasoning_tokens,
+        cost,
     })
 }
 
@@ -1107,6 +1121,7 @@ mod tests {
                     cached_tokens: Some(80),
                     cache_write_tokens: None,
                     reasoning_tokens: Some(12),
+                    cost: None,
                 },
                 ProviderEvent::Opaque {
                     data: json!({"openai_compat": {"reasoning_field": "reasoning_content"}}),
@@ -1150,6 +1165,7 @@ mod tests {
                     cached_tokens: Some(40),
                     cache_write_tokens: None,
                     reasoning_tokens: None,
+                    cost: None,
                 },
                 ProviderEvent::Opaque {
                     data: json!({

@@ -865,7 +865,7 @@ fn execute_tracked_cycle(
 
     let inbox_queue_ref = inbox_commit.map(|(q, _)| q);
     let mut steered_msgs: Vec<InboxMessage> = Vec::new();
-    let mut outcome = run_inference_cycle(
+    let outcome = run_inference_cycle(
         cfg,
         script,
         state,
@@ -887,24 +887,11 @@ fn execute_tracked_cycle(
     // 1. On success, move all batch + mid-cycle steered `cur/<name>` -> `done/<name>`.
     // 2. Deliver replies to all `Anix-Reply-To` Maildir targets (even on non-zero exit so callers unblock!).
     // 3. Emit `cycle_end`.
-    if let Some((queue, msgs)) = inbox_commit {
+    if let Some((_queue, msgs)) = inbox_commit {
         let mut all_msgs: Vec<&InboxMessage> = Vec::with_capacity(msgs.len() + steered_msgs.len());
         all_msgs.extend(msgs.iter());
         all_msgs.extend(steered_msgs.iter());
 
-        if outcome.exit_code == ExitCode::Success {
-            for msg in &all_msgs {
-                if let Err(err) = queue.mark_done(msg) {
-                    stderr_tracker.writeln_line(&format!(
-                        "anix: failed to move inbox message `{}` to done/: {err}",
-                        msg.filename
-                    ));
-                    outcome.exit_code = ExitCode::RuntimeError;
-                    outcome.reason = CycleEndReason::Error;
-                    break;
-                }
-            }
-        }
         deliver_batch_replies(
             &all_msgs,
             &cfg.name,
@@ -1342,6 +1329,19 @@ fn process_inbox_batch(
         wal,
         stderr_tracker,
     )?;
+
+    // Move claimed `cur/` messages to `done/` immediately once durably committed to WAL so
+    // mid-turn interrupts (`SIGINT`/`SIGTERM`), provider errors, or `/rewind` never strand
+    // already-committed messages in `cur/`.
+    for msg in msgs {
+        if let Err(err) = queue.mark_done(msg) {
+            stderr_tracker.writeln_line(&format!(
+                "anix: failed to move inbox message `{}` to done/: {err}",
+                msg.filename
+            ));
+            return Err(ExitCode::RuntimeError);
+        }
+    }
 
     let source_label = if msgs.len() == 1 {
         msgs[0].filename.clone()
@@ -1781,11 +1781,81 @@ fn run_inference_cycle(
             let wal_abs_path = wal
                 .path()
                 .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+            // Optional Layer 1 `hooks/pre-tool.d/` gate (0 forks when absent; StrictModes exit 75).
+            let effective_cmd = match hooks::run_pre_tool(
+                &cfg.hooks_dir,
+                &hooks::PreToolHookCtx {
+                    tool_name: &cfg.tool_name,
+                    cmd: &cmd_str,
+                    cwd: &cfg.paths.cwd,
+                    turn_id: assistant_turn_id,
+                    model: &cfg.model,
+                    provider: &cfg.provider,
+                    session_id: &state.session_id,
+                    wal_path: wal_abs_path.as_deref(),
+                },
+            ) {
+                Ok(hooks::PreToolOutcome::Allow { cmd }) => cmd,
+                Ok(hooks::PreToolOutcome::Deny { reason }) => {
+                    let tool_turn_id = state.alloc_turn_id();
+                    let mut end_fields = Map::new();
+                    end_fields.insert("turn_id".into(), Value::from(tool_turn_id));
+                    end_fields.insert("tool_call_id".into(), Value::String(tc.id.clone()));
+                    end_fields.insert("exit_code".into(), Value::from(126i32));
+                    end_fields.insert("media_count".into(), Value::from(0u64));
+                    tracer.emit_event("tool_end", end_fields);
+
+                    let tool_msg = IrMessage::Tool {
+                        turn_id: tool_turn_id,
+                        tool_call_id: tc.id.clone(),
+                        is_error: true,
+                        text: format!("[t{tool_turn_id}] exit=126\n{reason}"),
+                        media: Vec::new(),
+                        extra: BTreeMap::new(),
+                    };
+                    if let Err(code) =
+                        state.push_message(tool_msg, None, Vec::new(), wal, stderr_tracker)
+                    {
+                        return CycleOutcome {
+                            exit_code: code,
+                            reason: CycleEndReason::Error,
+                            turns: cycle_turns,
+                            delivered_output: String::new(),
+                        };
+                    }
+                    continue;
+                }
+                Ok(hooks::PreToolOutcome::Abort { reason }) => {
+                    stderr_tracker.writeln_line(&format!("anix: {reason}"));
+                    return CycleOutcome {
+                        exit_code: ExitCode::TempFail,
+                        reason: CycleEndReason::GateBlocked,
+                        turns: cycle_turns,
+                        delivered_output: String::new(),
+                    };
+                }
+                Err(err) => {
+                    stderr_tracker.writeln_line(&format!("anix: {err}"));
+                    return CycleOutcome {
+                        exit_code: err.exit_code(),
+                        reason: CycleEndReason::GateBlocked,
+                        turns: cycle_turns,
+                        delivered_output: String::new(),
+                    };
+                }
+            };
+
+            let self_model_canonical = format!("{}/{}", cfg.provider, cfg.model);
+            let self_config_opt = cfg
+                .config_file
+                .is_file()
+                .then_some(cfg.config_file.as_path());
             let shell_out = match fd::run_shell_command(
                 &shell_bin,
                 &cfg.shell_prefix_args,
                 &tools_dir,
-                &cmd_str,
+                &effective_cmd,
                 &tool_args_json,
                 &cfg.paths.cwd,
                 exec_timeout_sec,
@@ -1795,11 +1865,15 @@ fn run_inference_cycle(
                     wal_path: wal_abs_path.as_deref(),
                     fork_leaf: fork_safe_leaf,
                     agent_script: cfg.script_path.as_deref(),
+                    config_file: self_config_opt,
+                    self_model: Some(&self_model_canonical),
+                    self_shell: Some(&cfg.shell),
                 },
                 mount_anix_out,
                 sandbox,
                 signals,
                 stderr_tracker,
+                Some(tracer.clone()),
             ) {
                 Ok(out) => out,
                 Err(err) => {
@@ -1926,6 +2000,41 @@ fn run_inference_cycle(
                         );
                         tracer.emit_event("plan_update", pf);
                     }
+                    CtlFrame::Subagent {
+                        id,
+                        status,
+                        pid,
+                        agent,
+                        model,
+                        task,
+                        is_async,
+                        exit_code,
+                    } => {
+                        let mut sf = Map::new();
+                        sf.insert("id".into(), Value::String(id));
+                        sf.insert(
+                            "status".into(),
+                            serde_json::to_value(status)
+                                .unwrap_or_else(|_| Value::String("started".into())),
+                        );
+                        if let Some(p) = pid {
+                            sf.insert("child_pid".into(), Value::from(p));
+                        }
+                        if let Some(a) = agent {
+                            sf.insert("child_agent".into(), Value::String(a));
+                        }
+                        if let Some(m) = model {
+                            sf.insert("model".into(), Value::String(m));
+                        }
+                        if let Some(t) = task {
+                            sf.insert("task".into(), Value::String(t));
+                        }
+                        sf.insert("is_async".into(), Value::Bool(is_async));
+                        if let Some(ec) = exit_code {
+                            sf.insert("exit_code".into(), Value::from(ec));
+                        }
+                        tracer.emit_event("subagent_update", sf);
+                    }
                 }
             }
 
@@ -1948,6 +2057,48 @@ fn run_inference_cycle(
                     output_body.push('\n');
                 }
                 output_body.push_str(f_err);
+            }
+
+            // Optional Layer 1 `hooks/post-tool.d/` pipeline (Fail-Open feedback; StrictModes exit 75).
+            match hooks::run_post_tool(
+                &cfg.hooks_dir,
+                &hooks::PostToolHookCtx {
+                    tool_name: &cfg.tool_name,
+                    cmd: &effective_cmd,
+                    exit_code: shell_out.exit_code,
+                    output: &output_body,
+                    cwd: &cfg.paths.cwd,
+                    turn_id: tool_turn_id,
+                    model: &cfg.model,
+                    provider: &cfg.provider,
+                    session_id: &state.session_id,
+                    wal_path: wal_abs_path.as_deref(),
+                },
+            ) {
+                Ok(post) => {
+                    for w in post.warnings {
+                        let mut wf = Map::new();
+                        wf.insert("message".into(), Value::String(w));
+                        tracer.emit_event("warning", wf);
+                    }
+                    for (hook_name, fb) in post.feedback {
+                        if !output_body.is_empty() && !output_body.ends_with('\n') {
+                            output_body.push('\n');
+                        }
+                        output_body.push_str(&format!(
+                            "<hook_feedback hook=\"{hook_name}\">\n{fb}\n</hook_feedback>\n"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    stderr_tracker.writeln_line(&format!("anix: {err}"));
+                    return CycleOutcome {
+                        exit_code: err.exit_code(),
+                        reason: CycleEndReason::GateBlocked,
+                        turns: cycle_turns,
+                        delivered_output: String::new(),
+                    };
+                }
             }
 
             let mut is_error = shell_out.exit_code == ExitCode::TimeoutOrBudget.as_i32()
@@ -2208,6 +2359,19 @@ fn run_inference_cycle(
                             };
                         }
                     }
+                    for msg in &steered {
+                        if let Err(err) = queue.mark_done(msg) {
+                            let mut wf = Map::new();
+                            wf.insert(
+                                "message".into(),
+                                Value::String(format!(
+                                    "failed to move steered inbox message `{}` to done/: {err}",
+                                    msg.filename
+                                )),
+                            );
+                            tracer.emit_event("warning", wf);
+                        }
+                    }
                     let mut sf = Map::new();
                     sf.insert("count".into(), Value::from(steered.len() as u64));
                     sf.insert(
@@ -2357,12 +2521,18 @@ fn emit_usage_line_stderr(
 }
 
 fn diff_usage(after: TokenUsage, before: TokenUsage) -> TokenUsage {
+    let cost = match (after.cost, before.cost) {
+        (Some(a), Some(b)) => Some((a - b).max(0.0)),
+        (Some(a), None) => Some(a),
+        _ => None,
+    };
     TokenUsage {
         input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
         output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
         cached_tokens: Some(after.cached().saturating_sub(before.cached())),
         cache_write_tokens: Some(after.cache_write().saturating_sub(before.cache_write())),
         reasoning_tokens: Some(after.reasoning().saturating_sub(before.reasoning())),
+        cost,
     }
 }
 

@@ -21,6 +21,10 @@ name = "aplan"
 path = "src/bin/aplan.rs"
 
 [[bin]]
+name = "asub"
+path = "src/bin/asub.rs"
+
+[[bin]]
 name = "anix-approve"
 path = "src/bin/anix-approve.rs"
 

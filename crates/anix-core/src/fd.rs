@@ -3,7 +3,7 @@
 //! shell executor spawning (RFC §§3.4, 4.1, 4.2 & 6.1).
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use anix_proto::ctl::{CtlFrame, MAX_CTL_FRAME_BYTES};
 use anix_proto::exit_code::ExitCode;
+use serde_json::{Map, Value};
 
 use crate::platform::{self, ChildWaitOutcome, PreparedSandbox, posix};
 use crate::signal::SignalState;
+use crate::trace::Tracer;
 
 const PIPE_DRAIN_AFTER_EXIT: Duration = Duration::from_millis(200);
 
@@ -173,11 +175,15 @@ pub struct ShellRuntimeEnv<'a> {
     pub wal_path: Option<&'a Path>,
     pub fork_leaf: Option<u64>,
     pub agent_script: Option<&'a Path>,
+    pub config_file: Option<&'a Path>,
+    pub self_model: Option<&'a str>,
+    pub self_shell: Option<&'a str>,
 }
 
 /// Spawn `<shell_bin> <shell_prefix_args...> -c <cmd>` with anonymous pipe relays for
 /// `$ANIX_OUT` (when `mount_anix_out`), `$ANIX_ERR`, `$ANIX_CTL`, active `$ANIX_INBOX` /
-/// `$ANIX_WAL` / `$ANIX_LEAF` / `$ANIX_AGENT` injection, and pure event-driven wait (`pidfd`/`kqueue`).
+/// `$ANIX_WAL` / `$ANIX_LEAF` / `$ANIX_AGENT` / `$ANIX_SELF_*` injection, live ephemeral `$ANIX_CTL`
+/// streaming, and pure event-driven wait (`pidfd`/`kqueue`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_shell_command(
     shell_bin: &Path,
@@ -193,6 +199,7 @@ pub fn run_shell_command(
     sandbox: Option<&PreparedSandbox>,
     signals: &SignalState,
     stderr_tracker: &StderrTracker,
+    live_tracer: Option<Tracer>,
 ) -> io::Result<ShellOutput> {
     let out_pipe = if mount_anix_out {
         Some(posix::create_pipe_cloexec()?)
@@ -212,7 +219,7 @@ pub fn run_shell_command(
 
     // SAFETY: Pipe read ends are exclusively owned by their respective relay threads.
     let mut err_reader = unsafe { File::from_raw_fd(err_r) };
-    let mut ctl_reader = unsafe { File::from_raw_fd(ctl_r) };
+    let ctl_reader = unsafe { File::from_raw_fd(ctl_r) };
 
     let relay_active = Arc::new(AtomicBool::new(true));
 
@@ -279,8 +286,10 @@ pub fn run_shell_command(
     });
 
     let (ctl_tx, ctl_rx) = mpsc::channel::<Vec<u8>>();
+    let (ctl_done_tx, ctl_done_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
-        pump_reader_to_channel(&mut ctl_reader, &ctl_tx);
+        stream_ctl_reader(ctl_reader, &ctl_tx, live_tracer.as_ref());
+        let _ = ctl_done_tx.send(());
     });
 
     // Prepend private tools dir (`~/.local/libexec/anix/tools`) to child PATH (RFC §2).
@@ -332,6 +341,15 @@ pub fn run_shell_command(
     }
     if let Some(agent_script) = runtime_env.agent_script {
         command.env("ANIX_AGENT", agent_script);
+    }
+    if let Some(cfg_file) = runtime_env.config_file {
+        command.env("ANIX_SELF_CONFIG", cfg_file);
+    }
+    if let Some(self_model) = runtime_env.self_model {
+        command.env("ANIX_SELF_MODEL", self_model);
+    }
+    if let Some(self_shell) = runtime_env.self_shell {
+        command.env("ANIX_SELF_SHELL", self_shell);
     }
     if let Some(t) = exec_timeout_sec {
         command.env("ANIX_EXEC_TIMEOUT_SEC", t.to_string());
@@ -454,6 +472,7 @@ pub fn run_shell_command(
     }
 
     let drain_deadline = Instant::now() + PIPE_DRAIN_AFTER_EXIT;
+    let _ = ctl_done_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
     drain_channel_until(&stdout_rx, &mut stdout_bytes, drain_deadline);
     drain_channel_until(&stderr_rx, &mut stderr_bytes, drain_deadline);
     drain_channel_until(&ctl_rx, &mut ctl_bytes, drain_deadline);
@@ -493,6 +512,87 @@ pub fn run_shell_command(
         ctl_warnings,
         interrupted_by,
     })
+}
+
+/// Read `$ANIX_CTL` line-by-line while the shell child is running so ephemeral UI progress frames
+/// (`CtlFrame::Plan`, `CtlFrame::Subagent`) stream immediately to `--trace-fd` without waiting
+/// for the shell command to exit. All stateful frames (`Media`, `Compact`, `Fold`, `Hold`,
+/// `Release`) and invalid lines are forwarded untouched to `ctl_tx` for post-exit handling.
+fn stream_ctl_reader(reader: File, ctl_tx: &mpsc::Sender<Vec<u8>>, live_tracer: Option<&Tracer>) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match buf_reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(tracer) = live_tracer
+                    && line.len() <= MAX_CTL_FRAME_BYTES
+                    && let Ok(text) = std::str::from_utf8(&line)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(frame) = serde_json::from_str::<CtlFrame>(trimmed)
+                    {
+                        match frame {
+                            CtlFrame::Plan { steps } => {
+                                let mut pf = Map::new();
+                                pf.insert(
+                                    "steps".into(),
+                                    serde_json::to_value(&steps)
+                                        .unwrap_or_else(|_| Value::Array(vec![])),
+                                );
+                                tracer.emit_event("plan_update", pf);
+                                continue;
+                            }
+                            CtlFrame::Subagent {
+                                id,
+                                status,
+                                pid,
+                                agent,
+                                model,
+                                task,
+                                is_async,
+                                exit_code,
+                            } => {
+                                let mut sf = Map::new();
+                                sf.insert("id".into(), Value::String(id));
+                                sf.insert(
+                                    "status".into(),
+                                    serde_json::to_value(status)
+                                        .unwrap_or_else(|_| Value::String("started".into())),
+                                );
+                                if let Some(p) = pid {
+                                    sf.insert("child_pid".into(), Value::from(p));
+                                }
+                                if let Some(a) = agent {
+                                    sf.insert("child_agent".into(), Value::String(a));
+                                }
+                                if let Some(m) = model {
+                                    sf.insert("model".into(), Value::String(m));
+                                }
+                                if let Some(t) = task {
+                                    sf.insert("task".into(), Value::String(t));
+                                }
+                                sf.insert("is_async".into(), Value::Bool(is_async));
+                                if let Some(ec) = exit_code {
+                                    sf.insert("exit_code".into(), Value::from(ec));
+                                }
+                                tracer.emit_event("subagent_update", sf);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if ctl_tx.send(line.clone()).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 fn pump_reader_to_channel<R: Read>(reader: &mut R, tx: &mpsc::Sender<Vec<u8>>) {

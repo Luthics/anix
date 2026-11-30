@@ -17,6 +17,7 @@ pub mod fd;
 pub mod frontmatter;
 pub mod hooks;
 pub mod maildir;
+pub mod models;
 pub mod platform;
 pub mod provider;
 pub mod runtime;

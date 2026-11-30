@@ -27,6 +27,10 @@ use crate::trace::Tracer;
 
 const RETRY_DELAYS_SEC: &[u64] = &[1, 2, 4];
 const COPROCESS_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Small grace window above `timeout_sec` on `anix-core`'s sliding idle deadline so
+/// `anix-providers`' own HTTP phase/per-read timeout reports a structured error while
+/// keeping the persistent coprocess alive in `ProviderPool`.
+const CORE_IDLE_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
@@ -38,7 +42,7 @@ pub enum ProviderError {
     OutputTruncatedEmpty {
         provider: String,
         message: String,
-        usage: Option<TokenUsage>,
+        usage: Option<Box<TokenUsage>>,
     },
     #[error("interrupted by signal")]
     Interrupted(ExitCode),
@@ -46,7 +50,7 @@ pub enum ProviderError {
     Failed {
         provider: String,
         message: String,
-        usage: Option<TokenUsage>,
+        usage: Option<Box<TokenUsage>>,
     },
 }
 
@@ -62,7 +66,9 @@ impl ProviderError {
 
     pub fn usage(&self) -> Option<TokenUsage> {
         match self {
-            Self::OutputTruncatedEmpty { usage, .. } | Self::Failed { usage, .. } => *usage,
+            Self::OutputTruncatedEmpty { usage, .. } | Self::Failed { usage, .. } => {
+                usage.as_deref().copied()
+            }
             Self::StrictMode(_) | Self::Timeout { .. } | Self::Interrupted(_) => None,
         }
     }
@@ -561,7 +567,7 @@ pub fn invoke_provider(
                     return Err(ProviderError::OutputTruncatedEmpty {
                         provider: provider_cfg.name.clone(),
                         message: fail.message,
-                        usage: saw_failed_usage.then_some(accumulated_failed_usage),
+                        usage: saw_failed_usage.then(|| Box::new(accumulated_failed_usage)),
                     });
                 }
 
@@ -586,6 +592,13 @@ pub fn invoke_provider(
                     continue;
                 }
 
+                if fail.code == "timeout" {
+                    return Err(ProviderError::Timeout {
+                        provider: provider_cfg.name.clone(),
+                        timeout_sec: provider_cfg.timeout_sec,
+                    });
+                }
+
                 let detail = if !fail.provider_stderr.trim().is_empty() {
                     format!("{} | stderr: {}", fail.message, fail.provider_stderr.trim())
                 } else {
@@ -594,7 +607,7 @@ pub fn invoke_provider(
                 return Err(ProviderError::Failed {
                     provider: provider_cfg.name.clone(),
                     message: detail,
-                    usage: saw_failed_usage.then_some(accumulated_failed_usage),
+                    usage: saw_failed_usage.then(|| Box::new(accumulated_failed_usage)),
                 });
             }
         }
@@ -603,7 +616,7 @@ pub fn invoke_provider(
     Err(ProviderError::Failed {
         provider: provider_cfg.name.clone(),
         message: "provider retry attempts exhausted".into(),
-        usage: saw_failed_usage.then_some(accumulated_failed_usage),
+        usage: saw_failed_usage.then(|| Box::new(accumulated_failed_usage)),
     })
 }
 
@@ -623,6 +636,18 @@ struct TurnAccumulator {
     render_stderr: bool,
     text_stream_mode: TextStreamMode,
     wrote_stdout_direct: bool,
+}
+
+/// Outcome of consuming a single line from a Provider adapter's `stdout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumeOutcome {
+    /// Blank or non-JSON line — does NOT refresh the sliding idle deadline.
+    Ignored,
+    /// Valid streaming progress frame (`text_delta`, `reasoning_delta`, `tool_call`,
+    /// `usage`, `opaque`, `heartbeat`) — refreshes the sliding idle deadline.
+    Activity,
+    /// Terminal frame (`done` or `error`) — concludes the turn.
+    Terminal,
 }
 
 impl TurnAccumulator {
@@ -650,16 +675,15 @@ impl TurnAccumulator {
     }
 
     /// Process one raw JSONL line from Provider `stdout`.
-    /// Returns `true` when a terminal frame (`done` or `error`) is observed.
     fn consume_line(
         &mut self,
         raw_line: &str,
         stderr_tracker: &StderrTracker,
         tracer: &mut Tracer,
-    ) -> bool {
+    ) -> ConsumeOutcome {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            return false;
+            return ConsumeOutcome::Ignored;
         }
         if tracer.is_enabled() {
             let mut wf = Map::new();
@@ -667,7 +691,7 @@ impl TurnAccumulator {
             tracer.emit_wire("wire_provider_frame", wf);
         }
         let Ok(event) = serde_json::from_str::<ProviderEvent>(trimmed) else {
-            return false;
+            return ConsumeOutcome::Ignored;
         };
         match event {
             ProviderEvent::ReasoningDelta { text: delta } => {
@@ -675,7 +699,7 @@ impl TurnAccumulator {
                 self.last_delta_ts = Some(posix::timestamp_rfc3339_utc());
                 tracer.emit_delta("reasoning_delta", &delta);
                 self.write_stderr_delta(&delta, stderr_tracker);
-                false
+                ConsumeOutcome::Activity
             }
             ProviderEvent::TextDelta { text: delta } => {
                 self.text.push_str(&delta);
@@ -690,7 +714,7 @@ impl TurnAccumulator {
                     }
                     TextStreamMode::BufferForReply => {}
                 }
-                false
+                ConsumeOutcome::Activity
             }
             ProviderEvent::ToolCall {
                 id,
@@ -704,7 +728,7 @@ impl TurnAccumulator {
                         arguments,
                     });
                 }
-                false
+                ConsumeOutcome::Activity
             }
             ProviderEvent::Usage {
                 input_tokens,
@@ -712,6 +736,7 @@ impl TurnAccumulator {
                 cached_tokens,
                 cache_write_tokens,
                 reasoning_tokens,
+                cost,
             } => {
                 self.usage = Some(TokenUsage {
                     input_tokens,
@@ -719,24 +744,26 @@ impl TurnAccumulator {
                     cached_tokens,
                     cache_write_tokens,
                     reasoning_tokens,
+                    cost,
                 });
-                false
+                ConsumeOutcome::Activity
             }
             ProviderEvent::Opaque { data } => {
                 self.provider_opaque = Some(data);
-                false
+                ConsumeOutcome::Activity
             }
+            ProviderEvent::Heartbeat => ConsumeOutcome::Activity,
             ProviderEvent::Error {
                 code,
                 message,
                 retryable,
             } => {
                 self.last_error = Some((code, message, retryable));
-                true
+                ConsumeOutcome::Terminal
             }
             ProviderEvent::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason);
-                true
+                ConsumeOutcome::Terminal
             }
         }
     }
@@ -962,8 +989,8 @@ fn run_coprocess_attempt(
 
     signals.set_active_child_pgid(handle.pgid);
 
-    let timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
-    let deadline = started + timeout;
+    let idle_timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
+    let mut idle_deadline = started + idle_timeout + CORE_IDLE_GRACE;
     let mut acc = TurnAccumulator::new(stderr_mode, stream_to_stderr, text_stream_mode);
     let mut timed_out = false;
     let mut interrupted: Option<ExitCode> = None;
@@ -975,10 +1002,14 @@ fn run_coprocess_attempt(
             interrupted = Some(code);
             break;
         }
-        match handle.stdout.read_line_until(deadline, signals) {
+        match handle.stdout.read_line_until(idle_deadline, signals) {
             Ok(ReadLineOutcome::Line(line)) => {
-                if acc.consume_line(&line, stderr_tracker, tracer) {
-                    break;
+                match acc.consume_line(&line, stderr_tracker, tracer) {
+                    ConsumeOutcome::Ignored => {}
+                    ConsumeOutcome::Activity => {
+                        idle_deadline = Instant::now() + idle_timeout + CORE_IDLE_GRACE;
+                    }
+                    ConsumeOutcome::Terminal => break,
                 }
             }
             Ok(ReadLineOutcome::Eof) => {
@@ -1029,7 +1060,10 @@ fn run_coprocess_attempt(
         handle.terminate_now();
         return Err(Box::new(SingleAttemptFailure {
             code: "timeout".into(),
-            message: format!("provider timed out after {}s", provider_cfg.timeout_sec),
+            message: format!(
+                "provider idle timeout after {}s without streaming progress",
+                provider_cfg.timeout_sec
+            ),
             retryable: false,
             timed_out: true,
             output_truncated_empty: false,
@@ -1060,8 +1094,8 @@ fn run_coprocess_attempt(
             return Err(Box::new(SingleAttemptFailure {
                 code,
                 message,
-                retryable: retryable && !is_timeout,
-                timed_out: is_timeout,
+                retryable,
+                timed_out: is_timeout && !retryable,
                 output_truncated_empty: false,
                 interrupted: None,
                 provider_stderr,
@@ -1238,8 +1272,8 @@ fn run_oneshot_attempt(
     });
 
     let mut reader = BufferedStdoutReader::new(stdout_pipe);
-    let timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
-    let deadline = started + timeout;
+    let idle_timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
+    let mut idle_deadline = started + idle_timeout + CORE_IDLE_GRACE;
     let mut acc = TurnAccumulator::new(stderr_mode, stream_to_stderr, text_stream_mode);
     let mut timed_out = false;
     let mut interrupted: Option<ExitCode> = None;
@@ -1251,9 +1285,11 @@ fn run_oneshot_attempt(
             status_override = Some(signals.terminate_active_child_and_wait(&mut child));
             break;
         }
-        match reader.read_line_until(deadline, signals) {
+        match reader.read_line_until(idle_deadline, signals) {
             Ok(ReadLineOutcome::Line(line)) => {
-                acc.consume_line(&line, stderr_tracker, tracer);
+                if acc.consume_line(&line, stderr_tracker, tracer) != ConsumeOutcome::Ignored {
+                    idle_deadline = Instant::now() + idle_timeout + CORE_IDLE_GRACE;
+                }
             }
             Ok(ReadLineOutcome::Eof) => break,
             Ok(ReadLineOutcome::TimedOut) => {
@@ -1277,6 +1313,7 @@ fn run_oneshot_attempt(
 
     acc.finish_stderr_stream(stderr_tracker);
 
+    let reap_deadline = Instant::now() + COPROCESS_SHUTDOWN_GRACE;
     let status = match status_override {
         Some(st) => st,
         None => loop {
@@ -1284,8 +1321,11 @@ fn run_oneshot_attempt(
                 interrupted = Some(code);
                 break signals.terminate_active_child_and_wait(&mut child);
             }
-            match platform::wait_child_until(&mut child, Some(deadline), Some(signals.wakeup_fd()))
-            {
+            match platform::wait_child_until(
+                &mut child,
+                Some(reap_deadline),
+                Some(signals.wakeup_fd()),
+            ) {
                 Ok(ChildWaitOutcome::Exited(st)) => break Ok(st),
                 Ok(ChildWaitOutcome::SignalWakeup) => {
                     signals.drain_wakeup();
@@ -1322,7 +1362,10 @@ fn run_oneshot_attempt(
     if timed_out {
         return Err(Box::new(SingleAttemptFailure {
             code: "timeout".into(),
-            message: format!("provider timed out after {}s", provider_cfg.timeout_sec),
+            message: format!(
+                "provider idle timeout after {}s without streaming progress",
+                provider_cfg.timeout_sec
+            ),
             retryable: false,
             timed_out: true,
             output_truncated_empty: false,
@@ -1339,11 +1382,18 @@ fn run_oneshot_attempt(
     let provider_stderr = stderr_handle.join().unwrap_or_default();
     let child_exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
     if child_exit_code == ExitCode::TimeoutOrBudget.as_i32() {
+        let (code, message, retryable) = acc.last_error.unwrap_or_else(|| {
+            (
+                "timeout".into(),
+                format!("provider timed out after {}s", provider_cfg.timeout_sec),
+                false,
+            )
+        });
         return Err(Box::new(SingleAttemptFailure {
-            code: "timeout".into(),
-            message: format!("provider timed out after {}s", provider_cfg.timeout_sec),
-            retryable: false,
-            timed_out: true,
+            code,
+            message,
+            retryable,
+            timed_out: !retryable,
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,

@@ -134,12 +134,14 @@ impl ProviderRequestEnvelope {
 /// Standard non-retryable error code when an upstream model rejects image/media inputs (v1.1 §5.5).
 pub const ERROR_CODE_UNSUPPORTED_MEDIA: &str = "unsupported_media";
 
-/// Unified 5-field inclusive token usage shared across Provider events, WAL, Trace, and `on-exit.d/`
+/// Unified 5-field inclusive token usage (plus optional passthrough `cost`) shared across
+/// Provider events, WAL, Trace, and `on-exit.d/`
 /// (Sections 4.1, 6.1, 6.2, 9.2, 9.3, 9.5; strictly excluded from Canonical IR).
 ///
 /// - `input_tokens` MUST be inclusive of `cached_tokens` and `cache_write_tokens`.
 /// - `output_tokens` MUST be inclusive of `reasoning_tokens`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// - `cost` is strictly passthrough of provider-reported USD spend (never computed by kernel).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -149,6 +151,8 @@ pub struct TokenUsage {
     pub cache_write_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
 }
 
 impl TokenUsage {
@@ -171,9 +175,12 @@ impl TokenUsage {
         self.cached_tokens = Some(self.cached().saturating_add(other.cached()));
         self.cache_write_tokens = Some(self.cache_write().saturating_add(other.cache_write()));
         self.reasoning_tokens = Some(self.reasoning().saturating_add(other.reasoning()));
+        if let Some(c) = other.cost.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.cost = Some(self.cost.unwrap_or(0.0) + c);
+        }
     }
 
-    /// Return a copy with all 5 fields explicitly populated (omitted optional fields become `Some(0)`).
+    /// Return a copy with all 5 token fields explicitly populated (omitted optional fields become `Some(0)`).
     pub fn normalized_5(&self) -> Self {
         Self {
             input_tokens: self.input_tokens,
@@ -181,6 +188,7 @@ impl TokenUsage {
             cached_tokens: Some(self.cached()),
             cache_write_tokens: Some(self.cache_write()),
             reasoning_tokens: Some(self.reasoning()),
+            cost: self.cost,
         }
     }
 
@@ -190,6 +198,7 @@ impl TokenUsage {
             && self.cached() == 0
             && self.cache_write() == 0
             && self.reasoning() == 0
+            && self.cost.is_none()
     }
 }
 
@@ -217,11 +226,16 @@ pub enum ProviderEvent {
         cache_write_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
     },
     /// Provider-opaque state (e.g., encrypted reasoning signature) persisted on the assistant turn.
     Opaque {
         data: Value,
     },
+    /// Throttled liveness signal emitted while SSE `data:` frames (e.g., long tool-call arguments)
+    /// are actively streaming so `anix-core` refreshes its sliding stream-idle deadline.
+    Heartbeat,
     Error {
         code: String,
         message: String,
@@ -239,15 +253,41 @@ mod tests {
 
     #[test]
     fn provider_events_round_trip() {
+        let hb = ProviderEvent::Heartbeat;
+        let hb_s = serde_json::to_string(&hb).expect("serialize heartbeat");
+        assert_eq!(hb_s, r#"{"type":"heartbeat"}"#);
+        let hb_parsed: ProviderEvent = serde_json::from_str(&hb_s).expect("deserialize heartbeat");
+        assert_eq!(hb_parsed, hb);
+
         let evt = ProviderEvent::Usage {
             input_tokens: 4200,
             output_tokens: 380,
             cached_tokens: Some(3600),
             cache_write_tokens: Some(400),
             reasoning_tokens: Some(200),
+            cost: Some(0.0142),
         };
         let s = serde_json::to_string(&evt).expect("serialize provider event");
         let parsed: ProviderEvent = serde_json::from_str(&s).expect("deserialize provider event");
         assert_eq!(parsed, evt);
+
+        let mut acc = TokenUsage::default();
+        acc.add_assign(&TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost: Some(0.001),
+        });
+        acc.add_assign(&TokenUsage {
+            input_tokens: 50,
+            output_tokens: 10,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost: Some(0.002),
+        });
+        assert!((acc.cost.unwrap() - 0.003).abs() < 1e-9);
     }
 }
