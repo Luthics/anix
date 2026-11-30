@@ -655,9 +655,23 @@ impl SessionState {
         if self.tree_mode { self.head_id } else { None }
     }
 
+    /// Return the latest closed, resumable WAL node ID on the active lineage.
+    ///
+    /// Never returns an unclosed `assistant(tool_calls)` node, a partial `tool` result run, or an
+    /// empty assistant turn, so `cycle_end`/`run_end` `leaf_id` is ALWAYS accepted by `--leaf`.
+    fn last_closed_leaf_id(&self) -> Option<u64> {
+        if !self.tree_mode {
+            return None;
+        }
+        if self.entries.is_empty() {
+            return self.head_id;
+        }
+        last_closed_entry_node_id(&self.entries)
+    }
+
     fn reported_leaf_id(&self, cfg: &ResolvedConfig) -> Option<u64> {
         if cfg.context.is_some() && self.tree_mode {
-            self.head_id
+            self.last_closed_leaf_id()
         } else {
             None
         }
@@ -1615,7 +1629,7 @@ fn run_inference_cycle(
 
         // Capture the latest closed, fork-safe WAL leaf BEFORE appending an open assistant message
         // with pending `tool_calls`, so shell commands can safely run `anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF"`.
-        let fork_safe_leaf = state.current_parent_id();
+        let fork_safe_leaf = state.last_closed_leaf_id();
 
         if let Err(code) = state.push_message(
             assistant_msg,
@@ -2536,6 +2550,61 @@ fn diff_usage(after: TokenUsage, before: TokenUsage) -> TokenUsage {
     }
 }
 
+fn last_closed_entry_node_id(entries: &[ActiveEntry]) -> Option<u64> {
+    let mut end = entries.len();
+    while end > 0 {
+        match &entries[end - 1].message {
+            IrMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                let has_text = text.as_deref().is_some_and(|t| !t.is_empty());
+                if !tool_calls.is_empty() || !has_text {
+                    end -= 1;
+                    continue;
+                }
+                return entries[end - 1].node_id;
+            }
+            IrMessage::Tool { .. } => {
+                let mut tool_start = end;
+                while tool_start > 0
+                    && matches!(entries[tool_start - 1].message, IrMessage::Tool { .. })
+                {
+                    tool_start -= 1;
+                }
+                if tool_start > 0
+                    && let IrMessage::Assistant { tool_calls, .. } =
+                        &entries[tool_start - 1].message
+                    && !tool_calls.is_empty()
+                {
+                    let expected: HashSet<&str> =
+                        tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+                    let mut seen: HashSet<&str> = HashSet::with_capacity(expected.len());
+                    let mut has_orphan = false;
+                    for entry in &entries[tool_start..end] {
+                        if let IrMessage::Tool { tool_call_id, .. } = &entry.message {
+                            if expected.contains(tool_call_id.as_str()) {
+                                seen.insert(tool_call_id.as_str());
+                            } else {
+                                has_orphan = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !has_orphan && seen.len() == expected.len() {
+                        return entries[end - 1].node_id;
+                    }
+                    end = tool_start - 1;
+                    continue;
+                }
+                end = tool_start;
+                continue;
+            }
+            _ => return entries[end - 1].node_id,
+        }
+    }
+    None
+}
+
 fn format_usage_summary(u: TokenUsage) -> String {
     let mut extras = Vec::new();
     if u.cached() > 0 {
@@ -2556,5 +2625,105 @@ fn format_usage_summary(u: TokenUsage) -> String {
             u.output_tokens,
             extras.join(" ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anix_proto::ir::ToolCall;
+    use serde_json::json;
+
+    fn mk_entry(id: u64, message: IrMessage) -> ActiveEntry {
+        ActiveEntry {
+            node_id: Some(id),
+            message,
+            entry_usage: TokenUsage::default(),
+        }
+    }
+
+    fn mk_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: json!({"cmd": "echo hi"}),
+        }
+    }
+
+    #[test]
+    fn last_closed_entry_skips_unclosed_and_partial_tool_call_tails() {
+        let base = vec![
+            mk_entry(2, IrMessage::system(0, "sys")),
+            mk_entry(3, IrMessage::user(1, "clone repos")),
+        ];
+
+        // 1. Unclosed single tool_call assistant node (#4) -> walks back to #3.
+        let mut unclosed = base.clone();
+        unclosed.push(mk_entry(
+            4,
+            IrMessage::Assistant {
+                turn_id: 2,
+                text: None,
+                reasoning: None,
+                tool_calls: vec![mk_call("tc1")],
+                provider_opaque: None,
+                extra: BTreeMap::new(),
+            },
+        ));
+        assert_eq!(last_closed_entry_node_id(&unclosed), Some(3));
+
+        // 2. Partial parallel tool_calls (#4 expects tc1+tc2, only #5 tc1 finished) -> walks back to #3.
+        let mut partial = base.clone();
+        partial.push(mk_entry(
+            4,
+            IrMessage::Assistant {
+                turn_id: 2,
+                text: None,
+                reasoning: None,
+                tool_calls: vec![mk_call("tc1"), mk_call("tc2")],
+                provider_opaque: None,
+                extra: BTreeMap::new(),
+            },
+        ));
+        partial.push(mk_entry(
+            5,
+            IrMessage::Tool {
+                turn_id: 3,
+                tool_call_id: "tc1".into(),
+                is_error: false,
+                text: "ok".into(),
+                media: Vec::new(),
+                extra: BTreeMap::new(),
+            },
+        ));
+        assert_eq!(last_closed_entry_node_id(&partial), Some(3));
+
+        // 3. Once tc2 (#6) also finishes, closure is complete -> #6 is valid.
+        partial.push(mk_entry(
+            6,
+            IrMessage::Tool {
+                turn_id: 4,
+                tool_call_id: "tc2".into(),
+                is_error: false,
+                text: "ok2".into(),
+                media: Vec::new(),
+                extra: BTreeMap::new(),
+            },
+        ));
+        assert_eq!(last_closed_entry_node_id(&partial), Some(6));
+
+        // 4. Plain assistant reply (#7) -> #7 is valid.
+        partial.push(mk_entry(
+            7,
+            IrMessage::Assistant {
+                turn_id: 5,
+                text: Some("done".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                provider_opaque: None,
+                extra: BTreeMap::new(),
+            },
+        ));
+        assert_eq!(last_closed_entry_node_id(&partial), Some(7));
     }
 }

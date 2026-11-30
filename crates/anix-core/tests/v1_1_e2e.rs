@@ -2501,3 +2501,172 @@ for raw in sys.stdin:
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn sigint_mid_tool_call_reports_closed_leaf_id_and_resumes_cleanly() {
+    let root = make_temp_env("sigint-mid-tool-leaf");
+    let home = setup_fhs_home(&root);
+    let work = root.join("work");
+    mkdir_0755(&work);
+
+    let wal_path = root.join("session.wal.jsonl");
+    let trace_path = root.join("sigint.trace.jsonl");
+    let marker_path = root.join("tool_started.marker");
+
+    let mock_prov = root.join("mock-sigint-prov.py");
+    write_exec(
+        &mock_prov,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    user_msgs = [m for m in req["messages"] if m.get("role") == "user"]
+    if len(user_msgs) == 1:
+        cmd = 'touch "{marker}" && sleep 30'
+        print(json.dumps({{
+            "type": "tool_call",
+            "id": "tc_slow",
+            "name": "shell",
+            "arguments": {{"cmd": cmd}},
+        }}), flush=True)
+        print(json.dumps({{"type": "usage", "input_tokens": 20, "output_tokens": 10}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "tool_calls"}}), flush=True)
+    else:
+        print(json.dumps({{"type": "text_delta", "text": "RESUMED_AFTER_SIGINT_OK"}}), flush=True)
+        print(json.dumps({{"type": "usage", "input_tokens": 30, "output_tokens": 6}}), flush=True)
+        print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+"#,
+            marker = marker_path.display()
+        ),
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            mock_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("sigint.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: sigint-leaf-test\n---\nTest.\n",
+    );
+
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([
+        "-c",
+        &wal_path.display().to_string(),
+        "--trace-fd",
+        "9",
+        &script.display().to_string(),
+        "run slow command",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let child = cmd.spawn().expect("spawn anix");
+    drop(trace_file);
+
+    // Wait until the shell tool is actively executing (assistant tool_calls node already written to WAL).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shell tool to start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Interrupt mid-tool-call with SIGINT (exactly like pressing Esc in anix-agent).
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let out = child.wait_with_output().expect("wait interrupted anix");
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "expected exit 130 on SIGINT, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    let parsed_trace: Vec<anix_proto::trace::TraceEnvelope> = trace_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let cycle_end = parsed_trace
+        .iter()
+        .find(|e| e.event_type == "cycle_end")
+        .expect("expected cycle_end");
+    let run_end = parsed_trace
+        .iter()
+        .find(|e| e.event_type == "run_end")
+        .expect("expected run_end");
+    let cycle_leaf = cycle_end
+        .fields
+        .get("leaf_id")
+        .and_then(Value::as_u64)
+        .expect("expected cycle_end leaf_id");
+    let run_leaf = run_end
+        .fields
+        .get("leaf_id")
+        .and_then(Value::as_u64)
+        .expect("expected run_end leaf_id");
+    // Node 1=SessionInit, 2=System, 3=User (closed!), 4=Assistant(tool_calls=[tc_slow]) (unclosed!).
+    assert_eq!(
+        cycle_leaf, 3,
+        "cycle_end must report closed leaf #3, not unclosed #4"
+    );
+    assert_eq!(
+        run_leaf, 3,
+        "run_end must report closed leaf #3, not unclosed #4"
+    );
+
+    // Passing the reported `--leaf` to a subsequent `anix` invocation MUST succeed cleanly!
+    let mut resume_cmd = base_cmd(&home, &work);
+    resume_cmd
+        .args([
+            "-c",
+            &wal_path.display().to_string(),
+            "--leaf",
+            &cycle_leaf.to_string(),
+            &script.display().to_string(),
+            "continue after interrupt",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_fds(&mut resume_cmd, None);
+    let resume_out = resume_cmd.output().expect("resume anix with reported leaf");
+    assert_eq!(
+        resume_out.status.code(),
+        Some(0),
+        "resuming with reported leaf must succeed, stderr={}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&resume_out.stdout),
+        "RESUMED_AFTER_SIGINT_OK"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
