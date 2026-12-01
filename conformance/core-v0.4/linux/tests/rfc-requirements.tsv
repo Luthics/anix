@@ -7,9 +7,11 @@
 5.2-14	* **WAL 崩溃落盘**：每轮或每批 Maildir 消息写入后执行 `flush` + `sync_data()`（`fsync`）；消费自 `--inbox` 的 `message` 事件携带可选 `message_ids: string[]` 供崩溃重启去重。	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
 5.2-35	沿 `want_id -> parent_id` 单遍逆读	Linux 实际读取区间从 EOF 倒序行进且不重叠；大量兄弟记录不进入所选叶摘要	!test_old_leaf_reads_wal_in_one_reverse_pass_without_rereading_siblings
 7.1-04	[sandbox]	配置默认 strict 禁止在无 Landlock 时运行，CLI best-effort 覆盖后才能写入与调用 Provider	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable
-7.2-12	文件与目录属主（`st_uid`）	三个阶段分别改变文件和目录的真实 UID，允许当前用户及 root，拒绝其他属主	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
+7.2-12	1. 文件与目录属主（`st_uid`）必须为当前有效用户（`geteuid()`）或 `root`（`0`）；	三个阶段分别改变文件和目录的真实 UID，允许当前用户及 root，拒绝其他属主	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
 7.2-13	违规时立即向 `fd 2` 报错	独立核对外来 UID 的诊断、75 和对应的钩子未执行	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
 7.2-14	外部 `[compact].bin` 或自定义	对真正 Provider 与压缩器改变可执行文件属主而保持相同权限位	!test_the_provider_and_external_compactor_check_executable_ownership
 7.2-15	违规时立即向 `fd 2` 报错	可执行文件因外来 UID 被阻止时诊断准确，子进程及其最终交付均未发生	!test_the_provider_and_external_compactor_check_executable_ownership
+7.2-16	目录不存在或为空时零 fork 跳过）：调用	Linux 进程记录确认前置目录缺失或空时没有额外进程，有钩子才在 Shell 之前创建	!test_empty_and_missing_tool_hook_directories_create_no_processes
+7.2-17	目录不存在或为空时零 fork 跳过）：`shell	Linux 进程记录确认后置目录缺失或空时没有额外进程，有钩子才在 Shell 之后创建	!test_empty_and_missing_tool_hook_directories_create_no_processes
 8.4-09	`cycle_end`（严格提交屏障	观察两次应答的原子发布后才写入 cycle_end，并与 WAL 叶子和批次 ID 交叉核对	!test_inbox_orders_both_wal_syncs_before_archiving
 R8-07	Linux Landlock 只读/读写隔离	真实文件对照 cwd、XDG 运行路径、/tmp 和其他路径的读写差异	!test_linux_landlock_restricts_only_shell_writes

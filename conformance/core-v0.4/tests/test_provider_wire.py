@@ -16,6 +16,55 @@ class ProviderWire(OfflineApp):
         self.env["FIXTURE_KEY"] = "offline-test-value"
         self.script({"shell": "/bin/sh"})
 
+    # RFC §6.1-07 — 实际发出的通用工具定义只有 cmd 必填，超时和终止选项分别声明为整数与布尔值。
+    # RFC §8.1-08 — 对照 JSONL 首行与协进程请求解出的 header 字段，检查版本、可选模型参数和 meta。
+    # RFC §8.1-09 — 第二次请求的四种角色、非降序 turn_id、工具调用 ID 和结果配对都必须一致。
+    def test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes(self):
+        self.mask_contract_hook()
+        command = "printf '中文 tool output'"
+        arguments = {"cmd": command, "timeout_sec": 5, "kill_on_timeout": False}
+        expected_tool = {"id": "t-unicode", "name": "wire_exec", "arguments": arguments}
+        flow = [[dict(expected_tool, type="tool_call"), {"type": "done", "finish_reason": "tool_calls"}],
+                [{"type": "text_delta", "text": "finished"}, {"type": "done", "finish_reason": "stop"}]]
+        (self.root / "responses.json").write_text(json.dumps(flow))
+        parameters = {"routing_hint": ["蓝", 23, None]}
+        observed = {}
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_mode(mode)
+                self.script({"shell": "/bin/sh", "tool_name": "wire_exec", "output": "none", "stderr": "explicit",
+                             "max_turns": 3, "max_output_tokens": 73, "params": parameters}, prompt="fixed system")
+                self.success("--no-compact", args=("wire input",))
+                requests = self.records(self.calls)
+                first, final = [call["ir"] for call in requests]
+                header = final[0]
+                versioned = [call["wire"] if mode == "coprocess" else call["ir"][0] for call in requests]
+                record_type = "request" if mode == "coprocess" else "header"
+                # RFC-ASSERT §8.1-08
+                self.assertEqual(([(record["ir_version"], record["type"]) for record in versioned],
+                                  header["max_output_tokens"], header["params"],
+                                  {key: header["meta"].get(key) for key in ("stderr_mode", "output_mode", "cwd", "turn_budget")},
+                                  first[0]),
+                                 ([(1, record_type)] * 2, 73, parameters, {"stderr_mode": "explicit", "output_mode": "none",
+                                                                        "cwd": str(self.root), "turn_budget": 3}, header))
+                tool, = header["tools"]
+                schema = tool["parameters"]
+                # RFC-ASSERT §6.1-07
+                self.assertEqual((tool["name"], schema["type"], schema["required"],
+                                  [schema["properties"][key]["type"] for key in ("cmd", "timeout_sec", "kill_on_timeout")]),
+                                 ("wire_exec", "object", ["cmd"], ["string", "integer", "boolean"]))
+                messages = final[1:]
+                turns = [row["turn_id"] for row in messages]
+                result = messages[-1]
+                # RFC-ASSERT §8.1-09
+                self.assertEqual(([row["role"] for row in messages], turns, first[1:], messages[-2]["tool_calls"],
+                                  result["tool_call_id"], result["text"].splitlines()),
+                                 (["system", "user", "assistant", "tool"], sorted(turns), messages[:2], [expected_tool],
+                                  "t-unicode", [f'[t{result["turn_id"]}] exit=0', "中文 tool output"]))
+                observed[mode] = ({k: v for k, v in header.items() if k not in ("ir_version", "type")}, messages)
+        # RFC-ASSERT §8.1-09
+        self.assertEqual(observed.get("oneshot"), observed.get("coprocess"))
+
     # RFC §8.2-01 — 缺省 coprocess 连续处理两次推理，显式 oneshot 每次重新启动；验证六个实际驱动环境字段。
     # RFC §8.2-02 — 含缓存及推理的 usage 写入 WAL 并按字段求和，用不对称计数检出重复累加或字段交换。
     # RFC §8.2-03 — 第一轮的 opaque 对象须原样进入下一次请求，落盘后再次启动仍可恢复。

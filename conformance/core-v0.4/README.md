@@ -18,6 +18,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 Core §6.2 的控制帧列表和 Runtime §5 的辅助工具列表采用相同的全文锚点检查。两个文档分别要求真实断言。即使新增帧或工具同时漏写了测试和清单，CI 也会定位到对应原文。
 
+§6.1、§7.2、§8.1、§8.2 和 §8.4 的列表也逐行校验。两个 Provider 模式分别读取真实协议记录，比较工具 schema、可选模型参数、四种消息角色、工具配对及轮次。Trace 用例在收到真实运行事件后关闭管道读端，再让 Provider 完成。Linux 检查缺失和空的工具钩子目录都不会创建额外子进程，且存在脚本时在正确的阶段运行。无效 `cmd` 的处理与协进程信封分别见 [#99](https://github.com/Luthics/anix/issues/99) 和 [#100](https://github.com/Luthics/anix/issues/100)。
+
 Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。Linux 的附加用例用 `strace` 直接观察同一批次的暂存文件同步、关闭、改名和 WAL 两次同步。运行命令如下。
 
 ```sh
