@@ -20,6 +20,48 @@ class AgentConfig(OfflineApp):
                     # RFC-ASSERT §3.2-01, §3.2-02, §3.2-03
                     self.assertEqual([r["text"] for r in ir if r.get("role") == "system"], [body])
 
+    # RFC §3.2-05 — YAML 1.2 的布尔、空值、数值和块字符串进入实际 IR；缩进的 --- 不提前关闭 Frontmatter。
+    def test_frontmatter_yaml_types_and_block_delimiter_reach_provider_ir(self):
+        self.mask_contract_hook()
+        frontmatter = (
+            "#!/usr/bin/env anix\n---\n"
+            "params:\n"
+            "  legacy_words: [yes, no, on, off]\n"
+            "  truth_values: [true, false, null, ~]\n"
+            "  numbers: [0o12, 0xA, 12]\n"
+            "  block: |-\n"
+            "    first\n"
+            "    ---\n"
+            "    最后一行\n"
+            "---\n\n正文\n"
+        )
+        self.agent.write_text(frontmatter)
+        self.success("-q")
+        request, = self.records(self.calls)
+        header, *messages = request["ir"]
+        # RFC-ASSERT §3.2-05
+        self.assertEqual((header["params"], [row["text"] for row in messages if row.get("role") == "system"]),
+                         ({"legacy_words": ["yes", "no", "on", "off"],
+                           "truth_values": [True, False, None, None],
+                           "numbers": [10, 10, 12], "block": "first\n---\n最后一行"}, ["正文"]))
+
+    # RFC §3.2-06 — 开始分隔必须位于首行或 shebang 后第一行；带同一行其它文字的 --- 是正文。
+    def test_frontmatter_delimiter_must_stand_at_the_start_of_the_script(self):
+        self.mask_contract_hook()
+        for prefix, prompt in [
+            ("", "--- ordinary text\nrest"),
+            ("#!/usr/bin/env anix\n", "--- ordinary text\nrest"),
+            ("\n", "---\nmodel: misleading\n---\nrest"),
+            ("#!/usr/bin/env anix\n\n", "---\nmodel: misleading\n---\nrest"),
+        ]:
+            with self.subTest(prefix=prefix, prompt=prompt):
+                self.agent.write_text(prefix + prompt)
+                self.success("-q")
+                call, = self.records(self.calls)
+                # RFC-ASSERT §3.2-06
+                self.assertEqual((call["model"], [row["text"] for row in call["ir"] if row.get("role") == "system"]),
+                                 ("config-model", [prompt]))
+
     # RFC §3.2-04 — 无效 UTF-8、未闭合分隔、错误 YAML 与未定义字段分别导致静态失败。
     # RFC §3.4-01 — 解析失败发生在首次 WAL 写入与 Provider 调度之前，诊断写入 stderr。
     # RFC §5.4-06 — 语法和字段错误对外返回 EX_USAGE。

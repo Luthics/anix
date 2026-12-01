@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shlex
 import subprocess
 
 from offline_app import OfflineApp
@@ -82,6 +83,60 @@ class EntryPoints(OfflineApp):
             self.config.write_text(self.config.read_text().replace(str(self.root / "first"), path))
             # RFC-ASSERT §2-03
             self.assertEqual(self.success().stdout, b"driver-1")
+
+    # RFC §2-05 — Shell 首词和外部压缩器都必须从同一规则选择真实可执行文件，分别观察工具结果与下一次请求。
+    # RFC §2-06 — 同一套独立 POSIX 组件可通过公开配置替换发行包的 Shell 与摘要器，Provider 仍交付两轮结果。
+    def test_alternate_shell_and_compactor_follow_the_same_component_resolution(self):
+        name = "rfc-component"
+        folders = [self.root / "first path", self.root / "second path", self.root / ".local/libexec/anix"]
+        for folder, label in zip(folders, ("first", "second", "private")):
+            folder.mkdir(parents=True)
+            candidate = folder / name
+            candidate.write_text("#!/bin/sh\n"
+                                 'if [ "$#" -gt 0 ]; then\n'
+                                 f'  printf "shell-{label}|%s|%s|%s" "$1" "$2" "$3"\n'
+                                 "else\n"
+                                 "  cat > compact-request\n"
+                                 f"  printf 'summary-{label}'\n"
+                                 "fi\n")
+            candidate.chmod(0o700)
+        self.env["PATH"] = ":".join(map(str, [*folders[:2], "/usr/bin", "/bin"]))
+        frames = [[{"type": "tool_call", "name": "shell", "id": "resolve", "arguments": {"cmd": "body words"}},
+                   {"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "after shell"}, {"type": "done", "finish_reason": "stop"}]]
+        responses = self.root / "responses.json"
+        compact_request = self.root / "compact-request"
+        direct = folders[1] / name
+        for selector, modes, source in [
+            (name, (0o700, 0o700), "first"),
+            (name, (0o600, 0o700), "second"),
+            (name, (0o600, 0o600), "private"),
+            (str(direct.relative_to(self.root)), (0o700, 0o700), "second"),
+            ("~/" + str(direct.relative_to(self.root)), (0o700, 0o700), "second"),
+            (str(direct), (0o700, 0o700), "second"),
+        ]:
+            with self.subTest(selector=selector, modes=modes):
+                for folder, mode in zip(folders, modes):
+                    (folder / name).chmod(mode)
+                self.script({"shell": shlex.join([selector, "prefix one"])})
+                responses.write_text(json.dumps(frames))
+                outgoing = self.success("-q", "--no-compact")
+                tool, = [row for row in self.records(self.calls)[-1]["ir"] if row.get("role") == "tool"]
+                # RFC-ASSERT §2-05, §2-06
+                self.assertEqual((tool["text"].splitlines()[-1], outgoing.stdout),
+                                 (f"shell-{source}|prefix one|-c|body words", b"after shell"))
+
+                responses.unlink()
+                compact_request.unlink(missing_ok=True)
+                self.script({"shell": "none"})
+                self.configure(extra="[compact]\nbin=" + json.dumps(selector))
+                outgoing = self.success("-q", "--compact-threshold", "1", args=("compact this prompt",))
+                request, = self.records(self.calls)
+                compact_input = self.records(compact_request)
+                # RFC-ASSERT §2-05, §2-06
+                self.assertEqual((any(f"summary-{source}" in row.get("text", "") for row in request["ir"]),
+                                  any(row.get("text") == "compact this prompt" for row in compact_input),
+                                  outgoing.stdout), (True, True, b"answer"))
 
     # RFC §3.4-07 — 合并完成后拒绝无工具配 explicit、找不到或不可执行的 shell、缺少上下文的 leaf 及 leaf=0。
     # RFC §3.4-24 — 找不到的路径与确实存在但缺少执行权限的 Shell 均在打开 WAL 前拒绝。
