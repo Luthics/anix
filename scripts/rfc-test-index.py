@@ -199,9 +199,9 @@ def check_table_rows(lines, sections, requirements, tables):
             raise ValueError(f"{RFC}:{first + 1} empty table in §{section}")
 
 
-def read_requirements(root, *, checked_tables=CONTRACT_TABLES):
+def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None):
     # LF bytes match GitHub source line anchors even in tables.
-    lines = (root / RFC).read_bytes().decode("utf-8").split("\n")
+    lines = (spec_path or root / RFC).read_bytes().decode("utf-8").split("\n")
     versions = [m[1] for line in lines if (m := re.match(r"^\*\*版本\*\*.*?\b(v\d+\.\d+\.\d+)\b", line))]
     if len(versions) != 1:
         raise ValueError(f"{RFC}: expected one version")

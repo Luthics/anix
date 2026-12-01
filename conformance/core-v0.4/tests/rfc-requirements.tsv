@@ -1,0 +1,13 @@
+5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
+5.2-04	全量校验 UTF-8	只含损坏记录的非空 WAL 必须报错	!test_fsck_rejects_a_file_containing_only_invalid_records #68
+5.2-05	拓扑序 `parent_id < id`	有效前缀后的文本或拓扑损坏必须报错	!test_fsck_rejects_corruption_after_a_valid_prefix
+5.2-06	尾行损坏一律	损坏尾行的两种恢复入口均保留原 WAL 并拒绝推理	!test_corrupt_tail_stops_resume_before_provider_dispatch
+5.2-07	未闭合 `tool_calls` 严格退出	显式恢复部分工具批次须拒绝，恢复闭合祖先后请求历史完整	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
+5.2-08	`branch_base` 可达性	逐层检验祖先可达性与恢复后的重放	!test_fsck_follows_branch_base_references_beyond_the_immediate_parent
+5.2-09	旧线性格式/分节头	显式选取无效叶子时返回 2 并保留现有文件	!test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals
+5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
+6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path
+6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
+8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
