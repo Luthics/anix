@@ -129,7 +129,7 @@
 6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock
 6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
 6.1-04	捕获输出拼接	通过实际参考执行器或审批器出具模型可见的工具状态、捕获结果与摘要	!test_msh_session_environment_and_merged_output_reach_the_model !test_nul_output_is_preserved_only_in_a_private_binary_artifact !test_high_control_character_density_is_treated_as_binary_output !test_ansi_cleanup_keeps_only_the_latest_progress_frame !test_msh_folds_only_above_default_and_configured_output_limits !test_deny_allowlist_and_fail_on_deny_control_actual_execution
-6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path
+6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
@@ -137,6 +137,8 @@
 6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
 6.2-07	全量压缩帧	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 6.2-08	收到对应 `Anix-In-Reply-To: <id>`	超过 36 KB 的实际命令登记租约，完成回信释放相同 ID	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
+6.2-09	单帧上限 64 KB	大体积 Unicode Markdown 经 aplan 仅产出合规单行帧	!test_aplan_bounds_a_large_unicode_checklist_to_one_control_frame #14
+6.2-10	校验 MIME 白名单后原样附加	同批有效 aview 图片和无效 MIME，只有有效项保留为工具附件	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter #16
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
@@ -154,6 +156,8 @@
 8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.1-03	仅传 `{mime, path}` 延迟读盘	核对 Provider 端真实附件结构及延迟读取	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
 8.1-04	工具调用严格闭合	三种分片方言生成同一真实闭合工具对，精确比对 WAL 与下次 HTTP 请求	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
+8.1-05	仅传 `{mime, path}` 延迟读盘	真实 PNG 在三个适配器的 HTTP 请求中逐字节还原，WAL 只有路径引用	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
+8.1-06	仅传 `{mime, path}` 延迟读盘	同一路径换内容后，重启读取新文件而保留原有 WAL	!test_adapter_reads_replaced_media_from_the_persisted_path_on_resume
 8.2-01	公共环境变量	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
@@ -165,6 +169,7 @@
 8.2-09	`opaque` 状态透传	Anthropic 已签名 thinking 从真实 WAL 逐字还原到下一进程的 HTTP 消息	!test_anthropic_merges_neighboring_users_and_replays_signed_thinking
 8.2-10	包含式 5 字段	三种真实 SSE 用量经适配进入 WAL 和 Trace，校验大整数与包含式汇总	!test_normalizes_real_upstream_usage_into_inclusive_wal_and_trace_fields
 8.2-11	`opaque` 状态透传	实际 Responses 的加密 reasoning 与响应头在 WAL 保存并按分支回放	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage
+8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
@@ -181,6 +186,8 @@
 8.4-13	`tool_start`	没有终止 SSE 帧时工具尚未执行，终止后出现一次实际执行记录	!test_responses_tool_argument_progress_outlives_the_provider_idle_timeout
 8.4-14	`provider_error`	真实失败的先后关系和重试次数同时可从 HTTP 与 Trace 读出	!test_reference_adapter_failure_is_reported_and_retried_once_by_core
 8.4-15	`provider_error`	空闲超时标记不可重试，尚未闭合的工具未执行	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
+8.4-16	公共信封含	计划出现及清空事件都在同一工具调用之内，并遵循真实 Trace 信封字段	!test_live_plan_updates_are_ephemeral_across_tool_execution_and_wal_resume #85
+8.4-17	`provider_error`	真实媒体不支持错误作为单次不可重试错误被 Trace 记录	!test_reference_http_rejection_of_a_real_image_is_never_retried
 R2-01	| **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |	用户 PATH 中的公开入口运行实际版本命令并保留原有文件	!test_source_and_release_installers_publish_the_fhs_layout
 R2-02	| **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |	msh 可执行文件安装到私有组件目录	!test_source_and_release_installers_publish_the_fhs_layout
 R2-03	| **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |	审批包装器安装到同一私有目录	!test_source_and_release_installers_publish_the_fhs_layout
@@ -199,6 +206,13 @@ R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并�
 R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-03	ask` 先查白名单	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal
 R4-04	打开 `/dev/tty` 提供	裁决器退出 2 后用真终端按 y、n、e 验证原命令、拒绝及编辑后的命令	!test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
+R5-01	aview [--max-dim 1568]	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
+R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
+R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
+R5-04	支持标准输入 Markdown 清单	从 Markdown 与五个 CLI 状态选项发出同一计划，clear 发空列表	!test_aplan_markdown_flags_and_clear_publish_exact_steps
+R5-05	支持标准输入 Markdown 清单	大型多字节计划输出仍为有效 JSONL 且保留开头的条目顺序	!test_aplan_bounds_a_large_unicode_checklist_to_one_control_frame
+R5-06	而不写入 WAL	私人计划标题只进 Trace，Provider 历史与 WAL 没有标题或计划事件	!test_live_plan_updates_are_ephemeral_across_tool_execution_and_wal_resume
+R5-07	向 `$ANIX_CTL` 写入 `media` 帧	aview 生成的实际 0600 PNG 经工具绑定，再由真实三个方言发送	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
 R6-01	免鉴权本地端点自动省略	核对真实 Chat 请求路径及按配置出现或省略的 Authorization	!test_chat_alias_and_optional_loopback_authorization_in_both_modes
 R6-02	单二进制通过 `argv[0]`	三种软链分别命中真实方言路径并返回工具结果	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
 R6-03	合并相邻同角色消息	合并相邻用户输入，验收默认 ephemeral 缓存和显式关闭	!test_anthropic_merges_neighboring_users_and_replays_signed_thinking

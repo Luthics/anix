@@ -57,6 +57,19 @@ jobs:
       - name: Verify the traceability checker
         if: ${{ !cancelled() }}
         run: python3 -B -m unittest discover -s harness/scripts -p test_rfc_index.py
+      - name: Ensure an aview PDF renderer is available
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if command -v pdftoppm || command -v mutool || command -v gs; then
+            exit 0
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          else
+            brew install poppler
+          fi
       - name: Verify current RFC links and run every linked assertion
         if: ${{ !cancelled() }}
         run: python3 -B harness/conformance/core-v0.4/check.py application

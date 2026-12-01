@@ -47,3 +47,5 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 参考 `msh` 用例在实际 Shell 后代和下一份 Canonical IR 中核对非交互环境、独立进程组、ANSI 与 CR 清洗、二进制抑制和输出折叠的等值与超限边界。另以真实信号和文件锁核对超时清理，以一条超过 36 KB 的本地命令验证实际 reaper 的退出记录、Maildir 回信和租约释放。参考 `anix-approve` 用例覆盖拒绝模式、外部裁决器及真实控制终端的放行、拒绝和编辑。跟踪记录见 [reaper 正文 #82](https://github.com/Luthics/anix/issues/82) 和 [控制字节抑制 #83](https://github.com/Luthics/anix/issues/83)。
 
 参考 Provider 用例通过环回 HTTP 验收三个真实适配器软链，分别检查认证、SSE 工具分片、使用量、可重试失败和 WAL 重放的签名或加密状态。长工具参数用例按节奏发送分片到 Responses 并延后终止帧，另有保持连接但暂停传输的空闲超时对照。相关记录见 [长工具参数复测 #33](https://github.com/Luthics/anix/issues/33#issuecomment-7324392200) 和 [默认路由头 #84](https://github.com/Luthics/anix/issues/84)。
+
+`aview` 用例通过实际匿名管道核对图片和多页 PDF 的逐帧交付，使用系统安装的 `pdftoppm`、`mutool` 或 `gs` 渲染 PDF。真实 PNG 经 Core 进入三个环回适配器，核对 MIME 筛选、请求中的原始字节、错误重试和 WAL 续跑时的延迟读取。重复、乱序和部分失败的选页行为见 [#54](https://github.com/Luthics/anix/issues/54#issuecomment-7324806861)。`aplan` 验收两种输入格式、清空和控制帧尺寸，再通过 Core 跟踪计划更新及清空，核对 WAL、Provider 上下文和重启后的 Trace。扩展契约见 [#85](https://github.com/Luthics/anix/issues/85)。
