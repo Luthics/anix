@@ -382,6 +382,7 @@ class TreeWal(unittest.TestCase):
 
     # RFC §5.2-18 — 两条固定种子的操作序列交错选叶、默认续写和跨文件 fork，每轮 Provider 历史与独立模型比对。
     # RFC §5.2-19 — 每次操作均检查非活动 WAL 的字节保持不变；对所有生成的文件执行真实 fsck。
+    # RFC §3.1-13 — 混合默认续写与显式 --leaf，逐轮对照独立模型给出的祖先历史。
     def test_generated_fork_histories_match_independent_parent_path_model(self):
         for seed in (17, 9407):
             rng = random.Random(seed)
@@ -406,7 +407,7 @@ class TreeWal(unittest.TestCase):
                         selector = None if step % 4 == 0 else parent
                     answer = f"seed-{seed}-step-{step}"
                     history = self.turn(dest, answer, selector)
-                    # RFC-ASSERT §5.2-18
+                    # RFC-ASSERT §5.2-18, §3.1-13
                     self.assertEqual(history, expected)
                     leaf = self.records(dest)[-1]["id"]
                     model[dest][leaf] = [*expected, answer]

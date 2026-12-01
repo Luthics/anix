@@ -103,10 +103,47 @@ class Lifecycle(OfflineApp):
         self.assertEqual([r["text"] for r in self.records(self.wal) if r.get("role") == "user"],
                          ["input", "after-unlock"])
 
+    # RFC §3.1-02 — 裸 --lock-wait 在真实冲突期间跨过一秒期限，且两种终止信号仍可中断。
+    # RFC §5.2-10 — 等锁中断时，已有 WAL 字节完整，Provider 没有收到后续请求。
+    def test_unbounded_wal_lock_wait_remains_interruptible(self):
+        self.success("-q", "-c", self.wal)
+        self.calls.unlink()
+        prefix = self.wal.read_bytes()
+        with self.wal.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(signal=sig.name):
+                    argv = [self.binary, "-q", "-c", self.wal, "--lock-wait", self.agent, "--", "never dispatched"]
+                    with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                        try:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                process.wait(timeout=1.1)
+                            process.send_signal(sig)
+                            stdout, stderr = process.communicate(timeout=6)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.communicate(timeout=5)
+                    # RFC-ASSERT §3.1-02
+                    self.assertEqual((process.returncode, stdout), (128 + sig.value, b""), stderr)
+                    # RFC-ASSERT §5.2-10
+                    self.assertEqual((self.calls.exists(), self.wal.read_bytes() == prefix), (False, True))
+
+    # RFC §3.1-20 — --idle-timeout 0 的空队列在实际进入 idle 后跨过一秒，不自行退出或触发 Provider。
+    def test_zero_idle_timeout_remains_live_with_no_pending_hold(self):
+        self.start_inbox(idle=0, args=())
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.child.wait(timeout=1.25)
+        idles = [row["active_holds"] for row in self.events() if row["type"] == "idle"]
+        # RFC-ASSERT §3.1-20
+        self.assertEqual((self.child.poll(), idles, self.calls.exists()), (None, [0], False))
+
     # RFC §5.3-02 — 等待真实 idle 后逐个发送 SIGINT、SIGTERM；验证返回 130/143、回执、释放 WAL 锁。
     # RFC §5.3-03 — SIGTERM 运行与 SIGINT 相同的退出通知及清理流程。
     # RFC §4.3-13 — 信号退出的 Maildir 通知携带过程状态、发送者与先前指定的关联 ID。
     # RFC §5.4-03 — 两种信号的进程状态均须等于 128 + 信号编号。
+    # RFC §3.1-22 — CLI --notify-id 向信号退出的通知写入唯一的相关 ID。
     def test_interrupt_and_terminate_notify_and_release_writer_lock(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=sig):
@@ -116,7 +153,7 @@ class Lifecycle(OfflineApp):
                 # RFC-ASSERT §5.3-02, §5.3-03, §5.4-03
                 self.assertEqual(code, 128 + sig)
                 notices = [notification(f) for f in inbox_files(self.notify)]
-                # RFC-ASSERT §4.3-13
+                # RFC-ASSERT §4.3-13, §3.1-22
                 self.assertEqual([(h["Anix-Exit-Code"], h["Anix-In-Reply-To"], h["Anix-From"]) for h, _ in notices],
                                  [(str(code), "lifecycle", "sample")])
                 with self.wal.open("rb") as wal:
@@ -173,6 +210,7 @@ class Lifecycle(OfflineApp):
     # RFC §4.3-15 — 锁冲突、超时及钩子中止均须将非空错误摘要交给外部收件人。
     # RFC §5.4-04 — 正常完成返回 EX_OK；通知中包含本轮短答的摘要。
     # RFC §5.4-05 — pre-tool 钩子请求外部介入时，整个进程和对外通知都返回 75。
+    # RFC §3.1-22 — CLI --notify 路径收到真实成功、失败、门禁、超时的独立退出通知。
     def test_notify_for_success_runtime_failure_gate_and_timeout(self):
         self.script({"shell": "/bin/sh"})
         notice = self.root / "status"
@@ -195,11 +233,11 @@ class Lifecycle(OfflineApp):
                         (self.root / "responses.json").write_text(json.dumps([frames]))
                     r = self.invoke(*options)
                 notices = inbox_files(notice)
-                # RFC-ASSERT §4.3-14
+                # RFC-ASSERT §4.3-14, §3.1-22
                 self.assertEqual((r.returncode, len(notices)), (want, 1), r.stderr)
                 h, body = notification(notices[0])
                 notices[0].unlink()
-                # RFC-ASSERT §4.3-14
+                # RFC-ASSERT §4.3-14, §3.1-22
                 self.assertEqual((h.get("Anix-Exit-Code"), h.get("Anix-From"), h.get("Anix-In-Reply-To")),
                                  (str(want), "sample", None))
                 if case == "success":
@@ -358,6 +396,7 @@ for line in sys.stdin:
                          (str(self.inbox), 1, False))
 
     # RFC §4.3-26 — 第一封唤醒已空闲的收件人，另外两封在去抖窗口内独立发布；三个 ID 合成一个 ASCII 有序批次。
+    # RFC §3.1-21 — CLI --inbox-debounce-ms 合并不同时间实际到达的信，按文件名排序。
     def test_debounce_collects_later_arrivals_into_one_sorted_cycle(self):
         self.start_inbox(debounce=1800, args=())
         publish(self.inbox, "z-first-arrival", {"Anix-Message-Id": "Z"}, b"last by filename")
@@ -371,7 +410,7 @@ for line in sys.stdin:
         sent = [r["text"] for c in calls for r in c["ir"] if r.get("role") == "user"]
         expected = ["first by filename", "second by filename", "last by filename"]
         body_order = [line for line in "\n".join(sent).splitlines() if line in expected]
-        # RFC-ASSERT §4.3-26
+        # RFC-ASSERT §4.3-26, §3.1-21
         self.assertEqual((len(calls), len(sent), [r["message_ids"] for r in users], body_order,
                           sorted(p.name for p in (self.inbox / "done").iterdir())),
                          (1, 1, [["A", "B", "Z"]], expected, ["A-next-arrival", "b-final-arrival", "z-first-arrival"]))

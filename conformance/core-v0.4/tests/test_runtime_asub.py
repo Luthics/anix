@@ -184,6 +184,7 @@ class RuntimeAsub(OfflineApp):
     # RFC §4.3-33 — 子 Provider 停在套接字屏障时，父进程经过 idle 限期仍活着；收到对应通知后只释放一次。
     # RFC §4.3-34 — 子退出将正文、状态及同一关联 ID 原子交付到真实父 Maildir。
     # RFC §8.4-20 — hold 与 idle 事件以及单次后台任务通知可关联到父 Trace、Provider 轮次和 WAL。
+    # RFC §3.1-20 — 队列空且存在活跃租约时跨过空闲期限，收到关联信后才允许退出。
     def test_asub_async_preserves_the_parent_until_the_matching_completion_mail(self):
         driver = self.root / "second"
         shebang, _, provider = driver.read_bytes().partition(b"\n")
@@ -223,7 +224,7 @@ with socket.socket(socket.AF_UNIX) as barrier:
                         initial = self.wait_for_active_idle(parent)
                         with self.assertRaises(subprocess.TimeoutExpired):
                             parent.wait(timeout=1.25)
-                        # RFC-ASSERT §4.3-33
+                        # RFC-ASSERT §4.3-33, §3.1-20
                         self.assertEqual((parent.poll(), list((inbox / "done").iterdir())), (None, []))
                         connection.sendall(b"G")
                     output, errors = parent.communicate(timeout=10)
@@ -234,7 +235,7 @@ with socket.socket(socket.AF_UNIX) as barrier:
         events = self.complete_trace()
         started, = [row for row in initial if row["type"] == "hold_started"]
         released, = [row for row in events if row["type"] == "hold_released"]
-        # RFC-ASSERT §4.3-33
+        # RFC-ASSERT §4.3-33, §3.1-20
         self.assertEqual((parent.returncode, started["id"], started["deadline_sec"],
                           released["id"], released.get("reason"), any(row["type"] == "hold_expired" for row in events)),
                          (0, job, 20, job, "in_reply_to", False), errors)

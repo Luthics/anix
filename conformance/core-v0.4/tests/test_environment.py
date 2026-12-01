@@ -37,6 +37,7 @@ class Environment(OfflineApp):
                                   result.stdout, b"[usage]" in result.stderr), expected)
 
     # RFC §3.4-11 — 同一输入在三种来源下交替启停自动压缩。摘要请求 tools 为空，普通推理有 shell。
+    # RFC §3.1-16 — CLI --compact-threshold 和 --no-compact 覆盖脚本及环境，改变真实摘要调用次数。
     def test_compact_threshold_environment_can_be_overridden_at_cli(self):
         self.mask_contract_hook()
         self.script({"shell": "/bin/sh", "max_tokens": 1024, "compact_threshold": 0})
@@ -48,7 +49,7 @@ class Environment(OfflineApp):
                     self.env["ANIX_COMPACT_THRESHOLD"] = setting
                 self.success(*options, args=("x" * 950,))
                 tools = [[tool["name"] for tool in call["ir"][0]["tools"]] for call in self.records(self.calls)]
-                # RFC-ASSERT §3.4-11
+                # RFC-ASSERT §3.4-11, §3.1-16
                 self.assertEqual(tools, expected)
 
     # RFC §3.4-12 — 环境中的非法枚举值、不可执行 shell、越界数值在 WAL 打开与 Provider 启动前返回 2。
@@ -105,6 +106,7 @@ class Environment(OfflineApp):
                                  (2, True, False, True), result.stderr)
 
     # RFC §3.4-16 — 空队列按 ANIX_IDLE_TIMEOUT 退出。CLI 有效值应覆盖不能解析的环境值。
+    # RFC §3.1-20 — 明确指定 --idle-timeout 1 时，空队列达到限制后才退出。
     def test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides(self):
         for value, options in [("1", []), ("invalid", ["--idle-timeout", "1"])]:
             with self.subTest(value=value):
@@ -112,17 +114,19 @@ class Environment(OfflineApp):
                 before = time.monotonic()
                 result = self.success("--inbox", self.root / "empty", *options, args=())
                 events = self.records(self.trace)
-                # RFC-ASSERT §3.4-16
+                # RFC-ASSERT §3.4-16, §3.1-20
                 self.assertEqual((time.monotonic() - before >= 1, result.stdout,
                                   any(event["type"] == "idle" for event in events), self.calls.exists()),
                                  (True, b"", True, False))
 
     # RFC §4.1-03 — 通过环境选可写 fd 3；CLI 切换至 fd 4；拒绝不可写读端及低编号。
     # RFC §3.4-17 — 同时提供两个真实可写描述符，只有优先级较高的通道收到 Trace。
+    # RFC §3.1-18 — CLI --trace-fd 选择实际写端，环境指定的写端保留为空。
     def test_trace_descriptor_environment_and_cli_use_separate_streams(self):
         route = 'exec "$@" 3>env-trace 4>cli-trace 5</dev/null'
         for value, options, written, code in [("3", [], "env-trace", 0),
                                                ("3", ["--trace-fd=4"], "cli-trace", 0),
+                                               ("3", ["--trace-fd", "4"], "cli-trace", 0),
                                                ("5", [], None, 2), ("2", [], None, 2)]:
             with self.subTest(value=value, options=options):
                 self.env["ANIX_TRACE_FD"] = value
@@ -132,7 +136,7 @@ class Environment(OfflineApp):
                                         capture_output=True, timeout=8)
                 seen = {name: [row["type"] for row in self.records(self.root / name)]
                         for name in ("env-trace", "cli-trace")}
-                # RFC-ASSERT §4.1-03, §3.4-17
+                # RFC-ASSERT §4.1-03, §3.4-17, §3.1-18
                 self.assertEqual((result.returncode, {name for name, events in seen.items() if events}),
                                  (code, {written} if written else set()), result.stderr)
                 if written:

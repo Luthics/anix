@@ -196,6 +196,7 @@ class Maildir(unittest.TestCase):
 
     # RFC §4.1-04 — 三种静态契约分别交付 Provider 文本、真实 ANIX_OUT 字节或空内容。
     # RFC §4.3-29 — 用真实异步等待方核对同步应答逐字等于该轮 stdout，且准确匹配请求 ID。
+    # RFC §3.1-15 — CLI -o 的三种模式分别决定真实 stdout 与同步答复内容。
     def test_wait_replies_contain_only_the_current_cycle_fd_one_delivery(self):
         self.configure_receiver()
         for mode, expected in (("reply", ANSWER.encode()), ("explicit", "工件\n\n".encode()), ("none", b"")):
@@ -213,7 +214,7 @@ class Maildir(unittest.TestCase):
                 reply_dir = Path(headers["Anix-Reply-To"])
                 output = self.receive(*args)
                 reply, stderr = waiter.communicate(timeout=6)
-                # RFC-ASSERT §4.1-04
+                # RFC-ASSERT §4.1-04, §3.1-15
                 self.assertEqual(output, expected)
                 # RFC-ASSERT §4.3-29
                 self.assertEqual((reply, waiter.returncode, reply_dir.exists()), (expected, 0, False), stderr)
@@ -225,6 +226,7 @@ class Maildir(unittest.TestCase):
     # RFC §4.3-07 — 纯文本与缺失 Message-Id 的头部使用文件名；正文里的 Anix-* 行不应当作头部丢弃。
     # RFC §4.3-08 — 同一批的两个应答都要携带原 ID、该轮 fd 1 的完整内容和状态；初始轮输出不得混入。
     # RFC §4.3-12 — 首轮 Provider 仍可看到预置的三封 new/ 信件，批次 Provider 已可看到提交的首轮助手节点。
+    # RFC §3.1-19 — 通过 --inbox 启动收件者，首轮位置输入在队列信件之前处理并提交。
     def test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer(self):
         self.configure_receiver()
         peers = [make_maildir(self.root / f"peer-{n}") for n in range(2)]
@@ -237,7 +239,7 @@ class Maildir(unittest.TestCase):
         turns = [[r["text"] for r in c["request"] if r.get("role") == "user"] for c in calls]
         first, batch = turns
         initial_replies = [r["text"] for r in calls[1]["wal"] if r.get("role") == "assistant"]
-        # RFC-ASSERT §4.3-12
+        # RFC-ASSERT §4.3-12, §3.1-19
         self.assertEqual((calls[0]["queues"]["new"], initial_replies), (["A", "B", "c"], [ANSWER]))
         self.assertEqual(len(batch), 2)
         text = batch[-1]

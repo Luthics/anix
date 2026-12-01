@@ -70,6 +70,30 @@ class IndexChecks(unittest.TestCase):
         self.mutate(self.catalog, "!test_default", "#12 TODO", "table row needs executable test evidence")
         self.mutate(self.spec, "| unknown |", "| default |", "duplicate table key")
 
+    def test_option_bullets_require_full_source_and_executable_backlinks(self):
+        title = "核心 CLI 选项（优先级最高）："
+        option = "* `--known` carries a value."
+        start, _, remaining = self.spec.read_text().partition("\n")
+        baseline = f"{start}\n### 3.1 CLI\n{title}\n\n{option}\n\n~~~text\n* synthetic example\n~~~\n\n{remaining}"
+        self.spec.write_text(baseline)
+        original = self.catalog.read_text()
+        entry = f"3.1-01\t{option}\t验证命令行选项\t!test_default\n"
+        self.catalog.write_text(original + entry)
+        index = runpy.run_path(str(Path(__file__).with_name("rfc-test-index.py")))
+        read = partial(index["read_requirements"], self.root, checked_bullets={"3.1": title}, checked_tables={})
+        _, rows = read()
+        self.assertEqual(rows["3.1-01"].line, 5)
+        self.spec.write_text(baseline.replace("~~~\n\n", "~~~\n\n* `--future` needs a witness.\n\n"))
+        with self.assertRaisesRegex(ValueError, r"full-line executable witness: .*--future"):
+            read()
+        self.spec.write_text(baseline)
+        self.catalog.write_text(original + entry.replace(option, "--known"))
+        with self.assertRaisesRegex(ValueError, "option needs a full-line executable witness"):
+            read()
+        self.catalog.write_text(original + entry.replace("!test_default", "#12 TODO"))
+        with self.assertRaisesRegex(ValueError, "option needs a full-line executable witness"):
+            read()
+
     def test_rejects_missing_stale_duplicate_or_ambiguous_anchors(self):
         self.mutate(self.spec, "Default is reply.", "Default changed.", "0 matches")
         self.mutate(self.spec, "Default is reply.", "Default is reply.\nDefault is reply.", "2 matches")

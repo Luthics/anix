@@ -46,6 +46,7 @@ class AgentConfig(OfflineApp):
     # RFC §3.3-02 — provider 必须能从配置解析，按实际启动的可执行文件区分两个离线后端。
     # RFC §3.3-03 — model 不得为空，观察 Provider 实际收到的 ANIX_MODEL。
     # RFC §3.4-02 — 配置、frontmatter、环境和 CLI 四层逐层覆盖，各层保留时选择最高者。
+    # RFC §3.1-14 — CLI 的 --provider 与 --model 覆盖脚本及环境，正确选择实际驱动。
     def test_provider_and_model_precedence_through_driver(self):
         for fm, env, cli, expected in [
             ({}, {}, [], ("first", "config-model")),
@@ -60,7 +61,7 @@ class AgentConfig(OfflineApp):
                 self.env.update(env)
                 self.success(*cli)
                 call, = self.records(self.calls)
-                # RFC-ASSERT §3.3-02, §3.3-03, §3.4-02
+                # RFC-ASSERT §3.3-02, §3.3-03, §3.4-02, §3.1-14
                 self.assertEqual((call["provider_bin"], call["model"]), expected)
         self.env.pop("ANIX_MODEL")
         self.env.pop("ANIX_PROVIDER")
@@ -74,6 +75,7 @@ class AgentConfig(OfflineApp):
     # RFC §3.3-04 — shell=none 清空 tools，启用 shell 时只公布一个工具。
     # RFC §3.3-05 — 默认工具名 shell，自定义名保留字母、下划线、连字符与数字；非法名称启动失败。
     # RFC §8.1-01 — 对照实际请求的首行，核实协议版本、header 类型、工具和 cwd。
+    # RFC §3.1-14 — CLI --shell 关闭工具或选择带参数的执行链，观察启动 Trace 与实际 Provider 工具列表。
     def test_shell_capability_changes_canonical_header(self):
         for fields, names in [({"shell": "none"}, []), ({"shell": "/bin/sh"}, ["shell"]),
                               ({"shell": "/bin/sh", "tool_name": "shell_test-2"}, ["shell_test-2"])]:
@@ -83,23 +85,34 @@ class AgentConfig(OfflineApp):
             # RFC-ASSERT §3.3-04, §3.3-05, §8.1-01
             self.assertEqual((header["type"], header["ir_version"], header["meta"]["cwd"],
                               [t["name"] for t in header["tools"]]), ("header", 1, str(self.root), names))
+        self.script({"shell": "/bin/sh"})
+        for configured, expected in (("none", []), ("/bin/sh -e", ["shell"])):
+            self.success("--shell", configured)
+            started, = [row for row in self.records(self.trace) if row["type"] == "run_start"]
+            # RFC-ASSERT §3.1-14
+            self.assertEqual((started["shell"], [tool["name"] for tool in self.header()["tools"]]),
+                             (configured, expected))
         self.script({"tool_name": "dot.forbidden"})
         # RFC-ASSERT §3.3-05
         self.assertEqual(self.invoke().returncode, 2)
 
     # RFC §3.3-06 — 在真实管道上读取三种模式的 stdout，并检查错误枚举会在启动时拒绝。
     # RFC §3.3-11 — auto 输出 usage；explicit 与 -q 必须抑制 usage；拒绝未知 stderr 值。
+    # RFC §3.1-17 — --stderr 两种取值覆盖脚本，-q 和 --quiet 的诊断结果与 explicit 相同。
     def test_output_and_stderr_enums_control_observable_streams(self):
         for mode, want in [("reply", b"answer"), ("explicit", b""), ("none", b"")]:
             self.script({"shell": "/bin/sh", "output": mode})
             r = self.success()
             # RFC-ASSERT §3.3-06
             self.assertEqual((r.stdout, self.header()["meta"]["output_mode"]), (want, mode))
-        for mode, cli, want in [("auto", [], True), ("explicit", [], False), ("auto", ["-q"], False)]:
+        for mode, cli, want in [("auto", [], True), ("explicit", [], False), ("auto", ["-q"], False),
+                                ("auto", ["--quiet"], False), ("auto", ["--stderr", "explicit"], False),
+                                ("explicit", ["--stderr", "auto"], True)]:
             self.script({"stderr": mode})
             r = self.success(*cli)
-            # RFC-ASSERT §3.3-11
-            self.assertEqual(b"[usage]" in r.stderr, want)
+            # RFC-ASSERT §3.3-11, §3.1-17
+            self.assertEqual((b"[usage]" in r.stderr, self.header()["meta"]["stderr_mode"]),
+                             (want, "auto" if want else "explicit"))
         self.script({"output": "other"})
         # RFC-ASSERT §3.3-06
         self.assertEqual(self.invoke().returncode, 2)
@@ -108,6 +121,7 @@ class AgentConfig(OfflineApp):
         self.assertEqual(self.invoke().returncode, 2)
 
     # RFC §3.3-07 — 轮数默认 20，值 1 传入 turn_budget；零、负数、uint32 溢出均失败。
+    # RFC §3.1-16 — CLI --max-turns 取代不同的脚本值并进入实发 IR。
     def test_turn_budget_bounds(self):
         for fields, want in [({}, 20), ({"max_turns": 1}, 1)]:
             self.script(fields)
@@ -118,9 +132,14 @@ class AgentConfig(OfflineApp):
             self.script({"max_turns": value})
             # RFC-ASSERT §3.3-07
             self.assertEqual(self.invoke().returncode, 2)
+        self.script({"max_turns": 7})
+        self.success("--max-turns", "11")
+        # RFC-ASSERT §3.1-16
+        self.assertEqual(self.header()["meta"]["turn_budget"], 11)
 
     # RFC §3.3-08 — 在 1023/1024 处检查上下文最小值；禁用压缩时过大的实际输入直接熔断。
     # RFC §5.1-01 — 硬上限检查先于 Provider 推理；UTF-8 字节数高但字符数低的输入同样触发 124。
+    # RFC §3.1-16 — CLI --max-tokens 提供较低上限时，--no-compact 在调度前返回 124。
     def test_context_minimum_and_hard_limit_before_dispatch(self):
         self.script({"max_tokens": 1023})
         # RFC-ASSERT §3.3-08
@@ -130,8 +149,14 @@ class AgentConfig(OfflineApp):
         r = self.invoke("--no-compact", args=("字" * 1200,))
         # RFC-ASSERT §3.3-08, §5.1-01
         self.assertEqual((r.returncode, self.calls.exists(), r.stdout), (124, False, b""))
+        self.script({"max_tokens": 4096})
+        self.success("--no-compact", args=("字" * 1200,))
+        smaller = self.invoke("--max-tokens", "1024", "--no-compact", args=("字" * 1200,))
+        # RFC-ASSERT §3.1-16
+        self.assertEqual((smaller.returncode, self.calls.exists(), smaller.stdout), (124, False, b""))
 
     # RFC §3.3-09 — 省略或 0 时 IR 不含键；1 与上限减一逐字透传，等于或超出 max_tokens 时拒绝。
+    # RFC §3.1-16 — CLI --max-output-tokens 取代脚本设置，Provider 收到新整数值。
     def test_output_token_limit_omission_and_boundaries(self):
         for value in (None, 0, 1, 1023, 1024, 1025):
             with self.subTest(value=value):
@@ -149,6 +174,10 @@ class AgentConfig(OfflineApp):
                     # RFC-ASSERT §3.3-09
                     self.assertEqual(("max_output_tokens" in header, header.get("max_output_tokens")),
                                      (bool(value), value or None))
+        self.script({"max_tokens": 1024, "max_output_tokens": 123})
+        self.success("--max-output-tokens", "256")
+        # RFC-ASSERT §3.1-16
+        self.assertEqual(self.header()["max_output_tokens"], 256)
 
     # RFC §3.3-10 — 在相同输入下对照比例、绝对阈值、0、达到上限、超过上限和 --no-compact。
     # RFC §5.1-02 — 启用压缩时多一次 tools=[] 的摘要调用，推理恢复后重新公布 shell 工具。
@@ -167,6 +196,7 @@ class AgentConfig(OfflineApp):
 
     # RFC §3.3-12 — 脚本位于子目录时，相对 context 在 cwd 下产生可重放的 WAL。
     # RFC §3.4-03 — 环境空串与 CLI 空串分别压过脚本的 context，已有 WAL 字节保持不变。
+    # RFC §3.1-12 — --context 路径覆盖脚本路径并持久化，-c 空串不读取既有历史或追加字节。
     def test_relative_context_and_explicit_stateless_overrides(self):
         self.script({"context": self.wal.name})
         self.success(args=("persisted",))
@@ -174,11 +204,16 @@ class AgentConfig(OfflineApp):
         # RFC-ASSERT §3.3-12
         self.assertEqual(([r["text"] for r in self.records(self.wal) if r.get("role") == "user"],
                           (self.agent.parent / self.wal.name).exists()), (["persisted"], False))
+        explicit = self.root / "cli context.wal"
+        self.success("--context", explicit, args=("explicit context",))
+        # RFC-ASSERT §3.1-12
+        self.assertEqual(([r["text"] for r in self.records(explicit) if r.get("role") == "user"], self.wal.read_bytes()),
+                         (["explicit context"], before))
         for cli, env in [([], ""), (["-c", ""], str(self.wal))]:
             self.env["ANIX_CONTEXT"] = env
             self.success(*cli, args=("memory-only",))
             ir = self.records(self.calls)[0]["ir"]
-            # RFC-ASSERT §3.4-03
+            # RFC-ASSERT §3.4-03, §3.1-12
             self.assertEqual((self.wal.read_bytes(), [r["text"] for r in ir if r.get("role") == "user"]),
                              (before, ["memory-only"]))
 
@@ -210,6 +245,7 @@ class AgentConfig(OfflineApp):
     # RFC §3.3-04 — 所有来源省略 shell 时，安装态 PATH 可找到默认 msh，IR 公布 shell 工具。
     # RFC §3.3-06 — 省略 output 的请求声明 reply，并将最终回答交付至 stdout。
     # RFC §3.3-11 — 省略 stderr 时在 Provider 实际收到的 IR 中声明 auto。
+    # RFC §3.1-15 — 省略全部输出配置时，实际 IR 为 reply 并交付最终回复。
     def test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider(self):
         msh = self.root / "msh"
         msh.write_text("#!/bin/sh\nexit 0\n")
@@ -219,6 +255,6 @@ class AgentConfig(OfflineApp):
         result = self.success()
         header = self.header()
         start, = [e for e in self.records(self.trace) if e["type"] == "run_start"]
-        # RFC-ASSERT §3.3-04, §3.3-06, §3.3-11
+        # RFC-ASSERT §3.3-04, §3.3-06, §3.3-11, §3.1-15
         self.assertEqual((start["shell"], [tool["name"] for tool in header["tools"]], header["meta"]["output_mode"],
                           header["meta"]["stderr_mode"], result.stdout), ("msh", ["shell"], "reply", "auto", b"answer"))

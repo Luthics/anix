@@ -6,14 +6,25 @@
 2-02	先按用户	裸组件名对 PATH 项及私有目录的选择顺序	!test_component_path_search_and_slash_resolution_select_the_real_executable
 2-03	若值包含	区分带斜杠组件的相对、HOME 与绝对路径	!test_component_path_search_and_slash_resolution_select_the_real_executable
 2-04	回退私有组件目录	观察两个入口安装的 msh 和审批器位于 Core 的私有回退目录	!test_source_and_release_installers_publish_the_fhs_layout
-3.1-01	值优先按 JSON 字面量解析	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
-3.1-02	省略秒数时无限等待	同一 WAL 锁的缺省、限时及释放后的等锁行为	!test_wal_lock_conflict_timeout_then_success
-3.1-03	未传时回退 `$ANIX_CONFIG`	显式配置路径优先于环境、XDG 或 HOME 默认位置	!test_config_selection_observed_at_driver
+3.1-01	* `--param <KEY=VALUE>`：透传给 Provider 的额外模型参数（可重复指定；值优先按 JSON 字面量解析，否则作为字符串）。	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
+3.1-02	* `--lock-wait[=<SEC>]`：打开 WAL 获取 `flock(LOCK_EX)` 冲突时阻塞等待而非立即退出 `1`；省略秒数时无限等待（可被 `SIGINT`/`SIGTERM` 中断），指定秒数超时未获锁以退出码 `124` 退出。	同一 WAL 锁的缺省、限时及释放后的等锁行为	!test_wal_lock_conflict_timeout_then_success !test_unbounded_wal_lock_wait_remains_interruptible
+3.1-03	* `--config <FILE>`：显式指定单一 `config.toml` 路径（未传时回退 `$ANIX_CONFIG`，再回退 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`）。	显式配置路径优先于环境、XDG 或 HOME 默认位置	!test_config_selection_observed_at_driver
 3.1-04	以 `-` 开头的裸参数	直接执行 agent 文件时仍可使用参数分隔符	!test_executable_agent_by_path_and_name_with_live_tty
 3.1-05	anix --version	从两个真实安装入口运行已安装二进制的版本命令	!test_source_and_release_installers_publish_the_fhs_layout !test_both_installers_supply_a_parseable_initial_config
 3.1-06	anix --doctor	用公开自检入口进入配置、系统环境及默认 Provider 检查	!test_doctor_checks_valid_configuration_pipe_and_local_locking !test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path !test_doctor_reports_when_configured_loopback_provider_is_unreachable !test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid
 3.1-07	`--sandbox[=best-effort|strict]`	未知模式与非法配置类型均在进入运行时之前拒绝	!test_sandbox_rejects_invalid_cli_and_config_before_starting
-3.1-08	`--sandbox[=best-effort|strict]`	顺序运行三种公开写法，核对与平台能力相符的启动、关闭及退出状态	!test_sandbox_modes_follow_the_reported_platform_capability #90
+3.1-08	* `--sandbox[=best-effort|strict]`：启用 Linux Landlock 沙箱。	顺序运行三种公开写法，核对与平台能力相符的启动、关闭及退出状态	!test_sandbox_modes_follow_the_reported_platform_capability #90
+3.1-12	* `-c, --context <FILE>`：指定持久化 Tree WAL JSONL 文件路径；传空串 `""` 强制无状态纯内存运行。	实际 CLI context 路径持久化，显式空串覆盖路径并保留既有 WAL	!test_relative_context_and_explicit_stateless_overrides
+3.1-13	* `--leaf <ID>`：仅配合 `-c <FILE>` 使用；从指定历史 WAL 节点 `id`（`uint64 >= 1`）原地分叉续跑，缺省沿用文件末尾有效叶节点。	CLI 选叶与默认续写的有效历史均由独立树模型给出	!test_generated_fork_histories_match_independent_parent_path_model
+3.1-14	* `--provider <NAME>` / `--model <ID>` / `--shell <CMD|none>`（支持带参包装链，如 `"anix-approve -- msh"`；`none` 禁用工具进入纯文本模式）。	CLI 覆盖驱动与模型选择，并分别声明 Shell 包装链和纯文本能力	!test_provider_and_model_precedence_through_driver !test_shell_capability_changes_canonical_header
+3.1-15	* `-o, --output <reply|explicit|none>`：声明 `fd 1`（`stdout`）唯一静态输出契约（默认 `reply`，见 §4.1）。	从真实 Provider 和同步答复观察三种 stdout 契约及默认 reply	!test_wait_replies_contain_only_the_current_cycle_fd_one_delivery !test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
+3.1-16	* `--max-turns <N>` / `--max-tokens <N>` / `--max-output-tokens <N>` / `--compact-threshold <VAL>` / `--no-compact`	实际 CLI 控制轮数、上下文熔断、输出上限、摘要阈值和禁止压缩	!test_turn_budget_bounds !test_context_minimum_and_hard_limit_before_dispatch !test_output_token_limit_omission_and_boundaries !test_compact_threshold_environment_can_be_overridden_at_cli
+3.1-17	* `--stderr <auto|explicit>` / `-q, --quiet`（等价于 `--stderr explicit`）	两种 stderr 枚举与长短 quiet 别名分别在实际诊断流及 IR 生效	!test_output_and_stderr_enums_control_observable_streams
+3.1-18	* `--trace-fd <N>`：显式指定结构化 Trace（JSONL）输出的目标文件描述符编号（`>= 3`，见 §4.1、§8.4）。	CLI 与环境提供的两个真实写端分别观察事件	!test_trace_descriptor_environment_and_cli_use_separate_streams
+3.1-19	* `--inbox <DIR>`：进入常驻 Maildir 队列消费模式（可与初始输入共存：先处理初始输入作为首轮，再进入事件循环）。**严禁**从环境变量 `ANIX_INBOX` 读取此选项。	实际常驻首轮优先于已排队邮件，环境注入的假队列不能启用	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer !test_shell_environment_and_generic_tool_args
+3.1-20	* `--idle-timeout <SEC>`：常驻模式闲置自动退出秒数（默认 `300`；`0` 表示永不因闲置退出）。仅在本轮结束、`new/` 为空且**无未到期 `hold` 租约**时开始计时。	空队列按 CLI 到期，活跃租约在该期限后仍阻止退出	!test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides !test_asub_async_preserves_the_parent_until_the_matching_completion_mail !test_zero_idle_timeout_remains_live_with_no_pending_hold
+3.1-21	* `--inbox-debounce-ms <MS>`：常驻模式唤醒后的批量合并去抖窗口毫秒数（默认 `100`；`0` 表示立即消费）。	实际 --inbox-debounce-ms 窗口合并三次投递，按文件名形成同一批	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
+3.1-22	* `--notify <MAILDIR>`：进程退出前（覆盖正常退出、`1`、`75`、`124`、`130`、`143`）原子向 `<MAILDIR>` 投递退出状态与本轮最终输出摘要（可配合 `--notify-id <ID>` 写入 `Anix-In-Reply-To` 头以释放调用方 `hold` 租约）。	启动、门禁、超时和信号的通知统一经真实 Maildir，核对 CLI 的关联 ID	!test_notify_for_success_runtime_failure_gate_and_timeout !test_interrupt_and_terminate_notify_and_release_writer_lock
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	无 `---` 块时全文作为	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -113,7 +124,7 @@
 5.2-07	未闭合 `tool_calls` 严格退出	显式恢复部分工具批次须拒绝，恢复闭合祖先后请求历史完整	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.2-08	`branch_base` 可达性	逐层检验祖先可达性与恢复后的重放	!test_fsck_follows_branch_base_references_beyond_the_immediate_parent
 5.2-09	旧线性格式/分节头	显式选取无效叶子时返回 2 并保留现有文件	!test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals
-5.2-10	本地文件系统与 `flock` 边界	持锁失败不写 WAL，释放后追加唯一的新输入	!test_wal_lock_conflict_timeout_then_success
+5.2-10	本地文件系统与 `flock` 边界	持锁失败不写 WAL，释放后追加唯一的新输入	!test_wal_lock_conflict_timeout_then_success !test_unbounded_wal_lock_wait_remains_interruptible
 5.2-11	未知主版本必须 Fail-Closed	同主版本的新字段向前兼容，未知主版本保留输入并退出 2	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
 5.2-12	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠和原始两支均可完整重放，连接到保留的真实祖先	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.2-13	跨 `checkpoint` 仍可通过	验证压缩后的新窗口与旧叶上的冻结提示隔离	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable

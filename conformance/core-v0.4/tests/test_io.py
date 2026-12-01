@@ -150,6 +150,7 @@ class PosixIO(OfflineApp):
     # RFC §3.4-05 — 父环境传入的普通标识和两个观测变量继承，其他测试用 ANIX_* 与父配置被清理。
     # RFC §3.4-06 — 父 ANIX_INBOX 不启用消费模式，也不传给单次调用的工具。
     # RFC §6.1-03 — 调用中的参数经 ANIX_TOOL_ARGS 完整回读，同时单独提供有效超时与 kill 标记。
+    # RFC §3.1-19 — 启动时提供的 ANIX_INBOX 不会启用收件或进入工具的环境。
     def test_shell_environment_and_generic_tool_args(self):
         # Install one helper to exercise the FHS tool directory in the temporary home.
         tools = self.root / ".local/libexec/anix/tools"
@@ -168,7 +169,7 @@ class PosixIO(OfflineApp):
         self.assertEqual(([env[k] for k in ("ANIX_LOG", "ANIX_TRACE_LEVEL", "PEER_MARKER")],
                           {"ANIX_MODEL", "ANIX_TEST_PARENT_ONLY", "ANIX_TRACE_FD", "ANIX_CONFIG"} & env.keys()),
                          (["info", "events", "inherited"], set()))
-        # RFC-ASSERT §3.4-06
+        # RFC-ASSERT §3.4-06, §3.1-19
         self.assertEqual(("ANIX_INBOX" in env, bogus.exists()), (False, False))
         # RFC-ASSERT §6.1-03
         self.assertEqual((json.loads(env["ANIX_TOOL_ARGS"]), int(env["ANIX_EXEC_TIMEOUT_SEC"]),

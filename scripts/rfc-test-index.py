@@ -201,6 +201,33 @@ def check_table_rows(lines, sections, requirements, tables, document=RFC):
             raise ValueError(f"{document}:{first + 1} empty table in §{section}")
 
 
+def check_bullets(lines, sections, exact_witnesses, groups):
+    for section, title in groups.items():
+        if section not in sections:
+            raise ValueError(f"{RFC}: missing option section §{section}")
+        start = sections[section]
+        end = next((line for line in sections.values() if line > start), len(lines) + 1)
+        headings = [i for i in range(start, end - 1) if lines[i].strip() == title]
+        if len(headings) != 1:
+            raise ValueError(f"{RFC}: §{section} expected one option list headed {title!r}")
+        count = 0
+        fence = None
+        for index in range(headings[0] + 1, end - 1):
+            line = lines[index].strip()
+            if fence is not None:
+                marker, width = fence
+                if len(line) >= width and set(line) == {marker}:
+                    fence = None
+            elif match := re.match(r"^(`{3,}|~{3,})", line):
+                fence = (match[1][0], len(match[1]))
+            elif re.match(r"^(?:[*+-]|\d+[.)])\s+\S", line):
+                count += 1
+                if index + 1 not in exact_witnesses:
+                    raise ValueError(f"{RFC}:{index + 1} §{section}: option needs a full-line executable witness: {line}")
+        if count == 0:
+            raise ValueError(f"{RFC}: §{section} expected at least one option")
+
+
 def document_sections(lines, document, prefix=""):
     sections = {}
     for n, line in enumerate(lines, 1):
@@ -212,8 +239,8 @@ def document_sections(lines, document, prefix=""):
     return sections
 
 
-def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None, runtime_path=None,
-                      runtime_tables=None):
+def read_requirements(root, *, checked_tables=CONTRACT_TABLES, checked_bullets=None,
+                      spec_path=None, runtime_path=None, runtime_tables=None):
     # LF bytes match GitHub source line anchors even in tables.
     rfc_lines = (spec_path or root / RFC).read_bytes().decode("utf-8").split("\n")
     versions = [m[1] for line in rfc_lines if (m := re.match(r"^\*\*版本\*\*.*?\b(v\d+\.\d+\.\d+)\b", line))]
@@ -224,6 +251,7 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None, r
         runtime_lines = runtime_path.read_bytes().decode("utf-8").split("\n")
         documents[RUNTIME] = runtime_lines, document_sections(runtime_lines, RUNTIME, "R")
     requirements = {}
+    exact_witnesses = set()
     seen = set()
     for n, row in enumerate((root / "tests/rfc-requirements.tsv").read_text().splitlines(), 1):
         if not row or row.startswith("#"):
@@ -247,13 +275,18 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None, r
         matches = [i for i in range(start, stop) if excerpt in lines[i-1]]
         if len(matches) != 1:
             raise ValueError(f"{where}: §{id_} {document} excerpt {excerpt!r} has {len(matches)} matches")
-        requirements[id_] = Requirement(id_, behavior, matches[0], evidence.split(), document)
+        refs = evidence.split()
+        line = matches[0]
+        requirements[id_] = Requirement(id_, behavior, line, refs, document)
+        if document == RFC and excerpt == lines[line - 1].strip() and any(ref.startswith("!") for ref in refs):
+            exact_witnesses.add(line)
     if not requirements:
         raise ValueError("empty requirement catalog")
     for document, (lines, sections) in documents.items():
         rows = {key: row for key, row in requirements.items() if row.document == document}
         tables = checked_tables if document == RFC else runtime_tables or {}
         check_table_rows(lines, sections, rows, tables, document)
+    check_bullets(rfc_lines, documents[RFC][1], exact_witnesses, checked_bullets or {})
     return versions[0], requirements
 
 
