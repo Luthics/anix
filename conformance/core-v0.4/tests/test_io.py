@@ -1,0 +1,172 @@
+"""Real POSIX descriptors, pseudo-terminals and a replaceable shell, driven by an offline Provider."""
+import json
+import os
+from pathlib import Path
+import pty
+import subprocess
+import sys
+import tty
+
+from offline_app import OfflineApp
+
+
+class PosixIO(OfflineApp):
+    # RFC §4.1-01 — CLI 与 stdin 正文不加标签；额外 fd 以空行分段，保留各段内部换行。
+    # RFC §4.1-02 — 倒序打开 fd 9、6、4；fd 7 已关闭、6 专供 Trace，只有 fd 4 和 9 按编号进入 IR。
+    # RFC §4.1-03 — 已打开的 fd 3 默认保持空；显式复用 fd 6 时 Trace 可解码且未混入初始输入。
+    def test_multiplexed_input_skips_closed_and_trace_descriptors(self):
+        (self.root / "four").write_bytes(b"four\n")
+        (self.root / "nine").write_bytes("九".encode())
+        # Use shell redirections to assign exact descriptor numbers, independent of the test runner's open fds.
+        launch = 'exec "$@" 9<nine 7<&- 6<>wire 4<four 3>unused'
+        result = subprocess.run(["/bin/sh", "-c", launch, "fixture", self.binary, "-q", "--trace-fd=6",
+                                 self.agent, "--", "-dash", "next"], cwd=self.root, env=self.env,
+                                input=b"stdin\nsecond", capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ir = self.records(self.calls)[0]["ir"]
+        text, = [r["text"] for r in ir if r.get("role") == "user"]
+        # RFC-ASSERT §4.1-01, §4.1-02
+        self.assertEqual(text, '-dash next\n\nstdin\nsecond\n\n<input fd="4">\nfour\n\n</input>'
+                               '\n\n<input fd="9">\n九\n</input>')
+        # RFC-ASSERT §4.1-03
+        self.assertEqual(((self.root / "unused").read_bytes(), self.records(self.root / "wire")[-1]["type"]),
+                         (b"", "run_end"))
+
+    # RFC §4.1-03 — 已打开 fd 3 而未声明 Trace 时不写；读端、关闭描述符和低于 3 的编号均拒绝。
+    def test_trace_is_opt_in_and_rejects_nonwriteable_descriptors(self):
+        for redirect, options, code in [('3>three', [], 0), ('3>three', ['--trace-fd=3'], 0),
+                                        ('3</dev/null', ['--trace-fd=3'], 2),
+                                        ('9>&-', ['--trace-fd=9'], 2), ('3>three', ['--trace-fd=2'], 2)]:
+            with self.subTest(redirect=redirect, options=options):
+                argv = ["/bin/sh", "-c", 'exec "$@" ' + redirect, "fixture", self.binary, "-q",
+                        *options, self.agent, "--", "input"]
+                r = subprocess.run(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=6)
+                # RFC-ASSERT §4.1-03
+                self.assertEqual(r.returncode, code, r.stderr)
+                if code == 0:
+                    # RFC-ASSERT §4.1-03
+                    self.assertEqual(bool((self.root / "three").stat().st_size), bool(options))
+
+    # RFC §4.1-01 — 保持 PTY 主端打开，不写字节也不发送 EOF；有位置参数的单次调用和无参数 inbox 均应退出。
+    def test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox(self):
+        master, slave = pty.openpty()
+        try:
+            for options, args, expected in [([], ["tty-input"], b"answer"),
+                                            (["--inbox", self.root / "queue", "--idle-timeout", "1"], [], b"")]:
+                with self.subTest(options=options):
+                    r = subprocess.run([self.binary, "-q", *options, self.agent, "--", *args], cwd=self.root,
+                                       env=self.env, stdin=slave, capture_output=True, timeout=7)
+                    # RFC-ASSERT §4.1-01
+                    self.assertEqual((r.returncode, r.stdout), (0, expected), r.stderr)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    # RFC §4.1-04 — 原始 PTY 禁用终端自己的换行转换；pipe 与 TTY 分别接收原文及恰好一个结尾换行。
+    def test_reply_newline_depends_on_output_tty_and_last_byte(self):
+        for tail in ("非空", "非空\n"):
+            for shell in ("none", "/bin/sh"):
+                with self.subTest(tail=tail, shell=shell):
+                    self.script({"shell": shell})
+                    frames = [{"type": "text_delta", "text": tail}, {"type": "done", "finish_reason": "stop"}]
+                    (self.root / "responses.json").write_text(json.dumps([frames]))
+                    pipe = self.success()
+                    self.calls.unlink()
+                    master, slave = pty.openpty()
+                    try:
+                        tty.setraw(slave)
+                        r = subprocess.run([self.binary, "-q", self.agent, "--", "input"], cwd=self.root,
+                                           env=self.env, stdin=subprocess.DEVNULL, stdout=slave,
+                                           stderr=subprocess.PIPE, timeout=6)
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        # All output is short and the process has exited. Read the complete kernel buffer.
+                        os.set_blocking(master, False)
+                        chunks = []
+                        while True:
+                            try:
+                                block = os.read(master, 4096)
+                            except BlockingIOError:
+                                break
+                            if not block:
+                                break
+                            chunks.append(block)
+                    finally:
+                        os.close(slave)
+                        os.close(master)
+                    # RFC-ASSERT §4.1-04
+                    self.assertEqual((pipe.stdout, b"".join(chunks)), (tail.encode(), "非空\n".encode()))
+
+    def run_shell_peer(self, mode):
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/shell_peer.py"
+        peer = self.root / "peer"
+        peer.write_text(f"#!{sys.executable}\n" + fixture.read_text())
+        peer.chmod(0o700)
+        self.script({"shell": f"{peer} prefix-one prefix-two", "output": mode})
+        args = {"cmd": "body with spaces", "timeout_sec": 4, "kill_on_timeout": True}
+        frames = [[{"type": "text_delta", "text": "INTERMEDIATE"},
+                   {"type": "tool_call", "id": "round-1", "name": "shell", "arguments": args},
+                   {"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "FINAL"}, {"type": "done", "finish_reason": "stop"}]]
+        (self.root / "responses.json").write_text(json.dumps(frames))
+        result = self.success("-q", stdin=b"external stdin")
+        return result, json.loads((self.root / "shell-observation").read_bytes()), args
+
+    # RFC §4.1-04 — 回复模式只写最终轮，explicit 仅写工具原始字节，none 完全静默。
+    # RFC §4.1-05 — 在 -q 下 stderr 逐字等于 ANIX_ERR，模型中间文本、usage 和工具捕获流均被隔离。
+    # RFC §4.2-01 — 工具实际 fstat(0) 为 /dev/null 的同一字符设备。
+    # RFC §4.2-02 — 工具的 stdout 和 stderr 都进入下一轮 tool 消息，保持 tool_call_id。
+    # RFC §4.2-03 — 只有 explicit 公布 ANIX_OUT，重复打开匿名管道仍顺序交付两个含非文本字节的片段。
+    # RFC §4.2-04 — ANIX_ERR 在三种模式下都是可写管道，其数据出现在父进程 fd 2。
+    # RFC §4.2-05 — ANIX_CTL 在三种模式下都指向管道。
+    # RFC §6.1-01 — 核实外部 shell 收到的完整前置参数、-c、原 cmd、工作目录及独立进程组。
+    # RFC §6.1-02 — 退出 124 的工具输出带对应 turn_id 锚点和 is_error，再进入 Provider。
+    def test_shell_channels_and_turn_result_for_all_output_modes(self):
+        for mode, expected in (("reply", b"FINAL"), ("explicit", b"one\x00two\xff"), ("none", b"")):
+            with self.subTest(mode=mode):
+                result, peer, args = self.run_shell_peer(mode)
+                # RFC-ASSERT §4.1-04, §4.2-03
+                self.assertEqual((result.stdout, peer["channels"].get("ANIX_OUT")),
+                                 (expected, True if mode == "explicit" else None))
+                # RFC-ASSERT §4.1-05, §4.2-04
+                self.assertEqual((result.stderr, peer["channels"]["ANIX_ERR"]), (b"PEER-DIAGNOSTIC\n", True))
+                # RFC-ASSERT §4.2-01, §4.2-05
+                self.assertEqual((peer["stdin_devnull"], peer["channels"]["ANIX_CTL"]), (True, True))
+                # RFC-ASSERT §6.1-01
+                self.assertEqual((peer["args"], peer["cwd"], peer["pid"] == peer["pgrp"]),
+                                 (["prefix-one", "prefix-two", "-c", args["cmd"]], str(self.root), True))
+                tool, = [r for r in self.records(self.calls)[-1]["ir"] if r.get("role") == "tool"]
+                # RFC-ASSERT §4.2-02
+                self.assertEqual((tool["tool_call_id"], "TOOL-STDOUT" in tool["text"], "TOOL-STDERR" in tool["text"]),
+                                 ("round-1", True, True))
+                # RFC-ASSERT §6.1-02
+                self.assertEqual((tool["text"].splitlines()[0], tool["is_error"]),
+                                 (f'[t{tool["turn_id"]}] exit=124', True))
+
+    # RFC §2-01 — 工具实际收到的 PATH 首项是私有工具目录，并保留其余继承目录的顺序。
+    # RFC §3.4-05 — 父环境传入的普通标识和两个观测变量继承，其他测试用 ANIX_* 与父配置被清理。
+    # RFC §3.4-06 — 父 ANIX_INBOX 不启用消费模式，也不传给单次调用的工具。
+    # RFC §6.1-03 — 调用中的参数经 ANIX_TOOL_ARGS 完整回读，同时单独提供有效超时与 kill 标记。
+    def test_shell_environment_and_generic_tool_args(self):
+        # Install one helper to exercise the FHS tool directory in the temporary home.
+        tools = self.root / ".local/libexec/anix/tools"
+        tools.mkdir(parents=True)
+        helper = tools / "sample-helper"
+        helper.write_text("#!/bin/sh\nexit 0\n")
+        helper.chmod(0o700)
+        bogus = self.root / "inherited-inbox"
+        self.env.update(ANIX_INBOX=str(bogus), ANIX_TEST_PARENT_ONLY="parent", ANIX_LOG="info",
+                        ANIX_TRACE_LEVEL="events", PEER_MARKER="inherited")
+        _, peer, args = self.run_shell_peer("reply")
+        env = peer["env"]
+        # RFC-ASSERT §2-01
+        self.assertEqual(peer["path"], [str(self.root / ".local/libexec/anix/tools"), "/usr/bin", "/bin"])
+        # RFC-ASSERT §3.4-05
+        self.assertEqual(([env[k] for k in ("ANIX_LOG", "ANIX_TRACE_LEVEL", "PEER_MARKER")],
+                          {"ANIX_MODEL", "ANIX_TEST_PARENT_ONLY", "ANIX_TRACE_FD", "ANIX_CONFIG"} & env.keys()),
+                         (["info", "events", "inherited"], set()))
+        # RFC-ASSERT §3.4-06
+        self.assertEqual(("ANIX_INBOX" in env, bogus.exists()), (False, False))
+        # RFC-ASSERT §6.1-03
+        self.assertEqual((json.loads(env["ANIX_TOOL_ARGS"]), int(env["ANIX_EXEC_TIMEOUT_SEC"]),
+                          env["ANIX_EXEC_KILL_ON_TIMEOUT"] in ("1", "true")), (args, 4, True))

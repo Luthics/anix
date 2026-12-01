@@ -10,6 +10,6 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux 与 macOS 使用同一次提交。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
-§3.3 Frontmatter 字段表以每一行的完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
+§3.3 Frontmatter、§4.1 外部 FD 和 §4.2 Shell 子进程 FD 三张表以每一行的完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
 
 Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。该观察点只验证可见顺序；验证掉电持久性需要独立的故障注入。

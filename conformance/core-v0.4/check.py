@@ -10,6 +10,7 @@ import sys
 SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
+CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量"}
 
 
 def main():
@@ -18,7 +19,7 @@ def main():
     args = parser.parse_args()
     app = args.application.resolve()
     spec = app / "docs/RFC.md"
-    version, requirements = index["read_requirements"](SUITE, checked_tables={"3.3": "字段"}, spec_path=spec)
+    version, requirements = index["read_requirements"](SUITE, checked_tables=CLOSED_TABLES, spec_path=spec)
     cases = index["read_cases"](SUITE)
     edges, marked = index["reconcile"](cases, requirements)
     if edges != marked:

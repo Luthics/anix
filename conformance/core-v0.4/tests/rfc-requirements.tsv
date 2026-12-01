@@ -1,3 +1,4 @@
+2-01	前置（prepend）	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args
 3.1-01	值优先按 JSON 字面量解析	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -20,6 +21,18 @@
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	强制本次运行无状态	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
 3.4-04	键级浅合并	同键完整覆盖，异键保留	!test_params_shallow_merge_with_typed_cli_values
+3.4-05	观测白名单透传	工具进程只继承指定的观测变量和普通标识	!test_shell_environment_and_generic_tool_args
+3.4-06	永不作为自身配置读取	伪造的父 ANIX_INBOX 不启用队列也不继续传给工具	!test_shell_environment_and_generic_tool_args
+4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
+4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
+4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors
+4.1-04	| **`fd 1`** | W | 纯净 Payload（stdout） | 遵循静态单写者 **`output`** 契约：<br>• **`output = reply`（默认）**：仅输出本轮周期成功结束（无 `tool_calls` 正常 `done`）时最终轮的 assistant 正文（不再重复写入 `fd 2`）。`shell = none` 时实时流式直出 `fd 1`；`shell != none` 时按轮缓冲，确认无 `tool_calls` 后整块写出 `fd 1`（否则按 `stderr` 模式刷至 `fd 2`，`fd 1` 保持 0 字节）。仅当 `isatty(1)` 为真、内容非空且末尾非 `\n` 时补 1 个 `\n`；非 TTY 字节级原样输出。<br>• **`output = explicit`**：仅转发子进程写入 `$ANIX_OUT` 的原始字节流，严禁写入模型文本、日志或自动补换行。<br>• **`output = none`**：严禁向 `fd 1` 写入任何字节（严格 0 字节）。 |	核对 PTY 补换行、管道字节与三模式单写者	!test_reply_newline_depends_on_output_tty_and_last_byte !test_shell_channels_and_turn_result_for_all_output_modes
+4.1-05	| **`fd 2`** | W | 人类诊断流（stderr） | `auto` 模式：接收中间文本、思考摘要、工具执行状态、`$ANIX_ERR` 内容、致命错误及静态 ANSI Dim `[usage]` 汇总行（阶段边界与退出前强制 `\n` 收尾，ANSI 重置必须在 `\n` 之前）。`explicit` 模式（`-q`）：仅输出 `$ANIX_ERR` 与致命错误，不输出 `[usage]`。 |	安静模式仅转发 ANIX_ERR 诊断	!test_shell_channels_and_turn_result_for_all_output_modes
+4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
+4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
+4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
+4.2-04	| **`ANIX_ERR`** | W | 指向匿名 `pipe()` 写端，主进程中转至外部 `fd 2`。 |	匿名错误管道向父进程实际递交原始诊断	!test_shell_channels_and_turn_result_for_all_output_modes
+4.2-05	| **`ANIX_CTL`** | W | 指向匿名 `pipe()` 写端，供子进程写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB，见 §6.2）。 |	三种模式均提供控制管道	!test_shell_channels_and_turn_result_for_all_output_modes
 4.3-01	不存在时以权限 `0700` 自动创建	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-02	每行 `Key: Value`	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-03	发送方创建私有临时回复目录	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order
@@ -44,6 +57,9 @@
 5.2-08	`branch_base` 可达性	逐层检验祖先可达性与恢复后的重放	!test_fsck_follows_branch_base_references_beyond_the_immediate_parent
 5.2-09	旧线性格式/分节头	显式选取无效叶子时返回 2 并保留现有文件	!test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
+6.1-01	独立进程组	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes
+6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes
+6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
 6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 8.1-01	第 1 行 `header`	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
