@@ -52,7 +52,7 @@
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
-4.1-04	| **`fd 1`** | W | 纯净 Payload（stdout） | 遵循静态单写者 **`output`** 契约：<br>• **`output = reply`（默认）**：仅输出本轮周期成功结束（无 `tool_calls` 正常 `done`）时最终轮的 assistant 正文（不再重复写入 `fd 2`）。`shell = none` 时实时流式直出 `fd 1`；`shell != none` 时按轮缓冲，确认无 `tool_calls` 后整块写出 `fd 1`（否则按 `stderr` 模式刷至 `fd 2`，`fd 1` 保持 0 字节）。仅当 `isatty(1)` 为真、内容非空且末尾非 `\n` 时补 1 个 `\n`；非 TTY 字节级原样输出。<br>• **`output = explicit`**：仅转发子进程写入 `$ANIX_OUT` 的原始字节流，严禁写入模型文本、日志或自动补换行。<br>• **`output = none`**：严禁向 `fd 1` 写入任何字节（严格 0 字节）。 |	核对 PTY 补换行、管道字节与三模式单写者	!test_reply_newline_depends_on_output_tty_and_last_byte !test_shell_channels_and_turn_result_for_all_output_modes
+4.1-04	| **`fd 1`** | W | 纯净 Payload（stdout） | 遵循静态单写者 **`output`** 契约：<br>• **`output = reply`（默认）**：仅输出本轮周期成功结束（无 `tool_calls` 正常 `done`）时最终轮的 assistant 正文（不再重复写入 `fd 2`）。`shell = none` 时实时流式直出 `fd 1`；`shell != none` 时按轮缓冲，确认无 `tool_calls` 后整块写出 `fd 1`（否则按 `stderr` 模式刷至 `fd 2`，`fd 1` 保持 0 字节）。仅当 `isatty(1)` 为真、内容非空且末尾非 `\n` 时补 1 个 `\n`；非 TTY 字节级原样输出。<br>• **`output = explicit`**：仅转发子进程写入 `$ANIX_OUT` 的原始字节流，严禁写入模型文本、日志或自动补换行。<br>• **`output = none`**：严禁向 `fd 1` 写入任何字节（严格 0 字节）。 |	核对 PTY 补换行、管道字节与三模式单写者	!test_reply_newline_depends_on_output_tty_and_last_byte !test_shell_channels_and_turn_result_for_all_output_modes !test_wait_replies_contain_only_the_current_cycle_fd_one_delivery
 4.1-05	| **`fd 2`** | W | 人类诊断流（stderr） | `auto` 模式：接收中间文本、思考摘要、工具执行状态、`$ANIX_ERR` 内容、致命错误及静态 ANSI Dim `[usage]` 汇总行（阶段边界与退出前强制 `\n` 收尾，ANSI 重置必须在 `\n` 之前）。`explicit` 模式（`-q`）：仅输出 `$ANIX_ERR` 与致命错误，不输出 `[usage]`。 |	安静模式仅转发 ANIX_ERR 诊断	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -82,6 +82,11 @@
 4.3-23	Anix-Control: <op>	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input
 4.3-26	合并突发到达的并发消息	已空闲收件者在去抖窗口收三封不同到达时序的信，核验准确批次与 ASCII 顺序	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
 4.3-27	收到带 `Anix-In-Reply-To: <id>`	真实 msh 回信所关联的租约只唤醒一轮	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
+4.3-28	清理 `<reply_dir>`	信号退出只清理本地回复目录，已发布的请求保持字节完整	!test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
+4.3-29	本轮 `fd 1` 交付内容及退出码	真实收发双方逐字对照三种交付契约下的 stdout、同步应答及原始请求 ID	!test_wait_replies_contain_only_the_current_cycle_fd_one_delivery
+4.3-30	`Anix-From: <label>`	独立信件的发件人和关联字段映射到实际 IR 分段，显式与缺省 ID 都落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
+4.3-31	`Anix-Exit-Code: <i32>`	有符号整数的上下界准确进入各自文本分段，正文的同名头行原样保留	!test_received_envelope_fields_reach_the_corresponding_provider_segments
+4.3-32	多条按序分段	批次中有图与无图的独立信件只合并成一条且按文件名排序，两条消息 ID 均落盘	!test_maildir_media_references_survive_the_batched_canonical_ir
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -112,6 +117,11 @@
 5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-19	互不阻塞、零全量拷贝	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-20	WAL 崩溃落盘	输入落盘后强杀进程，完整旧字节、离线 fsck 与下一轮续写均可用	!test_killed_receiver_reopens_same_history_and_delivers_next_message
+5.2-21	首行写入 `branch_base` 节点	从相对软链分叉，选叶绑定到含空格、UTF-8 与 # 的绝对源路径，源文件保持不变	!test_fork_persists_an_absolute_reference_to_the_selected_leaf
+5.2-22	内置环检测防死循环	自引用、双文件环、软链回指及非法引用在验证、选叶、续跑和另建分叉时均被拒绝	!test_branch_base_cycles_and_broken_targets_fail_without_mutation
+5.2-23	支持真正的多进程并行分支探索	争用同一路径只生成一份完整 WAL，并发的不同目标各自通过验证与回放	!test_concurrent_forks_create_one_complete_file_per_destination
+5.2-24	工具对闭合性	正常与错配 ID 两份 WAL 的 EOF 均在健康兄弟分支，比较全量 fsck 与显式 log	!test_fsck_checks_tool_call_pairing_outside_the_active_leaf #87
+5.2-25	Config Drift 在当前分支尾部追加 `runtime_update`	改变实际输出与 Shell 契约后只追加一次，新旧分支保持各自的系统消息	!test_config_drift_appends_once_to_the_selected_wal_lineage
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -120,7 +130,7 @@
 5.3-06	| **`SIGUSR2`** | 将当前内存 Canonical IR JSONL 快照原子写入 `/tmp/anix_<pid>_<epoch_ms>.ctx.jsonl`（权限 `0600`），在 `fd 2` 打印路径。 |	快照由 stderr 宣布，校验实际文件权限、文件名和内容	!test_usr2_snapshot_is_private_parseable_and_announced_on_stderr
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	限时等锁约束及退出 124	!test_wal_lock_conflict_timeout_then_success
-5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock
+5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching
@@ -158,6 +168,7 @@
 8.1-04	工具调用严格闭合	三种分片方言生成同一真实闭合工具对，精确比对 WAL 与下次 HTTP 请求	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
 8.1-05	仅传 `{mime, path}` 延迟读盘	真实 PNG 在三个适配器的 HTTP 请求中逐字节还原，WAL 只有路径引用	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
 8.1-06	仅传 `{mime, path}` 延迟读盘	同一路径换内容后，重启读取新文件而保留原有 WAL	!test_adapter_reads_replaced_media_from_the_persisted_path_on_resume
+8.1-07	仅传 `{mime, path}` 延迟读盘	通过重复参考 Maildir 媒体头收到两张 PNG，只将原 MIME 和路径写入用户 IR 与 WAL	!test_maildir_media_references_survive_the_batched_canonical_ir #88
 8.2-01	公共环境变量	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume

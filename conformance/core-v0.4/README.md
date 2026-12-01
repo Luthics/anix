@@ -51,3 +51,7 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 `aview` 用例通过实际匿名管道核对图片和多页 PDF 的逐帧交付，使用系统安装的 `pdftoppm`、`mutool` 或 `gs` 渲染 PDF。真实 PNG 经 Core 进入三个环回适配器，核对 MIME 筛选、请求中的原始字节、错误重试和 WAL 续跑时的延迟读取。重复、乱序和部分失败的选页行为见 [#54](https://github.com/Luthics/anix/issues/54#issuecomment-7324806861)。`aplan` 验收两种输入格式、清空和控制帧尺寸，再通过 Core 跟踪计划更新及清空，核对 WAL、Provider 上下文和重启后的 Trace。扩展契约见 [#85](https://github.com/Luthics/anix/issues/85)。
 
 前置钩子用例以发行名称链接实际 `anix-hook`，用私有 HOME 观察 Provider 收到的首条系统消息。检查四个钩子的运行顺序和开关、项目规则的去重与字节上限、真实 Git worktree 共享的记忆与截断边界、八处技能目录的优先级和六份内置指南的索引。技能路径重新打开及共享记忆目录的约定分别见 [#62](https://github.com/Luthics/anix/issues/62) 和 [#86](https://github.com/Luthics/anix/issues/86)。
+
+跨文件 WAL 用例覆盖路径中含 `#` 的真实分叉、同名目标争用、多文件与软链环、从旧叶续跑以及分支上的配置变化。工具配对用例对照同一份合成 WAL 的显式选叶与全量检查，跟踪旧分支工具 ID 错配漏报。[#87](https://github.com/Luthics/anix/issues/87)
+
+Maildir 用例通过独立对端检查取消等待后的目录清理、三种 stdout 契约下的同步答复，以及发送者、关联 ID 和退出值是否进入各自分段。媒体头用例将两张本地 PNG 和一封纯文本信合并成一个用户轮，在 WAL 和实际 Canonical IR 中比较路径引用。[#88](https://github.com/Luthics/anix/issues/88)

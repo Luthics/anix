@@ -24,5 +24,12 @@ if Path("provider-barrier.sock").exists():
         barrier.sendall(b"R")
         if barrier.recv(1) != b"G":
             sys.exit(0)
-print(json.dumps({"type": "text_delta", "text": Path("answer").read_text()}))
-print(json.dumps({"type": "done", "finish_reason": "stop"}))
+tool = Path("tool-command")
+current_turn = request[-1].get("role") == "user"
+if tool.is_file() and current_turn:
+    print(json.dumps({"type": "tool_call", "id": "maildir-output", "name": "shell",
+                      "arguments": {"cmd": tool.read_text()}}))
+    print(json.dumps({"type": "done", "finish_reason": "tool_calls"}))
+else:
+    print(json.dumps({"type": "text_delta", "text": Path("answer").read_text()}))
+    print(json.dumps({"type": "done", "finish_reason": "stop"}))

@@ -1,4 +1,5 @@
 """Observe Tree WAL via the public CLI, the Provider's actual input and the persisted bytes."""
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -209,6 +210,124 @@ class TreeWal(unittest.TestCase):
         self.success("fsck", grand)
         # RFC-ASSERT §5.2-08
         self.assertEqual(self.turn(grand, "GRAND"), ["ROOT", "CHILD"])
+
+    # RFC §5.2-21 — 通过相对软链 fork 后，首行使用带 # 的 UTF-8 源绝对路径及选定叶子；删除软链后仍可回放。
+    def test_fork_persists_an_absolute_reference_to_the_selected_leaf(self):
+        source = self.root / "项目 #parent# 旧.wal"
+        self.turn(source, "PINNED")
+        leaf = self.records(source)[-1]["id"]
+        self.turn(source, "NEWER")
+        prefix = source.read_bytes()
+        alias = self.root / "source-alias"
+        alias.symlink_to(source.name)
+        child = self.root / "child branch"
+        self.success("fork", alias.name, "--leaf", str(leaf), "-o", child.name)
+        base, = self.records(child)
+        alias.unlink()
+        # RFC-ASSERT §5.2-21
+        self.assertEqual((base["type"], base["id"], base["ir_version"], base.get("parent_id"), base["base"],
+                          self.turn(child, "BRANCHED"), source.read_bytes()),
+                         ("branch_base", 1, 1, None, f"{source}#{leaf}", ["PINNED"], prefix))
+
+    # RFC §5.2-22 — 自引用、双文件环、软链回指和非法引用不得卡住验证、选叶检视、续跑或另建分叉。
+    def test_branch_base_cycles_and_broken_targets_fail_without_mutation(self):
+        self.turn(self.wal, "ROOT")
+        leaf = self.records(self.wal)[-1]["id"]
+        parent_bytes = self.wal.read_bytes()
+        left, right = self.root / "left.wal", self.root / "right.wal"
+        self.success("fork", self.wal, "-o", left)
+        base, = self.records(left)
+        dest = self.root / "must-not-be-created"
+        alias = self.root / "left-alias"
+        alias.symlink_to(left.name)
+        self.request.unlink()
+        cases = {
+            "self": f"{left}#1",
+            "two-files": f"{right}#1",
+            "symlink": f"{alias}#1",
+            "missing-file": f"{self.root / 'absent'}#1",
+            "missing-leaf": f"{self.wal}#{leaf + 50}",
+            "zero-leaf": f"{self.wal}#0",
+            "missing-separator": str(self.wal),
+        }
+        for name, ref in cases.items():
+            with self.subTest(kind=name):
+                for path, value in ((left, ref), (right, f"{left}#1")):
+                    path.write_text(json.dumps(dict(base, base=value)) + "\n")
+                originals = [file.read_bytes() for file in (left, right)]
+                verify = self.cli("fsck", left)
+                inspect = self.cli("log", left, "--leaf", "1")
+                reopen = self.cli("-q", "-c", left, "case.agent", "--", "unreachable")
+                fork = self.cli("fork", left, "-o", dest)
+                # RFC-ASSERT §5.2-22
+                self.assertEqual(([proc.returncode > 0 for proc in (verify, inspect, reopen, fork)],
+                                  self.request.exists(), dest.exists(), [file.read_bytes() for file in (left, right)],
+                                  self.wal.read_bytes()),
+                                 ([True] * 4, False, False, originals, parent_bytes))
+
+    # RFC §5.2-23 — 多个进程向同一输出 fork 时仅成功一次；新的独立目标均可续跑，源 WAL 保持原样。
+    def test_concurrent_forks_create_one_complete_file_per_destination(self):
+        self.turn(self.wal, "ROOT")
+        leaf = self.records(self.wal)[-1]["id"]
+        prefix = self.wal.read_bytes()
+        shared = self.root / "shared.wal"
+        siblings = [self.root / f"sibling-{n}.wal" for n in range(4)]
+        destinations = [shared] * 6 + siblings
+        with ThreadPoolExecutor(max_workers=len(destinations)) as pool:
+            codes = list(pool.map(lambda path: self.cli("fork", self.wal, "-o", path).returncode, destinations))
+        # RFC-ASSERT §5.2-23
+        self.assertEqual((codes[:6].count(0), codes[6:]), (1, [0] * len(siblings)))
+        for dest in (shared, *siblings):
+            with self.subTest(dest=dest.name):
+                base, = self.records(dest)
+                # RFC-ASSERT §5.2-23
+                self.assertEqual((base["base"], self.cli("fsck", dest).returncode, self.turn(dest, dest.stem),
+                                  self.wal.read_bytes()), (f"{self.wal}#{leaf}", 0, ["ROOT"], prefix))
+
+    # RFC §5.2-24 — fsck 全量检验旧分支上的工具调用，不能因 EOF 位于合法兄弟节点而接受错配的工具结果。
+    def test_fsck_checks_tool_call_pairing_outside_the_active_leaf(self):
+        self.turn(self.wal, "ROOT")
+        initial = self.records(self.wal)
+        leaf = initial[-1]["id"]
+        common = {"type": "message", "ts": initial[-1]["ts"], "turn_id": initial[-1]["turn_id"] + 1}
+        request = dict(common, id=leaf + 1, parent_id=leaf, role="assistant",
+                       tool_calls=[{"id": "original", "name": "shell", "arguments": {"cmd": "printf fixture"}}])
+        healthy_sibling = dict(common, id=leaf + 3, parent_id=leaf, role="user", text="active sibling")
+        for call_id in ("original", "unrelated"):
+            with self.subTest(tool_result_id=call_id):
+                response = dict(common, id=leaf + 2, parent_id=request["id"], role="tool",
+                                tool_call_id=call_id, text="fixture result")
+                raw = "".join(json.dumps(row) + "\n" for row in [*initial, request, response, healthy_sibling]).encode()
+                self.wal.write_bytes(raw)
+                explicit = self.cli("log", self.wal, "--leaf", str(response["id"]))
+                self.assertEqual(explicit.returncode == 0, call_id == "original", explicit.stderr)
+                result = self.cli("fsck", self.wal)
+                # RFC-ASSERT §5.2-24
+                self.assertEqual((result.returncode == 0, self.wal.read_bytes() == raw), (call_id == "original", True),
+                                 (result.stdout, result.stderr))
+
+    # RFC §5.2-25 — 改变实际 Shell 和 fd 1 契约，仅沿选中叶子追加一次 runtime_update，冻结提示和兄弟分支保持独立。
+    def test_config_drift_appends_once_to_the_selected_wal_lineage(self):
+        self.turn(self.wal, "ROOT")
+        initial = self.records(self.wal)
+        leaf = initial[-1]["id"]
+        prefix = self.wal.read_bytes()
+        frozen, = [row["text"] for row in self.records(self.request) if row.get("role") == "system"]
+        (self.root / "case.agent").write_text("changed script does not replace the frozen prompt")
+        for expected_input in ("first drift", "same configuration"):
+            self.success("-q", "-c", self.wal, "-o", "none", "--shell", "/bin/sh", "case.agent", "--", expected_input)
+            updates = [row for row in self.records(self.wal) if row["type"] == "runtime_update"]
+            update, = updates
+            ir = self.records(self.request)
+            # RFC-ASSERT §5.2-25
+            self.assertEqual((update["parent_id"], update["config"]["output"], update["config"]["shell"],
+                              [row["text"] for row in ir if row.get("role") == "system"], ir[-1]["text"],
+                              self.wal.read_bytes().startswith(prefix)),
+                             (leaf, "none", "/bin/sh", [frozen, f'<runtime_update>{update["content"]}</runtime_update>'],
+                              expected_input, True))
+        self.assertEqual(self.turn(self.wal, "SIBLING", leaf), ["ROOT"])
+        # RFC-ASSERT §5.2-25
+        self.assertEqual([row["text"] for row in self.records(self.request) if row.get("role") == "system"], [frozen])
 
     # RFC §5.2-09 — 对全新 Tree WAL 选分节头或不存在的叶子，以及对旧线性 WAL 显式选叶，均返回 2 且不追加记录。
     def test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals(self):
