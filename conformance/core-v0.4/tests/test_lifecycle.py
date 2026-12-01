@@ -446,6 +446,104 @@ print(json.dumps({{"type": "done", "finish_reason": "stop"}}))
         self.assertEqual((len(updates), all(s in updates[0] for s in ("deadline-test", "slow worker", "</runtime_update>"))
                           if updates else False), (1, True))
 
+    # RFC §4.3-49 — 首先登记长租约，再登记短租约。短租约先到期，在下一次实际推理中注入且只追加一次唤醒消息。
+    # RFC §4.3-50 — 短租约到期后，长租约仍阻止空闲退出；只在收到长租约的匹配回信后才允许退出。
+    # RFC §6.2-15 — 已过期租约的迟到回信仍是普通邮件，不得重新释放旧租约或释放另一个租约。
+    # RFC §8.4-23 — 对照到期、迟到回信和匹配回信后的 idle 租约数，核验 expire 和 release 各自的 ID。
+    def test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease(self):
+        controls = [
+            {"op": "hold", "id": "slow-lease", "deadline_sec": 30, "label": "worker still running"},
+            {"op": "hold", "id": "fast-lease", "deadline_sec": 3, "label": "worker expired"},
+        ]
+        frames = "\n".join(map(json.dumps, controls))
+        self.plan_leases('cat > "$ANIX_CTL" <<\'FRAMES\'\n' + frames + "\nFRAMES",
+                         ["initial reply", "expiration reaction", "late delivery reaction", "matched reaction"])
+        self.start_inbox(idle=1)
+        self.wait_for_idle(2)
+        # Start this wait after the expiry-triggered inference completes, while the other hold is active.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.child.wait(timeout=1.25)
+        for count, name, lease in ((3, "late", "fast-lease"), (4, "matched", "slow-lease")):
+            publish(self.inbox, name, {"Anix-Message-Id": name, "Anix-In-Reply-To": lease},
+                    f"{name} completion payload".encode())
+            self.wait_for_idle(count)
+        status = self.child.wait(timeout=6)
+
+        calls = self.records(self.calls)
+        events = self.events()
+        idle_counts = [e["active_holds"] for e in events if e["type"] == "idle"]
+        transitions = [(e["type"], e["id"]) for e in events
+                       if e["type"] in {"hold_started", "hold_expired", "hold_released"}]
+        updates = [[row["text"] for row in request["ir"]
+                    if row.get("text", "").startswith("<runtime_update>Hold expired:")]
+                   for request in calls]
+        # RFC-ASSERT §4.3-49
+        self.assertEqual([len(rows) for rows in updates], [0, 0, 1, 1, 1])
+        expired, = updates[2]
+        # RFC-ASSERT §4.3-49
+        self.assertEqual(("fast-lease" in expired, "worker expired" in expired, "slow-lease" in expired,
+                          updates[2:] == [updates[2]] * 3), (True, True, False, True))
+        # RFC-ASSERT §4.3-50, §8.4-23
+        self.assertEqual((idle_counts, status, transitions),
+                         ([2, 1, 1, 0], 0, [("hold_started", "slow-lease"), ("hold_started", "fast-lease"),
+                                             ("hold_expired", "fast-lease"), ("hold_released", "slow-lease")]))
+        followups = [[row["text"] for row in request["ir"] if row.get("role") == "user"][-1]
+                     for request in calls[3:]]
+        # RFC-ASSERT §6.2-15
+        self.assertEqual((["late completion payload" in followups[0], "matched completion payload" in followups[1]],
+                          sorted(entry.name for entry in (self.inbox / "done").iterdir())),
+                         ([True, True], ["late", "matched"]))
+
+    # RFC §4.3-51 — Provider 正在处理另一封信时让租约到期。到期后才投递匹配回信，唤醒消息仍须被推理消费。
+    # RFC §6.2-16 — 用独立 socket 阻挡第三次推理，区分按时释放与过期后仍排在 new 队列的回信。
+    def test_reply_arriving_after_deadline_cannot_cancel_expiry_during_inference(self):
+        seconds = 3
+        frame = json.dumps({"op": "hold", "id": "overdue-worker", "deadline_sec": seconds})
+        self.plan_leases("printf '%s\\n' '" + frame + "' > \"$ANIX_CTL\"",
+                         ["initial handoff", "finish busy cycle", "reaction one", "reaction two"])
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as barrier:
+            address = str(Path(directory) / "paused-provider")
+            barrier.bind(address)
+            barrier.listen()
+            barrier.settimeout(6)
+            driver = self.root / "first"
+            shebang, _, fixture = driver.read_text().partition("\n")
+            driver.write_text(shebang + "\n" + f"""from pathlib import Path
+import socket
+calls = Path("provider.jsonl")
+if calls.exists() and len(calls.read_bytes().splitlines()) == 2:
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(8)
+        gate.connect({address!r})
+        if gate.recv(1) != b"+":
+            raise SystemExit(1)
+""" + fixture)
+            self.start_inbox(idle=1)
+            # Registration precedes the first idle event, so this is an upper bound on the deadline.
+            deadline = time.monotonic() + seconds + 0.2
+            publish(self.inbox, "busy", {"Anix-Message-Id": "busy-cycle"}, b"unrelated busy cycle")
+            connection, _ = barrier.accept()
+            with connection:
+                active = [event for event in self.events() if event["type"] == "cycle_start"][-1]
+                self.assertEqual(active.get("message_ids"), ["busy-cycle"])
+                time.sleep(max(0, deadline - time.monotonic()))
+                publish(self.inbox, "overdue", {"Anix-Message-Id": "late-worker-result",
+                                               "Anix-In-Reply-To": "overdue-worker"}, b"late result arrived")
+                connection.sendall(b"+")
+            status = self.child.wait(timeout=9)
+
+        events = self.events()
+        requests = [request["ir"] for request in self.records(self.calls)]
+        expiry = [event["id"] for event in events if event["type"] == "hold_expired"]
+        interpreted = any(row.get("role") == "system"
+                          and "<runtime_update>Hold expired: id=overdue-worker" in row.get("text", "")
+                          for request in requests[3:] for row in request)
+        delivered = any(row.get("role") == "user" and "late result arrived" in row.get("text", "")
+                        for request in requests[3:] for row in request)
+        # RFC-ASSERT §4.3-51, §6.2-16
+        self.assertEqual((status, expiry, interpreted, delivered), (0, ["overdue-worker"], True, True),
+                         [e for e in events if e["type"] in ("hold_expired", "hold_released")])
+
     # RFC §4.3-20 — idle 后让两封预置邮件在同一目录切换中出现，不再向被监听的旧目录写入任何文件。
     # RFC §4.3-21 — 接收端须在默认 60 秒安全扫描窗口内发现这批邮件；额外保留调度裕量，两个文件只触发一轮。
     def test_quiet_inbox_rescans_after_the_watched_directory_is_replaced(self):

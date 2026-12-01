@@ -8,6 +8,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 每项用例在源码中标注 RFC 编号和预期结果。[条款清单](tests/rfc-requirements.tsv) 反向记录原文锚点、具体行为及测试名。检查器逐项核对两个方向，运行用例并检查标记的断言是否执行。Tree WAL 用例在私有临时目录中运行本地 Mock Provider。`aclr` 的命令行为来自应用检出目录的 `docs/RUNTIME.md` §5，其输出帧按 Core RFC §6.2 检查。
 
+`RFC-ASSERT` 标记放在独立断言语句的上一行。测试调用局部函数时，函数内的标记归属当前测试。检查器的自测也覆盖把同一个函数交给其他测试调用，以及把不执行的断言和已执行的语句写在同一行。
+
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux 与 macOS 使用同一次提交。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
 §1.3 四层边界、§3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码的表格以每一行完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
@@ -83,6 +85,8 @@ CI 对 §3.4 的每个嵌套列表项核对完整原文及关联断言。用例�
 跨文件 WAL 用例覆盖路径中含 `#` 的真实分叉、同名目标争用、多文件与软链环、从旧叶续跑以及分支上的配置变化。工具配对用例对照同一份合成 WAL 的显式选叶与全量检查，跟踪旧分支工具 ID 错配漏报。[#87](https://github.com/Luthics/anix/issues/87)
 
 Maildir 用例通过独立对端检查取消等待后的目录清理、三种 stdout 契约下的同步答复，以及发送者、关联 ID 和退出值是否进入各自分段。媒体头用例将两张本地 PNG 和一封纯文本信合并成一个用户轮，在 WAL 和实际 Canonical IR 中比较路径引用。[#88](https://github.com/Luthics/anix/issues/88)
+
+租约用例先登记长租约，再登记短租约。按 Trace、实际 Provider 请求和退出状态核对短租约到期、回信迟到与长租约释放。另一个用例暂停 Provider 至期限之后，再投递匹配回信，跟踪推理期间漏掉的到期唤醒。零秒期限和重复 ID 的处理另有规范澄清。[#105](https://github.com/Luthics/anix/issues/105) [#104](https://github.com/Luthics/anix/issues/104)
 
 Linux 系统调用套件还核对实际工具进程加载 Landlock 后的文件访问。测试用私有目录分别验证 cwd、XDG 运行目录和 `/tmp` 可写，以及普通路径的只读行为。另用 `strace` 仅在受测实例模拟内核返回 `ENOSYS`，覆盖 best-effort 降级和 strict 中止。
 
