@@ -141,7 +141,7 @@
 6.2-10	校验 MIME 白名单后原样附加	同批有效 aview 图片和无效 MIME，只有有效项保留为工具附件	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter #16
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
-7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
+7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 7.2-02	非空 `stdout` 可改写命令	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
 7.2-03	以 `<hook_feedback>` 追加回喂模型	核实后置钩子的输入、退出码和反馈在下一轮的实际内容	!test_pre_and_post_tool_json_env_rewrite_and_feedback
 7.2-04	退出 `126` 软拒绝并回喂模型	分别检查前置钩子的软拒绝、非零中止及超时	!test_tool_hook_status_and_timeout_boundaries
@@ -172,6 +172,7 @@
 8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
+8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 8.4-02	`idle`（含 `active_holds`）	对照独立租约操作逐次读取真实 idle 计数	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 8.4-03	公共信封含	核实公共 Trace 字段、会话路由与终止时的实际使用量	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
@@ -220,6 +221,14 @@ R6-04	x-codex-turn-state	两条分支各自回放稳定缓存键与最近转轮�
 R6-05	顶层 `instructions` 保留给	真实 HTTP 请求中单轮 instructions 与冻结 developer 前缀独立	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 R6-06	`session_id` 请求头	按照 Runtime 原文检查 HTTP 路由请求头名称和值	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage #84
 R7-01	0 字节文件或 `/dev/null`	空掩码、软链掩码及配置重装后保留，实际跳过两个独立钩子	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
+R7-02	仅在启用工具/Shell 时生效	四个真实发行钩子在无工具时停止注入，两个开关及两种掩码可独立控制	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
+R7-03	路径与同内容自动去重	核对四类文件、从全局到工作目录的顺序和非 UTF-8 文件跳过	!test_project_instructions_follow_git_ancestors_and_deduplicate
+R7-04	单文件 16 KiB / 总计 48 KiB	同时触及两级限制并保持中文或表情边界的合法 UTF-8	!test_project_instruction_limits_respect_utf8_and_total_budget
+R7-05	自动跨 worktree 共享	真实 Git worktree 验证主仓库与额外工作树定位相同索引，独立仓库隔离	!test_memory_from_real_worktrees_uses_the_same_project_index #86
+R7-06	前 200 行 / 25 KiB	两种上限分别生效，超限内容不会出现在实际 Provider 系统消息	!test_memory_index_caps_lines_and_utf8_bytes_independently
+R7-07	按优先级扫描	每对相邻搜索目录都含同名技能，验证赢家、有效元数据与八处可发现性	!test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence
+R7-08	合并内置指南	六份真实内置指南及全局、项目指南均进入索引并可打开	!test_runtime_tips_index_merges_builtin_and_both_configuration_layers #63
+R7-09	`<available_skills>` 索引	通过 XML 读取路径属性，验证四种 POSIX 空白文件名都可指回原文件	!test_skill_index_paths_should_reopen_files_with_posix_whitespace #62
 R8-01	初始配置模板	发布和源码安装分别在空配置目录生成实际可解析模板	!test_both_installers_supply_a_parseable_initial_config #7
 R8-02	检查内核环境、配置文件	自检验证真实管道环境和私有运行目录上的互斥锁，结束后无探测文件	!test_doctor_checks_valid_configuration_pipe_and_local_locking
 R8-03	权限位、`shell`	对损坏的运行目录、Shell 路径和可执行文件权限分别给出失败	!test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path

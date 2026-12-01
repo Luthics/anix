@@ -49,3 +49,5 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 参考 Provider 用例通过环回 HTTP 验收三个真实适配器软链，分别检查认证、SSE 工具分片、使用量、可重试失败和 WAL 重放的签名或加密状态。长工具参数用例按节奏发送分片到 Responses 并延后终止帧，另有保持连接但暂停传输的空闲超时对照。相关记录见 [长工具参数复测 #33](https://github.com/Luthics/anix/issues/33#issuecomment-7324392200) 和 [默认路由头 #84](https://github.com/Luthics/anix/issues/84)。
 
 `aview` 用例通过实际匿名管道核对图片和多页 PDF 的逐帧交付，使用系统安装的 `pdftoppm`、`mutool` 或 `gs` 渲染 PDF。真实 PNG 经 Core 进入三个环回适配器，核对 MIME 筛选、请求中的原始字节、错误重试和 WAL 续跑时的延迟读取。重复、乱序和部分失败的选页行为见 [#54](https://github.com/Luthics/anix/issues/54#issuecomment-7324806861)。`aplan` 验收两种输入格式、清空和控制帧尺寸，再通过 Core 跟踪计划更新及清空，核对 WAL、Provider 上下文和重启后的 Trace。扩展契约见 [#85](https://github.com/Luthics/anix/issues/85)。
+
+前置钩子用例以发行名称链接实际 `anix-hook`，用私有 HOME 观察 Provider 收到的首条系统消息。检查四个钩子的运行顺序和开关、项目规则的去重与字节上限、真实 Git worktree 共享的记忆与截断边界、八处技能目录的优先级和六份内置指南的索引。技能路径重新打开及共享记忆目录的约定分别见 [#62](https://github.com/Luthics/anix/issues/62) 和 [#86](https://github.com/Luthics/anix/issues/86)。
