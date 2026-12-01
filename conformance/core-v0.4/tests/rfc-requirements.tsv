@@ -218,6 +218,9 @@
 5.3-06	| **`SIGUSR2`** | 将当前内存 Canonical IR JSONL 快照原子写入 `/tmp/anix_<pid>_<epoch_ms>.ctx.jsonl`（权限 `0600`），在 `fd 2` 打印路径。 |	快照由 stderr 宣布，校验实际文件权限、文件名和内容	!test_usr2_snapshot_is_private_parseable_and_announced_on_stderr
 5.3-09	以 **`130`** 退出	等待继承的静态输入 EOF 时 SIGINT 仍须经 Core 返回 130	!test_interrupt_while_draining_static_input_still_sends_notification #101
 5.3-10	以 **`143`** 退出	等待继承的静态输入 EOF 时 SIGTERM 仍须经 Core 返回 143	!test_interrupt_while_draining_static_input_still_sends_notification #101
+5.3-12	当前内存 Canonical IR JSONL 快照	分次快照逐步反映活动历史，已发布的快照、WAL 和 Provider 请求不受后续快照影响	!test_usr2_snapshots_follow_live_history_across_usr1_compaction
+5.3-13	下一轮 Provider 调用前触发全量压缩	重复读取快照后仍可独立触发一次 SIGUSR1 压缩，之后的快照包含摘要及新一轮内容	!test_usr2_snapshots_follow_live_history_across_usr1_compaction
+5.3-14	在 `fd 2` 打印路径	最终 Provider 请求进行中收到 SIGUSR2，Core 正常退出前须发布该请求的快照	!test_usr2_during_final_inference_publishes_a_snapshot_before_exit #103
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	限时等锁约束及退出 124	!test_wal_lock_conflict_timeout_then_success
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request

@@ -6,9 +6,11 @@ from pathlib import Path
 import shlex
 import re
 import signal
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from offline_app import OfflineApp
@@ -22,6 +24,11 @@ def inbox_files(directory):
 def notification(path):
     header, body = path.read_bytes().split(b"\n\n", 1)
     return dict(line.decode().split(": ", 1) for line in header.splitlines()), body
+
+
+def snapshot_paths(pid, stderr):
+    pattern = rb"^(/tmp/anix_" + str(pid).encode() + rb"_[0-9]+\.ctx\.jsonl)\n"
+    return [Path(os.fsdecode(path)) for path in re.findall(pattern, stderr, re.M)]
 
 
 class Lifecycle(OfflineApp):
@@ -78,6 +85,14 @@ class Lifecycle(OfflineApp):
         r = subprocess.run([self.binary, "send", self.inbox, body], env=self.env, cwd=self.root,
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def take_snapshot(self, previous=0):
+        self.child.send_signal(signal.SIGUSR2)
+        paths = self.until("new snapshot path on stderr",
+                           lambda: snapshot_paths(self.child.pid, self.stderr.read_bytes())[previous:])
+        snapshot = paths[0]
+        self.addCleanup(snapshot.unlink, missing_ok=True)
+        return snapshot
 
     # RFC §3.1-02 — 同一真实 flock 争用下，默认立即拒绝与限时等锁分别返回 1 和 124；释放后可正常续跑。
     # RFC §5.2-10 — 持锁期间两个失败入口都不可追加；解锁并允许等锁时只新增一次实际输入。
@@ -232,16 +247,104 @@ class Lifecycle(OfflineApp):
     # RFC §5.3-06 — 在 idle 发送 SIGUSR2，只读该子进程报告的快照，核实路径、私有权限、消息历史与 IR 首行。
     def test_usr2_snapshot_is_private_parseable_and_announced_on_stderr(self):
         self.start_inbox()
-        self.child.send_signal(signal.SIGUSR2)
-        pattern = re.compile(rb"^(/tmp/anix_" + str(self.child.pid).encode() + rb"_[0-9]+\.ctx\.jsonl)\n", re.M)
-        match = self.until("snapshot path on stderr", lambda: pattern.search(self.stderr.read_bytes()))
-        snapshot = Path(os.fsdecode(match[1]))
-        self.addCleanup(snapshot.unlink, missing_ok=True)
+        snapshot = self.take_snapshot()
         frames = self.records(snapshot)
         # RFC-ASSERT §5.3-06
         self.assertEqual((stat.S_IMODE(snapshot.stat().st_mode), frames[0]["type"], frames[0]["ir_version"],
                           [(r["role"], r["text"]) for r in frames[1:] if r["role"] in ("user", "assistant")]),
                          (0o600, "header", 1, [("user", "first-input"), ("assistant", "answer")]))
+
+    # RFC §5.3-12 — 同一常驻进程在普通收件与压缩前后分别发布快照。比较活动 IR、既有快照、WAL 和 Provider 记录。
+    # RFC §5.3-13 — SIGUSR2 读取状态后仍可用 SIGUSR1 请求压缩。下一次普通推理及其后快照采用新 checkpoint。
+    def test_usr2_snapshots_follow_live_history_across_usr1_compaction(self):
+        self.script({"shell": "/bin/sh"})
+        replies = ["initial answer", "second answer", "independent summary", "later answer"]
+        (self.root / "responses.json").write_text(json.dumps([
+            [{"type": "text_delta", "text": reply}, {"type": "done", "finish_reason": "stop"}]
+            for reply in replies
+        ]))
+        self.start_inbox()
+        snapshots = []
+        saved = []
+
+        def capture():
+            before = (self.wal.read_bytes(), self.calls.read_bytes())
+            snapshot = self.take_snapshot(previous=len(snapshots))
+            snapshots.append(snapshot)
+            saved.append(snapshot.read_bytes())
+            # RFC-ASSERT §5.3-12
+            self.assertEqual((self.wal.read_bytes(), self.calls.read_bytes()), before)
+            return {role: [r["text"] for r in self.records(snapshot) if r.get("role") == role]
+                    for role in ("user", "assistant")}
+
+        first = capture()
+        self.send("second-input")
+        self.wait_for_idle(2)
+        second = capture()
+        self.child.send_signal(signal.SIGUSR1)
+        self.send("after-compaction")
+        self.wait_for_idle(3)
+        third = capture()
+
+        # RFC-ASSERT §5.3-12
+        self.assertEqual((first, second["assistant"], second["user"][:1], len(second["user"]),
+                          len(set(snapshots)), [snapshot.read_bytes() for snapshot in snapshots]),
+                         ({"user": ["first-input"], "assistant": ["initial answer"]},
+                          ["initial answer", "second answer"], ["first-input"], 2, 3, saved))
+        # RFC-ASSERT §5.3-12
+        self.assertIn("second-input", second["user"][1])
+        calls = self.records(self.calls)
+        # RFC-ASSERT §5.3-13
+        self.assertEqual(([[t["name"] for t in c["ir"][0]["tools"]] for c in calls],
+                          sum(r["type"] == "checkpoint" for r in self.records(self.wal)),
+                          third["assistant"], third["user"]),
+                         ([["shell"], ["shell"], [], ["shell"]], 1, ["later answer"],
+                          [r["text"] for r in calls[-1]["ir"] if r.get("role") == "user"]))
+        # RFC-ASSERT §5.3-13
+        self.assertIn("<checkpoint>\nindependent summary\n</checkpoint>", third["user"])
+
+    # RFC §5.3-14 — Provider 读完请求后用 socket 暂停。此时发 SIGUSR2，正常结束的 Core 必须报告已发布的快照。
+    def test_usr2_during_final_inference_publishes_a_snapshot_before_exit(self):
+        # Use a short private path so the gate works within macOS sun_path limits.
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+            gate = str(Path(directory) / "provider.sock")
+            listener.bind(gate)
+            listener.listen()
+            listener.settimeout(6)
+            (self.root / "first").write_text(f"""#!{sys.executable}
+import json, socket, sys
+for line in sys.stdin.buffer:
+    json.loads(line)
+with socket.socket(socket.AF_UNIX) as gate:
+    gate.connect({gate!r})
+    if gate.recv(1) != b"+":
+        sys.exit(1)
+print(json.dumps({{"type": "text_delta", "text": "released answer"}}))
+print(json.dumps({{"type": "done", "finish_reason": "stop"}}))
+""")
+            argv = [self.binary, "-q", "-c", self.wal, self.agent, "--", "snapshot input"]
+            with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    conn, _ = listener.accept()
+                    with conn:
+                        child.send_signal(signal.SIGUSR2)
+                        conn.sendall(b"+")
+                    stdout, stderr = child.communicate(timeout=6)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+
+        paths = snapshot_paths(child.pid, stderr)
+        for path in paths:
+            self.addCleanup(path.unlink, missing_ok=True)
+        # RFC-ASSERT §5.3-14
+        self.assertEqual((child.returncode, stdout, len(paths)), (0, b"released answer", 1), stderr)
+        # The user message exists both before and after the final Provider response.
+        users = [row["text"] for row in self.records(paths[0]) if row.get("role") == "user"]
+        # RFC-ASSERT §5.3-14
+        self.assertEqual((stat.S_IMODE(paths[0].stat().st_mode), users), (0o600, ["snapshot input"]))
 
     # RFC §4.3-14 — 正常完成、运行时锁冲突、外部钩子 75、等锁超时均投递恰好一封携带状态的通知。
     # RFC §4.3-15 — 锁冲突、超时及钩子中止均须将非空错误摘要交给外部收件人。

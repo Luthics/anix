@@ -3,8 +3,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -42,7 +45,7 @@ class MaildirSync(unittest.TestCase):
             self.assertEqual(len(owners), 1)
             return owners[0]
 
-    def receiver(self, *options):
+    def receiver(self, *options, idle_timeout=1):
         driver = self.root / "driver"
         driver.write_text('#!/bin/sh\ncat >/dev/null\n' +
                           """printf '%s\\n' '{"type":"text_delta","text":"SYNC_OUTPUT_457"}' """ +
@@ -54,7 +57,7 @@ class MaildirSync(unittest.TestCase):
         config.chmod(0o600)
         agent = self.root / "sync.agent"
         agent.write_text("prompt")
-        return "-q", "--config", config, "--inbox", self.box, "--idle-timeout", "1", *options, agent
+        return "-q", "--config", config, "--inbox", self.box, "--idle-timeout", str(idle_timeout), *options, agent
 
     def position(self, trace, syscalls, *needles, after=-1, positive=False):
         # -yy annotates descriptor arguments with their resolved file paths. Failed syscalls cannot be witnesses.
@@ -80,6 +83,68 @@ class MaildirSync(unittest.TestCase):
         # RFC-ASSERT §4.3-18
         self.assertEqual((closed < renamed, final.read_bytes().split(b"\n\n", 1)[1], staged.exists()),
                          (True, body, False))
+
+    # RFC §5.3-11 — 用真实 syscall 证明 SIGUSR2 写完同一个私有暂存文件后才发布完整路径，且随后才写入 fd 2。
+    def test_usr2_publishes_the_complete_snapshot_before_reporting_its_path(self):
+        event_file = self.root / "events.jsonl"
+        diagnostics = self.root / "stderr"
+        syscalls = self.root / "syscalls"
+        with event_file.open("wb") as events, diagnostics.open("wb") as stderr:
+            args = self.receiver(f"--trace-fd={events.fileno()}", idle_timeout=20)
+            argv = ["strace", "-ff", "-qq", "-yy", "-s", "4096", "-o", syscalls, "-e", "trace=%file,%desc",
+                    os.environ["ANIX_RFC_BINARY"], *args, "--", "snapshot input"]
+            process = subprocess.Popen(argv, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(events.fileno(),),
+                                       start_new_session=True)
+
+        def wait_for(description, observe):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and process.poll() is None:
+                if result := observe():
+                    return result
+                time.sleep(0.02)
+            self.fail(f"waiting for {description}, rc={process.poll()}, stderr={diagnostics.read_bytes()!r}")
+
+        def idle_pid():
+            for line in event_file.read_bytes().split(b"\n")[:-1]:
+                event = json.loads(line)
+                if event["type"] == "idle":
+                    return event["pid"]
+            return None
+
+        try:
+            pid = wait_for("Core idle trace", idle_pid)
+            os.kill(pid, signal.SIGUSR2)
+            path_bytes = re.compile(rb"^(/tmp/anix_" + str(pid).encode() + rb"_[0-9]+\.ctx\.jsonl)\n", re.M)
+            announced = wait_for("Core snapshot path on stderr", lambda: path_bytes.search(diagnostics.read_bytes()))
+            final = Path(os.fsdecode(announced[1]))
+            self.addCleanup(final.unlink, missing_ok=True)
+            os.kill(pid, signal.SIGTERM)
+            process.wait(timeout=5)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+
+        trace = syscalls.with_suffix(f".{pid}").read_text().splitlines()
+        publish = self.position(trace, RENAME, f'"{final}"')
+        staged, target = re.findall(r'"(/tmp/[^"]+)"', trace[publish])
+        descriptor = f"<{staged}>"
+        write = self.position(trace, WRITE, descriptor, positive=True)
+        close = self.position(trace, {"close"}, descriptor, after=write)
+        report = self.position(trace, WRITE, f"(2<{diagnostics}>", str(final), positive=True)
+        content = final.read_bytes()
+        frames = [json.loads(line) for line in content.splitlines()]
+        # strace -yy identifies the staged file even if the runtime changes its name or reuses a descriptor.
+        staged_writes = [int(match[1]) for line in trace[write:close] if descriptor in line
+                         and line.partition("(")[0] in WRITE
+                         and (match := re.search(r"\s=\s+(\d+)$", line))]
+        # RFC-ASSERT §5.3-11
+        self.assertEqual((target, close < publish < report, Path(staged).exists(), sum(staged_writes),
+                          stat.S_IMODE(final.stat().st_mode), frames[0]["type"],
+                          [(r["role"], r["text"]) for r in frames[1:] if r["role"] in ("user", "assistant")]),
+                         (str(final), True, False, len(content), 0o600, "header",
+                          [("user", "snapshot input"), ("assistant", "SYNC_OUTPUT_457")]))
 
     # RFC §5.2-14 — 对照两个唯一正文标记，从系统调用确认输入、输出各自写入后均有成功同步。
     # RFC §4.3-19 — 对同一封邮件同时观测 new→cur、输入同步、输出同步和 cur→done，验证严格提交顺序。

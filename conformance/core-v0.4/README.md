@@ -18,6 +18,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 另一个用例在 Core 已实际读取 fd 4、写端仍在线时发送信号，要求进入统一退出流程。当前应用漏发通知，见 [#101](https://github.com/Luthics/anix/issues/101)。原始 PTY 单独检查 stderr 的思考摘要、中间文本、工具诊断和 ANSI `[usage]` 行；相同响应在 quiet 模式下只保留 `ANIX_ERR` 字节。
 
+SIGUSR2 用例在同一常驻进程中检查重复快照、WAL 字节和压缩后的活动 IR。Linux 用系统调用证明暂存文件完整写入并关闭后，才改名发布并在 fd 2 报告。最终 Provider 请求中收到信号的单次运行还有一条回归用例。SIGUSR1 和 Maildir 控制命令对未应答输入的压缩边界，以及单次运行漏发快照，分别见 [#102](https://github.com/Luthics/anix/issues/102) 和 [#103](https://github.com/Luthics/anix/issues/103)。
+
 §3.1 的核心 CLI 选项也按完整原文逐条检查。新增选项、只留下 issue 引用、改用能匹配旧文本片段的短锚点，都会让检查失败。覆盖从实际参数入口验证，并按场景连到同组的 Provider 请求、Trace、WAL 或 Maildir 断言。
 
 §2 的组件路径列表和 §3.2 的脚本格式列表同样采用完整原文。用例以实际执行结果区分 PATH 中多个候选、不可执行项、私有目录，以及带空格的显式路径。Frontmatter 以原始字节写入脚本，经真实解析后核对模型、YAML 1.2 参数类型及冻结正文。
