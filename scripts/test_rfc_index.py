@@ -103,3 +103,26 @@ class IndexChecks(unittest.TestCase):
         cases = runner["index"]["read_cases"](self.root)
         with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "§3.3-01.*assertion did not execute"):
             runner["run_witnesses"](self.root, cases)
+
+    def test_runtime_table_anchors_are_source_scoped_and_cannot_disappear(self):
+        runtime = self.root / "docs/RUNTIME.md"
+        baseline = "## 2. Packaging\n| 组件 | 路径 |\n| --- | --- |\n| shell | private |\n"
+        runtime.write_text(baseline)
+        with self.catalog.open("a") as rows:
+            rows.write("R2-01\t| shell | private |\t核对参考执行器的安装位置\t!test_default\n")
+        annotated = self.source.read_text().replace("    def test_default", "    # RFC §R2-01 — 核对参考执行器。\n    def test_default")
+        self.source.write_text(annotated.replace("RFC-ASSERT §3.3-01", "RFC-ASSERT §3.3-01, §R2-01"))
+        index = runpy.run_path(str(Path(__file__).with_name("rfc-test-index.py")))
+        read = partial(index["read_requirements"], self.root, checked_tables={},
+                       runtime_path=runtime, runtime_tables={"R2": "组件"})
+        _, requirements = read()
+        core, layer_two = requirements["3.3-01"], requirements["R2-01"]
+        self.assertNotEqual(core.document, layer_two.document)
+        self.assertIn("docs/RUNTIME.md?plain=1#L4", layer_two.link("Runtime"))
+        self.assertEqual(index["reconcile"](index["read_cases"](self.root), requirements), (3, 2))
+        runtime.write_text(baseline + "| new component | private |\n")
+        with self.assertRaisesRegex(ValueError, r"docs/RUNTIME.md:5.*needs executable test evidence"):
+            read()
+        runtime.write_text(baseline.replace("| private |", "| public |"))
+        with self.assertRaisesRegex(ValueError, r"§R2-01 docs/RUNTIME.md excerpt.*0 matches"):
+            read()

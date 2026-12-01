@@ -54,6 +54,9 @@ jobs:
         run: |
           cargo build --locked --workspace
           cargo xtest --locked --no-fail-fast
+      - name: Verify the traceability checker
+        if: ${{ !cancelled() }}
+        run: python3 -B -m unittest discover -s harness/scripts -p test_rfc_index.py
       - name: Verify current RFC links and run every linked assertion
         if: ${{ !cancelled() }}
         run: python3 -B harness/conformance/core-v0.4/check.py application

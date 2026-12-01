@@ -10,6 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RFC = Path("docs/RFC.md")
+RUNTIME = Path("docs/RUNTIME.md")
 
 
 def rust_tests(lines):
@@ -32,7 +33,7 @@ def rust_tests(lines):
             raise ValueError(f"missing test declaration after line {i+1}")
 
 
-ID = r"[1-9]\d*(?:\.\d+)?-[0-9]{2,}"
+ID = r"R?[1-9]\d*(?:\.\d+)?-[0-9]{2,}"
 ANNOTATION = re.compile(rf"(?:#|//) RFC §({ID}) — (\S.*)")
 MARKER = re.compile(rf"# RFC-ASSERT (§{ID}(?:, §{ID})*)")
 
@@ -59,13 +60,14 @@ class Requirement:
     behavior: str
     line: int
     refs: list
+    document: Path = RFC
 
     @property
     def section(self):
         return self.id.split("-")[0]
 
     def link(self, label):
-        return f"[{label}](../{RFC}?plain=1#L{self.line})"
+        return f"[{label}](../{self.document}?plain=1#L{self.line})"
 
 
 def python_tests(source):
@@ -165,24 +167,24 @@ def read_cases(root):
 CONTRACT_TABLES = {"3.3": "字段", "4.1": "FD", "4.3": "子进程 FD", "6.4": "信号", "6.5": "退出码"}
 
 
-def check_table_rows(lines, sections, requirements, tables):
+def check_table_rows(lines, sections, requirements, tables, document=RFC):
     covered = {r.line for r in requirements.values()
                if any(ref != "TODO" and not ref.startswith("#") for ref in r.refs)}
     for section, title in tables.items():
         if section not in sections:
-            raise ValueError(f"{RFC}: missing table section §{section}")
+            raise ValueError(f"{document}: missing table section §{section}")
         start = sections[section]
         end = next((line for line in sections.values() if line > start), len(lines) + 1)
         headers = [i for i in range(start, end - 1)
                    if re.match(rf"^\s*\|\s*{re.escape(title)}\s*\|", lines[i])]
         if len(headers) != 1:
-            raise ValueError(f"{RFC}: §{section} expected one table headed {title!r}")
+            raise ValueError(f"{document}: §{section} expected one table headed {title!r}")
         header = headers[0]
         if header + 1 >= end - 1:
-            raise ValueError(f"{RFC}:{header + 1} missing separator for §{section}")
+            raise ValueError(f"{document}:{header + 1} missing separator for §{section}")
         columns = [cell.strip() for cell in lines[header + 1].strip().strip("|").split("|")]
         if not columns or not all(re.fullmatch(r":?-+:?", cell) for cell in columns):
-            raise ValueError(f"{RFC}:{header + 2} malformed separator for §{section}")
+            raise ValueError(f"{document}:{header + 2} malformed separator for §{section}")
         first = header + 2
         keys = set()
         for i in range(first, end - 1):
@@ -191,26 +193,36 @@ def check_table_rows(lines, sections, requirements, tables):
                 break
             key = row.split("|", 2)[1].strip()
             if not key or key in keys:
-                raise ValueError(f"{RFC}:{i + 1} §{section} empty or duplicate table key {key!r}")
+                raise ValueError(f"{document}:{i + 1} §{section} empty or duplicate table key {key!r}")
             if i + 1 not in covered:
-                raise ValueError(f"{RFC}:{i + 1} §{section} {key}: table row needs executable test evidence")
+                raise ValueError(f"{document}:{i + 1} §{section} {key}: table row needs executable test evidence")
             keys.add(key)
         if not keys:
-            raise ValueError(f"{RFC}:{first + 1} empty table in §{section}")
+            raise ValueError(f"{document}:{first + 1} empty table in §{section}")
 
 
-def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None):
-    # LF bytes match GitHub source line anchors even in tables.
-    lines = (spec_path or root / RFC).read_bytes().decode("utf-8").split("\n")
-    versions = [m[1] for line in lines if (m := re.match(r"^\*\*版本\*\*.*?\b(v\d+\.\d+\.\d+)\b", line))]
-    if len(versions) != 1:
-        raise ValueError(f"{RFC}: expected one version")
+def document_sections(lines, document, prefix=""):
     sections = {}
     for n, line in enumerate(lines, 1):
         if heading := re.match(r"^#{2,3} (\d+(?:\.\d+)?)\.?\s", line):
-            if heading[1] in sections:
-                raise ValueError(f"{RFC}:{n} repeated section §{heading[1]}")
-            sections[heading[1]] = n
+            key = prefix + heading[1]
+            if key in sections:
+                raise ValueError(f"{document}:{n} repeated section §{key}")
+            sections[key] = n
+    return sections
+
+
+def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None, runtime_path=None,
+                      runtime_tables=None):
+    # LF bytes match GitHub source line anchors even in tables.
+    rfc_lines = (spec_path or root / RFC).read_bytes().decode("utf-8").split("\n")
+    versions = [m[1] for line in rfc_lines if (m := re.match(r"^\*\*版本\*\*.*?\b(v\d+\.\d+\.\d+)\b", line))]
+    if len(versions) != 1:
+        raise ValueError(f"{RFC}: expected one version")
+    documents = {RFC: (rfc_lines, document_sections(rfc_lines, RFC))}
+    if runtime_path is not None:
+        runtime_lines = runtime_path.read_bytes().decode("utf-8").split("\n")
+        documents[RUNTIME] = runtime_lines, document_sections(runtime_lines, RUNTIME, "R")
     requirements = {}
     seen = set()
     for n, row in enumerate((root / "tests/rfc-requirements.tsv").read_text().splitlines(), 1):
@@ -219,9 +231,11 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None):
         where = f"tests/rfc-requirements.tsv:{n}"
         parts = row.split("\t")
         if len(parts) != 4:
-            raise ValueError(f"{where}: expected ID, RFC excerpt, behavior and evidence")
+            raise ValueError(f"{where}: expected ID, source excerpt, behavior and evidence")
         id_, excerpt, behavior, evidence = parts
         section = id_.split("-")[0]
+        document = RUNTIME if section.startswith("R") else RFC
+        lines, sections = documents.get(document, ([], {}))
         if (not re.fullmatch(ID, id_) or section not in sections or not excerpt or not behavior
                 or not evidence.strip() or len(set(evidence.split())) != len(evidence.split())):
             raise ValueError(f"{where}: invalid §{id_}, empty field or duplicate evidence")
@@ -232,11 +246,14 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, spec_path=None):
         stop = next((line for line in sections.values() if line > start), len(lines) + 1)
         matches = [i for i in range(start, stop) if excerpt in lines[i-1]]
         if len(matches) != 1:
-            raise ValueError(f"{where}: §{id_} RFC excerpt {excerpt!r} has {len(matches)} matches")
-        requirements[id_] = Requirement(id_, behavior, matches[0], evidence.split())
+            raise ValueError(f"{where}: §{id_} {document} excerpt {excerpt!r} has {len(matches)} matches")
+        requirements[id_] = Requirement(id_, behavior, matches[0], evidence.split(), document)
     if not requirements:
         raise ValueError("empty requirement catalog")
-    check_table_rows(lines, sections, requirements, checked_tables)
+    for document, (lines, sections) in documents.items():
+        rows = {key: row for key, row in requirements.items() if row.document == document}
+        tables = checked_tables if document == RFC else runtime_tables or {}
+        check_table_rows(lines, sections, rows, tables, document)
     return versions[0], requirements
 
 

@@ -24,15 +24,21 @@ def main():
     if args.linux_syscalls and not args.inventory and sys.platform != "linux":
         parser.error("--linux-syscalls requires a native Linux environment with strace")
     app = args.application.resolve()
-    spec = app / "docs/RFC.md"
+    spec = app / index["RFC"]
+    runtime = app / index["RUNTIME"]
     suite = SUITE / "linux" if args.linux_syscalls else SUITE
     all_requirements = {}
     for root, tables in [(SUITE, CLOSED_TABLES), (SUITE / "linux", {})]:
-        version, catalog = index["read_requirements"](root, checked_tables=tables, spec_path=spec)
+        version, catalog = index["read_requirements"](
+            root, checked_tables=tables, spec_path=spec, runtime_path=runtime,
+            runtime_tables={"R2": "组件"} if root == SUITE else {})
         registered = index["read_cases"](root)
         linked, strict = index["reconcile"](registered, catalog)
         if linked != strict:
             raise ValueError(f"{root}: every Core conformance edge needs an executed assertion")
+        for case in registered.values():
+            if not any(catalog[key].document == index["RFC"] for key in case.assertions):
+                raise ValueError(f"{root}: {case.name} needs a Core RFC assertion")
         for req in catalog.values():
             if not any(ref.startswith("!") for ref in req.refs):
                 raise ValueError(f"§{req.id}: current Core catalog row has no assertion witness")
@@ -44,9 +50,10 @@ def main():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip()
     print(f"Testing {revision} · {version} · {len(cases)} cases · {edges} assertion-linked pairs", flush=True)
     for req in requirements.values():
-        print(f"§{req.id} docs/RFC.md:{req.line}  {req.behavior}", flush=True)
+        print(f"§{req.id} {req.document}:{req.line}  {req.behavior}", flush=True)
     if args.inventory:
         report_inventory(spec, all_requirements, sys.stdout)
+        report_inventory(runtime, all_requirements, sys.stdout)
         return
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         repo = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'
@@ -59,16 +66,18 @@ def main():
                 file = f"{repo}/blob/{harness}/{suite_path}/{case.path}"
                 for requirement, lines in case.assertions.items():
                     req = requirements[requirement]
-                    anchor = f"{repo}/blob/{revision}/docs/RFC.md?plain=1#L{req.line}"
+                    anchor = f"{repo}/blob/{revision}/{req.document}?plain=1#L{req.line}"
                     links = ", ".join(f"[L{n}]({file}#L{n})" for n in lines)
                     print(f"| [§{req.id}]({anchor}) | [{case.name}]({file}#L{case.line}) | {links} |", file=out)
             print(file=out)
-            report_inventory(spec, all_requirements, out, f"{repo}/blob/{revision}/docs/RFC.md?plain=1")
-    artifacts = subprocess.check_output(["cargo", "build", "--locked", "-p", "anix-core", "-p", "anix-tools", "-p", "anix-providers",
-                                         "--bins", "--message-format=json-render-diagnostics"], cwd=app, text=True)
+            for document in (index["RFC"], index["RUNTIME"]):
+                report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document}?plain=1")
+    artifacts = subprocess.check_output(["cargo", "build", "--locked", "--workspace", "--bins",
+                                         "--message-format=json-render-diagnostics"], cwd=app, text=True)
     binaries = {msg["target"]["name"]: msg["executable"] for msg in map(json.loads, artifacts.splitlines())
                 if msg.get("reason") == "compiler-artifact" and msg.get("executable")}
     os.environ["ANIX_RFC_APPLICATION"] = str(app)
+    os.environ["ANIX_RFC_BUILD_DIR"] = str(Path(binaries["anix"]).parent)
     os.environ["ANIX_RFC_BINARY"] = binaries["anix"]
     os.environ["ANIX_RFC_PROVIDER"] = binaries["anix-provider"]
     os.environ["ANIX_RFC_ACLR"] = binaries["aclr"]

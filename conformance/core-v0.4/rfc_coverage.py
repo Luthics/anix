@@ -37,8 +37,8 @@ def body_lines(spec):
 
 def report_inventory(spec, requirements, out, spec_url=None):
     sections = body_lines(spec)
-    linked = {req.line for req in requirements.values() if any(ref.startswith("!") for ref in req.refs)}
-    print("### RFC 正文逐行索引\n", file=out)
+    linked = {req.line for req in requirements.values() if req.document.name == spec.name and any(ref.startswith("!") for ref in req.refs)}
+    print(f"### {spec.stem} 正文逐行索引\n", file=out)
     print("数字为已有断言锚点的原文行数及正文总行数。一行可能含多项义务。"
           "待核对列包含尚无直接断言锚点的正文、列表或表格行，含说明性文字。\n", file=out)
     print("| 小节 | 已关联行 / 正文行 | 待核对行 |\n| --- | --- | --- |", file=out)
