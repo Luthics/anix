@@ -1,6 +1,7 @@
 """Exercise WAL evolution, real tail folds and checkpoints across independent process lifetimes."""
 import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -41,6 +42,45 @@ def sum_usage(*reports):
 
 
 class History(OfflineApp):
+    # RFC §1.4-01 — 用历史二进制原始 WAL，在当前 Core 连续重启两次并分别验收旧树的默认、显式叶。
+    # RFC §1.4-04 — v0.3 的真实父链可在 v0.4 按公开选叶路径续写，旧版本内容和会话 ID 全部保留。
+    # RFC §5.2-40 — 真实旧线性 WAL 和可选配置字段均可逆读；真实旧树的叶选择沿原有 parent_id。
+    def test_historical_anix_wals_keep_their_prefix_session_and_selected_history(self):
+        archives = Path(__file__).resolve().parents[1] / "fixtures/wal-history"
+        for version, leaf, ancestor, partner in [
+            ("v0.1.2", None, "historical answer v0.1", None),
+            ("v0.2.0", None, "historical answer v0.2", None),
+            ("v0.3.0", None, "historical answer v0.3", "right historical"),
+            ("v0.3.0", 6, "historical answer v0.3", "left historical"),
+        ]:
+            with self.subTest(rfc=version, leaf=leaf):
+                prefix = (archives / f"rfc-{version}.jsonl").read_bytes()
+                historical = [json.loads(line) for line in prefix.splitlines()]
+                expected_history = ["<args>old user input</args>", ancestor]
+                if partner is not None:
+                    expected_history.extend([f"<args>{partner} question</args>", f"{partner} answer"])
+                self.wal.write_bytes(prefix)
+                options = () if leaf is None else ("--leaf", str(leaf))
+                old_parent = leaf if leaf is not None else historical[-1].get("id")
+                for n in range(2):
+                    prompt = f"current resume {n + 1}"
+                    result = self.success("-q", "-c", self.wal, "--no-compact", *options, args=(prompt,))
+                    call, = self.records(self.calls)
+                    system = next(row["text"] for row in call["ir"] if row.get("role") == "system")
+                    users = [r["text"] for r in call["ir"] if r.get("role") in ("user", "assistant")]
+                    appended = self.wal.read_bytes()
+                    records = self.records(self.wal)
+                    first_new = records[len(prefix.splitlines())]
+                    # RFC-ASSERT §1.4-01, §1.4-04, §5.2-40
+                    self.assertEqual((system, users, call["env"]["ANIX_SESSION_ID"], result.stdout,
+                                      appended.startswith(prefix), first_new.get("parent_id")),
+                                     (historical[1]["text"], [*expected_history, prompt], historical[0]["session_id"],
+                                      b"answer", True, old_parent))
+                    prefix = appended
+                    old_parent = records[-1].get("id")
+                    expected_history.extend([prompt, "answer"])
+                    options = ()
+
     # RFC §1.4-01 — 去掉树节点编号并注入旧 config 扩展字段；默认续跑仍重放线性历史，新消息写入末尾。
     # RFC §5.2-11 — v1 中的新增可选字段不妨碍重放，未知主版本则在调度前退出 2，保留原始文件字节。
     def test_linear_history_and_optional_fields_survive_but_future_major_is_rejected(self):

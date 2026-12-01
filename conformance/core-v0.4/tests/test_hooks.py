@@ -256,6 +256,7 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
 
     # RFC §7.2-07 — 逐一设置普通文件或钩子目录的 group/write、other/write；已拒绝的钩子不得获得执行机会。
     # RFC §7.2-08 — 受检资源由当前用户拥有时，去掉共享写权限即可恢复；拒绝时应向 stderr 诊断并退出 75。
+    # RFC §1.4-10 — 权限模式变化就能改变准入结果，使用实际钩子文件及目录检验 POSIX StrictModes。
     def test_hook_file_and_directory_write_permissions_control_admission(self):
         hook = self.install("pre-context.d", "10-observe", ": > hook-ran\ncat\n", shell=True)
         marker = self.root / "hook-ran"
@@ -267,7 +268,7 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
                 hook.parent.chmod(dm)
                 r = self.invoke("-q")
                 denied = bool((fm | dm) & 0o022)
-                # RFC-ASSERT §7.2-07, §7.2-08
+                # RFC-ASSERT §7.2-07, §7.2-08, §1.4-10
                 self.assertEqual((r.returncode, bool(r.stderr), marker.exists(), self.calls.exists()),
                                  (75, True, False, False) if denied else (0, False, True, True))
 

@@ -10,7 +10,9 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux 与 macOS 使用同一次提交。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
-§3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码五张表以每一行的完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
+§1.3 四层边界、§3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码的表格以每一行完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
+
+§1.2、§1.4 及 Runtime §1 的列表项采用同一检查。隔离部署只复制 Core 二进制，用独立的规则包装器、Shell、Provider、压缩器和钩子，通过真实工具帧触发压缩。前置钩子在两个阶段都变换实际 IR。FD 用例在同一轮验证外部输入、Trace、子进程侧信道及脚本自己的重定向各自独立。
 
 §3.1 的核心 CLI 选项也按完整原文逐条检查。新增选项、只留下 issue 引用、改用能匹配旧文本片段的短锚点，都会让检查失败。覆盖从实际参数入口验证，并按场景连到同组的 Provider 请求、Trace、WAL 或 Maildir 断言。
 
@@ -47,6 +49,8 @@ CI 摘要同时给出条款到测试、断言的链接和正文行索引。索�
 WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个内部字节截断点，逐次运行 `fsck` 和续跑。另一组用例使用固定种子 17、9407，各执行 18 步选叶、续写和跨文件分叉。预期历史由测试保存的父路径推导；失败输出带种子和步骤，可直接复现。
 
 §5.1 与 §5.2 的每条列表项均以完整原文为锚。恢复用例把实际运行的三工具轮分别截在四个完整记录边界，核对显式选叶、默认回退、下一条记录的父指针和历史前缀。另对有效叶之前的兄弟节点注入拓扑错误，验证全量 `fsck`，并对真实 `branch_base` 和 `checkpoint` 核对未来协议版本的拒绝行为。Linux 通过系统调用偏移核对旧叶回放方向和区间重叠。显式选叶失败仍创建 WAL 的回归见 [#98](https://github.com/Luthics/anix/issues/98)。
+
+[历史 WAL 夹具](fixtures/wal-history/) 来自真实旧二进制与离线 Mock Provider。对应源码为 [v0.1.2（当时文档标为 v1.1.2）](https://github.com/Luthics/anix/tree/1fe40b8f8996bb06a93f660c22f504e27a023f09)、[v0.2.0](https://github.com/Luthics/anix/tree/b51376e7a7e4de620d8c295543b8e65bf6d2abd3) 和 [v0.3.0](https://github.com/Luthics/anix/tree/5403a58af7e1bd182b055030166087cdc078e8aa)。各版本以仓库锁定依赖离线构建，使用 `anix -q -c history.jsonl --no-compact historic.agent -- 'old user input'` 写出初始历史。v0.3 的旧二进制另从 `--leaf 4` 各续写一次以生成兄弟分支。仅将 v0.1.2 冻结提示中的夹具 HOME 替换为固定占位路径。当前 Core 在原有字节后连续续写两次，核对冻结提示、会话标识和活动父链。
 
 崩溃用例在本地 Provider 读完整个请求后通过独立 Unix socket 等待。此时测试强杀接收进程，再对同一 WAL 执行 `fsck` 和续跑，核对崩溃前后两个已完成请求的应答。中途请求的判重与应答边界在 [#69](https://github.com/Luthics/anix/issues/69) 跟踪。Trace 用例同时覆盖读端关闭与读端仍在线但管道已满。后者只要求推理独立结束；丢帧、重连等语义见 [#11](https://github.com/Luthics/anix/issues/11)。
 

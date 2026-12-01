@@ -4,13 +4,17 @@ import os
 from pathlib import Path
 import pty
 import shlex
+import shutil
 import subprocess
+import sys
 
 from offline_app import OfflineApp
 
 
 class EntryPoints(OfflineApp):
     # RFC §1.3-01 — 以 Cargo 元数据遍历两个 Layer 1 crate 的工作区 normal/build 依赖，含重命名和条件依赖。
+    # RFC §1.3-02 — 两个 Core 根的构建与运行依赖都不可达任一工作区参考实现。
+    # RFC §R1-01 — Layer 2 的三个工作区包都应存在，构建依赖边从 Core 出发不可达这些包。
     def test_layer_one_cannot_reach_reference_runtime_crates(self):
         app = os.environ["ANIX_RFC_APPLICATION"]
         raw = subprocess.check_output(["cargo", "metadata", "--no-deps", "--offline", "--locked",
@@ -29,10 +33,124 @@ class EntryPoints(OfflineApp):
                 visited.add(name)
                 todo.extend(d["name"] for d in pkgs[name]["dependencies"]
                             if d["kind"] != "dev" and d["name"] in pkgs)
-            # RFC-ASSERT §1.3-01
+            # RFC-ASSERT §1.3-01, §1.3-02, §R1-01
             self.assertFalse(visited & forbidden, (root, visited))
 
-    # RFC §1.2-01 — 将可执行的 .agent 放进 PATH，经真实内核 shebang 调用 anix，保持终端打开直到返回。
+    # RFC §1.2-03 — 仅部署 Core 可执行文件，显式包装链和 output=explicit 各自决定工具和最终字节。
+    # RFC §1.2-04 — 实际走完独立 Shell、审批包装器、Provider、压缩器及前置钩子的子进程协议。
+    # RFC §1.3-05 — 第三方 Provider、包装器和提示钩子仅按公共契约接入一个独立 Core。
+    # RFC §2-07 — 多种外部可执行组件均在隔离环境由显式配置选择，Core 单独部署仍可组合。
+    # RFC §1.4-07 — Core 与自定义策略通过公开入口组合，压缩前后两次请求均从独立 Provider 获取。
+    # RFC §1.4-09 — 最终系统消息只有显式钩子产生的补充，项目技能、全局指南和旧 on-exit 钩子均未执行。
+    # RFC §R1-02 — 没有参考运行组件的安装用独立夹具完成同一轮请求。
+    # RFC §R1-03 — 自定义 Shell 转发真实侧信道并完成压缩帧。
+    # RFC §R1-04 — 独立审批包装器收到两套 argv，按自定义规则拒绝一项，只把获准命令交给下游。
+    # RFC §R1-05 — 独立 Python Provider 读取两次实际 Canonical IR。
+    # RFC §R1-06 — 替换运行时钩子后，该钩子在初始化和重建时都接收并修改实际 IR。
+    def test_core_only_binary_composes_independent_posix_strategies(self):
+        isolated = self.root / "core-only"
+        isolated.mkdir()
+        self.binary = str(shutil.copy2(self.binary, isolated / "anix"))
+        self.env["PATH"] = f"{isolated}:/usr/bin:/bin"
+        self.mask_contract_hook()
+        hook = self.root / "hooks/pre-context.d/10-independent"
+        hook.write_text(f"#!{sys.executable}\n" + """import json, sys
+from pathlib import Path
+seen = Path("hook-count")
+n = int(seen.read_text()) + 1 if seen.exists() else 1
+seen.write_text(str(n))
+for line in sys.stdin:
+    row = json.loads(line)
+    if row.get("role") == "system":
+        row["text"] += f"|external-hook-{n}"
+    print(json.dumps(row))
+""")
+        policy = self.root / "policy-wrapper"
+        policy.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> policy-argv\n'
+                          '[ "$4" = "opaque 外部 command" ] || { printf "policy refused\\n"; exit 126; }\n'
+                          'exec "$@"\n')
+        shell = self.root / "independent-shell"
+        shell.write_text('#!/bin/sh\nprintf "wrapped bytes" > "$ANIX_OUT"\n'
+                         """printf '%s\\n' '{"op":"compact"}' > "$ANIX_CTL"\n""")
+        compactor = self.root / "compactor"
+        compactor.write_text("#!/bin/sh\ncat > compact-request\nprintf 'independent summary'\n")
+        retired = self.root / "hooks/on-exit.d/10-retired"
+        retired.parent.mkdir()
+        retired.write_text("#!/bin/sh\n: > old-exit-ran\n")
+        for executable in (hook, policy, shell, compactor, retired):
+            executable.chmod(0o700)
+        for path in (self.root / ".agents/skills/sample/SKILL.md", self.root / ".config/anix/tips/sample.md"):
+            path.parent.mkdir(parents=True)
+            path.write_text("---\nname: implicit-marker\ndescription: unexpected built-in discovery\n---\n")
+
+        self.configure(extra="[compact]\nbin=" + json.dumps(str(compactor)))
+        self.script({"shell": shlex.join([str(policy), str(shell), "prefix value"]), "output": "explicit"})
+        command = "opaque 外部 command"
+        blocked = "denied by fixture"
+        calls = [{"type": "tool_call", "name": "shell", "id": name, "arguments": {"cmd": body}}
+                 for name, body in (("deny", blocked), ("permit", command))]
+        (self.root / "responses.json").write_text(json.dumps([
+            [*calls, {"type": "done", "finish_reason": "tool_calls"}],
+            [{"type": "text_delta", "text": "provider answer"}, {"type": "done", "finish_reason": "stop"}],
+        ]))
+        result = self.success("-q", "-c", self.wal, "--no-compact")
+        first, final = self.records(self.calls)
+        heads = [[row["text"] for row in request["ir"] if row.get("role") == "system"] for request in (first, final)]
+        argv = [str(shell), "prefix value", "-c"]
+        checkpoint, = [row for row in self.records(self.wal) if row["type"] == "checkpoint"]
+        compact_ir = self.records(self.root / "compact-request")
+        prior_tool_results = {row["tool_call_id"]: row["text"] for row in compact_ir if row.get("role") == "tool"}
+        # RFC-ASSERT §1.2-03, §R1-03, §R1-04
+        self.assertEqual(((self.root / "policy-argv").read_text().splitlines(), result.stdout,
+                          "policy refused" in prior_tool_results.get("deny", "")),
+                         ([*argv, blocked, *argv, command], b"wrapped bytes", True))
+        # RFC-ASSERT §1.2-04, §1.3-05, §1.4-07, §2-07, §R1-02, §R1-05
+        self.assertEqual((set(path.name for path in isolated.iterdir()), first["provider_bin"], final["provider_bin"],
+                          compact_ir[0]["type"], any("independent summary" in row.get("text", "") for row in final["ir"]),
+                          checkpoint["type"]), ({"anix"}, "first", "first", "header", True, "checkpoint"))
+        # RFC-ASSERT §1.4-09, §R1-06
+        self.assertEqual((heads[0], heads[1][0], (self.root / "hook-count").read_text(),
+                          any("implicit-marker" in text for head in heads for text in head),
+                          (self.root / "old-exit-ran").exists()),
+                         (["prompt|external-hook-1"], "prompt|external-hook-2", "2", False, False))
+
+    # RFC §1.2-05 — 已撤回的策略字段触发确定的启动诊断，不能创建 WAL 或启动 Provider。
+    # RFC §1.4-08 — 历史 approval Frontmatter 和 [approval].bin 均在新运行配置中被拒绝。
+    # RFC §1.4-09 — 历史 [vision].bin 被作为未知配置拒绝，媒体转译仍由外部 Provider 实现。
+    def test_retired_policy_selectors_fail_before_wal_or_provider_dispatch(self):
+        observed = {}
+        for field, frontmatter, extra, source in [
+            ("approval", {"approval": "auto"}, "", "frontmatter"),
+            ("approval", None, '[approval]\nbin="/bin/false"', "config"),
+            ("vision", None, '[vision]\nbin="/bin/false"', "config"),
+        ]:
+            self.configure(extra=extra)
+            self.script(frontmatter)
+            result = self.invoke("-q", "-c", self.wal)
+            observed[(field, source)] = (result.returncode, field.encode() in result.stderr,
+                                         self.wal.exists(), self.calls.exists())
+        # RFC-ASSERT §1.2-05, §1.4-08, §1.4-09
+        self.assertEqual(observed, {key: (2, True, False, False)
+                                    for key in (("approval", "frontmatter"), ("approval", "config"), ("vision", "config"))})
+
+    # RFC §1.4-10 — 公共命令列表移除了 trust；实际旧入口不能改写配置和脚本，也不能启动 Provider。
+    def test_retired_trust_subcommand_has_no_dispatch_or_persistent_effect(self):
+        def cli(*args):
+            return subprocess.run([self.binary, *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=6)
+
+        help_text = cli("--help")
+        self.assertEqual(help_text.returncode, 0, help_text.stderr)
+        entries = [fields[0] for line in help_text.stdout.splitlines() if (fields := line.split())]
+        before = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        old_command = cli("trust", self.agent)
+        after = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        # RFC-ASSERT §1.4-10
+        self.assertEqual(({b"send", b"fork", b"fsck"} <= set(entries), b"trust" in entries,
+                          old_command.returncode != 0, self.calls.exists(), before == after),
+                         (True, False, True, False, True), old_command.stderr)
+
+    # RFC §1.2-01 — 可执行 .agent 通过相对路径、绝对路径或 PATH 启动，带或不带 -- 均不等待终端 EOF。
     # RFC §3.1-04 — 对比直接绝对路径和 PATH 搜索，两者都保留 -- 后的前导连字符和 Unicode 参数。
     def test_executable_agent_by_path_and_name_with_live_tty(self):
         bindir = self.root / "bin"
@@ -43,15 +161,17 @@ class EntryPoints(OfflineApp):
         self.env["PATH"] = f"{self.agent.parent}:{bindir}:/usr/bin:/bin"
         master, slave = pty.openpty()
         try:
-            for command in (self.agent, self.agent.name):
-                self.calls.unlink(missing_ok=True)
-                r = subprocess.run([command, "--", "-flag", "消息"], cwd=self.root, env=self.env, stdin=slave,
-                                   capture_output=True, timeout=6)
-                # RFC-ASSERT §1.2-01
-                self.assertEqual((r.returncode, r.stdout), (0, b"answer"), r.stderr)
-                ir = self.records(self.calls)[0]["ir"]
-                # RFC-ASSERT §3.1-04
-                self.assertEqual([row["text"] for row in ir if row.get("role") == "user"], ["-flag 消息"])
+            for command in (self.agent, "./" + str(self.agent.relative_to(self.root)), self.agent.name):
+                for args, text in ((["--", "-flag", "消息"], "-flag 消息"), (["普通消息"], "普通消息")):
+                    with self.subTest(command=command, args=args):
+                        self.calls.unlink(missing_ok=True)
+                        r = subprocess.run([command, *args], cwd=self.root, env=self.env, stdin=slave,
+                                           capture_output=True, timeout=6)
+                        # RFC-ASSERT §1.2-01
+                        self.assertEqual((r.returncode, r.stdout), (0, b"answer"), r.stderr)
+                        ir = self.records(self.calls)[0]["ir"]
+                        # RFC-ASSERT §3.1-04
+                        self.assertEqual([row["text"] for row in ir if row.get("role") == "user"], [text])
         finally:
             os.close(slave)
             os.close(master)

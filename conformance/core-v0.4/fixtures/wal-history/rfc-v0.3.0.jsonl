@@ -1,0 +1,8 @@
+{"type":"session_init","id":1,"ir_version":1,"ts":"2026-12-01T22:36:40.061355Z","session_id":"f366326d-0c99-4b53-b8a7-6ad26be4e984","config":{"stderr":"explicit","approval":"ask","vision":true,"output":"reply","shell":"none"}}
+{"type":"message","id":2,"parent_id":1,"turn_id":0,"role":"system","ts":"2026-12-01T22:36:40.061469Z","text":"<posix_runtime>\nYou are running inside the Anix POSIX runtime (`output=reply`, `shell=none`, pure-text mode).\n- No shell or tools are available.\n- Your response text is streamed directly to `stdout` (`fd 1`) as the final deliverable. Output only the deliverable requested by your instructions without extraneous preamble.\n</posix_runtime>\n\nFixture system prompt: preserved across reopen."}
+{"type":"message","id":3,"parent_id":2,"turn_id":1,"role":"user","ts":"2026-12-01T22:36:40.061521Z","text":"<args>old user input</args>"}
+{"type":"message","id":4,"parent_id":3,"turn_id":2,"role":"assistant","ts":"2026-12-01T22:36:40.469132Z","text":"historical answer v0.3"}
+{"type":"message","id":5,"parent_id":4,"turn_id":3,"role":"user","ts":"2026-12-01T22:37:37.247705Z","text":"<args>left historical question</args>"}
+{"type":"message","id":6,"parent_id":5,"turn_id":4,"role":"assistant","ts":"2026-12-01T22:37:37.260975Z","text":"left historical answer"}
+{"type":"message","id":7,"parent_id":4,"turn_id":3,"role":"user","ts":"2026-12-01T22:37:37.26679Z","text":"<args>right historical question</args>"}
+{"type":"message","id":8,"parent_id":7,"turn_id":4,"role":"assistant","ts":"2026-12-01T22:37:37.278598Z","text":"right historical answer"}

@@ -91,6 +91,7 @@ class TreeWal(unittest.TestCase):
                              (0, 0, True, False), (checked.stderr, inspected.stderr))
 
     # RFC §5.2-03 — 两级 fork 各只写一个 branch_base，父文件独占锁保持期间孙分支仍可读取固定祖先并独立追加。
+    # RFC §1.4-06 — 公开工具链创建跨文件分叉并续写，源文件加写锁时也可通过分支读取固定祖先。
     def test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks(self):
         self.turn(self.wal, "ROOT")
         root_leaf = self.records(self.wal)[-1]["id"]
@@ -111,7 +112,7 @@ class TreeWal(unittest.TestCase):
                 node, = self.records(grand)
                 self.assertEqual(node["base"], f"{child}#{child_leaf}")
                 before = [p.read_bytes() for p in (self.wal, child)]
-                # RFC-ASSERT §5.2-03
+                # RFC-ASSERT §5.2-03, §1.4-06
                 self.assertEqual(self.turn(grand, "GRAND"), ["ROOT", "CHILD"])
                 self.success("fsck", grand)
                 # RFC-ASSERT §5.2-03
@@ -188,6 +189,7 @@ class TreeWal(unittest.TestCase):
     # RFC §5.2-07 — 选中未闭合的第二个工具调用之前的部分结果应退出 2；可恢复的叶子不应带入半轮结果。
     # RFC §5.3-01 — 第一个工具已落盘、第二个正在运行时发送 SIGINT，进程退出 130。
     # RFC §8.4-01 — cycle_end 与 run_end 的 leaf_id 应能直接交给下一次 --leaf 续跑。
+    # RFC §1.3-04 — 外部控制进程只读公开 Trace 取得最后叶子，再以 --leaf 续跑且不会带入半轮结果。
     def test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf(self):
         self.turn(self.wal, "PREVIOUS")
         frames = [{"type": "tool_call", "id": name, "name": "shell", "arguments": {"cmd": cmd}}
@@ -228,7 +230,7 @@ class TreeWal(unittest.TestCase):
         rejected = self.cli("-q", "-c", self.wal, "--leaf", str(partial["id"]), "case.agent", "--", "invalid")
         # RFC-ASSERT §5.2-07
         self.assertEqual((rejected.returncode, self.wal.read_bytes(), self.request.exists()), (2, before, False))
-        # RFC-ASSERT §8.4-01
+        # RFC-ASSERT §8.4-01, §1.3-04
         self.assertEqual(self.turn(self.wal, "RESUMED", ends[-1]["leaf_id"]), ["PREVIOUS"])
         # RFC-ASSERT §5.2-07
         self.assertFalse(any(r.get("role") == "tool" or r.get("tool_calls") for r in self.records(self.request)))

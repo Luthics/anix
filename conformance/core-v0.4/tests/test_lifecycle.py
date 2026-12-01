@@ -215,6 +215,7 @@ class Lifecycle(OfflineApp):
 
     # RFC §5.3-05 — 在 idle 发送 SIGUSR1 后投递一封消息，下一次普通推理之前必须先出现 tools=[] 的压缩调用。
     # RFC §5.1-03 — 全量压缩在 WAL 留下 checkpoint；收到新消息后仍完成普通推理。
+    # RFC §1.4-12 — SIGUSR1 的压缩入口仍在同一个 WAL 追加 checkpoint。
     def test_usr1_compacts_before_next_inference(self):
         self.script({"shell": "/bin/sh"})
         self.start_inbox()
@@ -225,7 +226,7 @@ class Lifecycle(OfflineApp):
         # RFC-ASSERT §5.3-05
         self.assertEqual([[t["name"] for t in c["ir"][0]["tools"]] for c in calls],
                          [["shell"], [], ["shell"]])
-        # RFC-ASSERT §5.1-03
+        # RFC-ASSERT §5.1-03, §1.4-12
         self.assertIn("checkpoint", [row["type"] for row in self.records(self.wal)])
 
     # RFC §5.3-06 — 在 idle 发送 SIGUSR2，只读该子进程报告的快照，核实路径、私有权限、消息历史与 IR 首行。
@@ -410,6 +411,7 @@ for line in sys.stdin:
                          ([[True, False], [False, True]], 1))
 
     # RFC §3.4-19 — 已设置错误的父 ANIX_INBOX，工具仍收到实际 --inbox 的绝对路径并能用它回投。
+    # RFC §4.3-46 — 独立工具用公共 anix send 回投，常驻 Core 从同一 Maildir 读取该消息。
     def test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli(self):
         self.env["ANIX_INBOX"] = str(self.root / "not-the-inbox")
         self.script({"shell": "/bin/sh"})
@@ -433,7 +435,7 @@ for line in sys.stdin:
 
         users = self.until("child's message in a Provider request", delivered_input)
         count = sum(user.splitlines().count("from the shell peer") for user in users)
-        # RFC-ASSERT §3.4-19
+        # RFC-ASSERT §3.4-19, §4.3-46
         self.assertEqual(((self.root / "child-inbox").read_text(), count, (self.root / "not-the-inbox").exists()),
                          (str(self.inbox), 1, False))
 

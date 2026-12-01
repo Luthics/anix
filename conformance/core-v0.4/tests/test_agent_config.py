@@ -116,6 +116,7 @@ class AgentConfig(OfflineApp):
 
     # RFC §3.3-04 — shell=none 清空 tools，启用 shell 时只公布一个工具。
     # RFC §3.3-05 — 默认工具名 shell，自定义名保留字母、下划线、连字符与数字；非法名称启动失败。
+    # RFC §1.4-11 — 选择 none、默认 shell 或自定义工具名，Provider 实际收到的工具与三种声明相符。
     # RFC §8.1-01 — 对照实际请求的首行，核实协议版本、header 类型、工具和 cwd。
     # RFC §3.1-14 — CLI --shell 关闭工具或选择带参数的执行链，观察启动 Trace 与实际 Provider 工具列表。
     def test_shell_capability_changes_canonical_header(self):
@@ -124,7 +125,7 @@ class AgentConfig(OfflineApp):
             self.script(fields)
             self.success()
             header = self.header()
-            # RFC-ASSERT §3.3-04, §3.3-05, §8.1-01
+            # RFC-ASSERT §3.3-04, §3.3-05, §8.1-01, §1.4-11
             self.assertEqual((header["type"], header["ir_version"], header["meta"]["cwd"],
                               [t["name"] for t in header["tools"]]), ("header", 1, str(self.root), names))
         self.script({"shell": "/bin/sh"})

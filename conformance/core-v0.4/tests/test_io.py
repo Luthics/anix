@@ -14,6 +14,69 @@ from offline_app import OfflineApp
 
 
 class PosixIO(OfflineApp):
+    # RFC §4.2-06 — 同一轮使用外部 fd 4、9、Trace fd 与工具三个匿名通道，分别观察输入、Trace 和实际侧信道字节。
+    # RFC §1.4-12 — 工具通过公布的环境变量访问通道，普通模式可另用数字 4 打开自己的文件。
+    def test_core_input_trace_and_child_sidechannels_have_independent_descriptors(self):
+        (self.root / "four").write_bytes(b"external four")
+        (self.root / "nine").write_bytes("外部九".encode())
+        probe = self.root / "descriptors.py"
+        probe.write_text("""import json, os, stat
+from pathlib import Path
+
+def identity(metadata):
+    return metadata.st_dev, metadata.st_ino
+
+inputs = {identity(os.stat(name)) for name in ("four", "nine", "events")}
+inherited = []
+for fd in range(3, 10):
+    try:
+        inherited.append(identity(os.fstat(fd)) in inputs)
+    except OSError:
+        inherited.append(False)
+channels = {key: stat.S_ISFIFO(os.stat(os.environ[key]).st_mode)
+            for key in ("ANIX_OUT", "ANIX_ERR", "ANIX_CTL") if key in os.environ}
+Path("descriptor-observation").write_text(json.dumps([any(inherited), channels]))
+""")
+        for mode in ("explicit", "reply"):
+            with self.subTest(output=mode):
+                self.calls.unlink(missing_ok=True)
+                (self.root / "private-four").unlink(missing_ok=True)
+                self.script({"shell": "/bin/sh", "output": mode})
+                command = shlex.join([sys.executable, str(probe)]) + "; "
+                if mode == "explicit":
+                    command += """printf 'buffered tool bytes' > "$ANIX_OUT"; """
+                else:
+                    command += "exec 4>private-four; printf 'unrelated file' >&4; "
+                command += """printf 'isolated diagnostic\n' > "$ANIX_ERR"; """
+                command += """printf '%s\n' '{"op":"hold","id":"fd-separated","deadline_sec":30}' """
+                command += """'{"op":"release","id":"fd-separated"}' > "$ANIX_CTL" """
+                tool = {"type": "tool_call", "id": "descriptors", "name": "shell", "arguments": {"cmd": command}}
+                (self.root / "responses.json").write_text(json.dumps([
+                    [tool, {"type": "done", "finish_reason": "tool_calls"}],
+                    [{"type": "text_delta", "text": "model bytes"}, {"type": "done", "finish_reason": "stop"}],
+                ]))
+                launch = 'exec "$@" 4<four 9<nine 6>events'
+                args = ["/bin/sh", "-c", launch, "fixture", self.binary, "-q", "--trace-fd=6", self.agent, "--", "args"]
+                result = subprocess.run(args, cwd=self.root, env=self.env, input=b"stdin", capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first, _ = self.records(self.calls)
+                user, = [row["text"] for row in first["ir"] if row.get("role") == "user"]
+                seen = json.loads((self.root / "descriptor-observation").read_bytes())
+                trace = self.records(self.root / "events")
+                lease = [(e["type"], e["id"]) for e in trace if e["type"] in ("hold_started", "hold_released")]
+                channels = {"ANIX_ERR": True, "ANIX_CTL": True}
+                if mode == "explicit":
+                    channels["ANIX_OUT"] = True
+                private = self.root / "private-four"
+                # RFC-ASSERT §4.2-06, §1.4-12
+                self.assertEqual((user, seen, lease, trace[-1]["type"], result.stdout, result.stderr,
+                                  private.read_bytes() if private.exists() else None),
+                                 ('args\n\nstdin\n\n<input fd="4">\nexternal four\n</input>'
+                                  '\n\n<input fd="9">\n外部九\n</input>',
+                                  [False, channels], [("hold_started", "fd-separated"), ("hold_released", "fd-separated")],
+                                  "run_end", b"buffered tool bytes" if mode == "explicit" else b"model bytes",
+                                  b"isolated diagnostic\n", b"unrelated file" if mode == "reply" else None))
+
     # RFC §4.1-01 — CLI 与 stdin 正文不加标签；额外 fd 以空行分段，保留各段内部换行。
     # RFC §4.1-02 — 倒序打开 fd 9、6、4；fd 7 已关闭、6 专供 Trace，只有 fd 4 和 9 按编号进入 IR。
     # RFC §4.1-03 — 已打开的 fd 3 默认保持空；显式复用 fd 6 时 Trace 可解码且未混入初始输入。

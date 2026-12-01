@@ -113,6 +113,7 @@ esac
 
     # RFC §3.1-05 — 安装后从用户 PATH 调用 anix --version；版本应与应用 checkout 构建的真实二进制相同。
     # RFC §2-04 — 用户 PATH 仅发现公开入口；私有组件按 FHS 目录布局安装。
+    # RFC §1.3-03 — 真实参考发行包分别安装独立 msh、审批器、Provider 软链、工具和外部钩子。
     # RFC §R2-01 — 用户 bin 只增加 anix 并保留既有文件，执行 --version 使用该入口。
     # RFC §R2-02 — msh 可执行文件位于私有 libexec。
     # RFC §R2-03 — anix-approve 可执行包装器位于同一私有目录。
@@ -141,11 +142,11 @@ esac
                 self.assertTrue(all(os.access(private / component, os.X_OK) for component in ("msh", "anix-approve")))
                 provider = private / "anix-provider"
                 aliases = [private / f"anix-provider-{dialect}" for dialect in DIALECTS]
-                # RFC-ASSERT §R2-04
+                # RFC-ASSERT §R2-04, §1.3-03
                 self.assertEqual((os.access(provider, os.X_OK),
                                   [path.is_symlink() and path.samefile(provider) for path in aliases]),
                                  (True, [True] * len(DIALECTS)))
-                # RFC-ASSERT §R2-05
+                # RFC-ASSERT §R2-05, §1.3-03
                 self.assertTrue(all(os.access(private / "tools" / name, os.X_OK) for name in PORTABLE_TOOLS))
                 directory = home / ".config/anix/hooks/pre-context.d"
                 # RFC-ASSERT §R2-06, §R8-01

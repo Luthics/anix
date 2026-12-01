@@ -1,0 +1,4 @@
+{"type":"session_init","ir_version":1,"ts":"2026-12-01T22:36:39.627286Z","session_id":"f5d862e4-cd3e-490f-bbb0-829399c8273b","config":{"stderr":"explicit","approval":"ask","vision":true,"output":"reply","shell":"none"}}
+{"type":"message","turn_id":0,"role":"system","ts":"2026-12-01T22:36:39.627414Z","text":"<posix_runtime>\nYou are running inside the Anix POSIX runtime (`output=reply`, `shell=none`, pure-text mode).\n- No shell or tools are available.\n- Your response text is streamed directly to `stdout` (`fd 1`) as the final deliverable. Output only the deliverable requested by your instructions without extraneous preamble.\n</posix_runtime>\n\nFixture system prompt: preserved across reopen."}
+{"type":"message","turn_id":1,"role":"user","ts":"2026-12-01T22:36:39.62747Z","text":"<args>old user input</args>"}
+{"type":"message","turn_id":2,"role":"assistant","ts":"2026-12-01T22:36:40.053653Z","text":"historical answer v0.2"}
