@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import runpy
+import select
 import shlex
 import subprocess
 import sys
@@ -98,6 +99,53 @@ Path("descriptor-observation").write_text(json.dumps([any(inherited), channels])
         self.assertEqual(((self.root / "unused").read_bytes(), self.records(self.root / "wire")[-1]["type"]),
                          (b"", "run_end"))
 
+    # RFC §4.1-06 — 非 TTY stdin 的部分内容已被 Core 读取但写端仍在线，推理必须等 EOF 并保留后来字节。
+    # RFC §4.1-07 — fd 4 自己的写端同样决定何时输入完整，包括跨两次写入的 UTF-8。
+    def test_main_and_static_input_wait_for_both_live_writers_to_close(self):
+        extra = self.root / "extra"
+        os.mkfifo(extra, 0o600)
+        stdin_read, stdin_write = os.pipe()
+        with (os.fdopen(stdin_read, "rb", buffering=0) as stdin_source,
+              os.fdopen(stdin_write, "wb", buffering=0) as stdin_sink,
+              os.fdopen(os.open(extra, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as extra_source,
+              os.fdopen(os.open(extra, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as extra_sink):
+            argv = ["/bin/sh", "-c", 'exec "$@" 4<extra', "fixture", self.binary, "-q",
+                    self.agent, "--", "positional"]
+            with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=stdin_source,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    primary = "主输入和后半段".encode()
+                    secondary = "第四号和后半段".encode()
+                    pipes = {stdin_source: (stdin_sink, primary), extra_source: (extra_sink, secondary)}
+                    for sink, payload in pipes.values():
+                        sink.write(payload[:2])
+                    before_eof = []
+                    deadline = time.monotonic() + 6
+                    while pipes:
+                        readable, _, _ = select.select(list(pipes), [], [], 0)
+                        # Neither observer consumes bytes. A prefix vanishes only after Anix reads it.
+                        drained = list(pipes.keys() - set(readable))
+                        if not drained:
+                            self.assertIsNone(child.poll(), "Core exited while input writers were open")
+                            self.assertLess(time.monotonic(), deadline, "waiting for a consumed prefix")
+                            time.sleep(0.01)
+                        for source in drained:
+                            before_eof.append((child.poll(), self.calls.exists()))
+                            sink, payload = pipes.pop(source)
+                            sink.write(payload[2:])
+                            sink.close()
+                    out, err = child.communicate(timeout=6)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+        call, = self.records(self.calls)
+        users = [row["text"] for row in call["ir"] if row.get("role") == "user"]
+        # RFC-ASSERT §4.1-06, §4.1-07
+        self.assertEqual((before_eof, child.returncode, out, users),
+                         ([(None, False), (None, False)], 0, b"answer",
+                          ['positional\n\n主输入和后半段\n\n<input fd="4">\n第四号和后半段\n</input>']), err)
+
     # RFC §4.1-03 — 已打开 fd 3 而未声明 Trace 时不写；读端、关闭描述符和低于 3 的编号均拒绝。
     def test_trace_is_opt_in_and_rejects_nonwriteable_descriptors(self):
         for redirect, options, code in [('3>three', [], 0), ('3>three', ['--trace-fd=3'], 0),
@@ -162,6 +210,52 @@ Path("descriptor-observation").write_text(json.dumps([any(inherited), channels])
                         os.close(master)
                     # RFC-ASSERT §4.1-04
                     self.assertEqual((pipe.stdout, b"".join(chunks)), (tail.encode(), "非空\n".encode()))
+
+    # RFC §4.1-08 — 同一 Provider 已发送第一段且还不能发送 done；纯文本模式可先读到字节，工具模式必须缓冲。
+    def test_reply_commits_before_done_only_in_pure_text_mode(self):
+        first = "先到".encode()
+        final = "再到".encode()
+        gate = self.root / "release-provider"
+        program = self.root / "first"
+        program.write_text(f"#!{sys.executable}\n" + """import json, sys, time
+from pathlib import Path
+sys.stdin.buffer.read()
+print(json.dumps({"type":"text_delta","text":"先到"}), flush=True)
+deadline = time.monotonic() + 9
+while not Path("release-provider").exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(90)
+    time.sleep(0.01)
+print(json.dumps({"type":"text_delta","text":"再到"}), flush=True)
+print(json.dumps({"type":"done","finish_reason":"stop"}), flush=True)
+""")
+        self.env["ANIX_TRACE_LEVEL"] = "deltas"
+        for shell in ("none", "/bin/sh"):
+            with self.subTest(shell=shell):
+                self.script({"shell": shell})
+                gate.unlink(missing_ok=True)
+                with self.trace.open("wb") as trace:
+                    argv = [self.binary, "-q", f"--trace-fd={trace.fileno()}", self.agent, "--", "input"]
+                    with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(trace.fileno(),)) as child:
+                        try:
+                            deadline = time.monotonic() + 6
+                            while b'"type":"text_delta"' not in self.trace.read_bytes():
+                                self.assertIsNone(child.poll(), "Core exited before recording the first Provider delta")
+                                self.assertLess(time.monotonic(), deadline, "waiting for Core to receive the first delta")
+                                time.sleep(0.01)
+                            available, _, _ = select.select([child.stdout], [], [], 3 if shell == "none" else 0.4)
+                            early = os.read(child.stdout.fileno(), 4096) if available else b""
+                            gate.touch()
+                            rest, err = child.communicate(timeout=6)
+                        finally:
+                            gate.touch()
+                            if child.poll() is None:
+                                child.kill()
+                                child.communicate()
+                # RFC-ASSERT §4.1-08
+                self.assertEqual((child.returncode, early, rest, err),
+                                 (0, first, final, b"") if shell == "none" else (0, b"", first + final, b""))
 
     def run_shell_peer(self, mode, args=None):
         fixture = Path(__file__).resolve().parents[1] / "fixtures/shell_peer.py"

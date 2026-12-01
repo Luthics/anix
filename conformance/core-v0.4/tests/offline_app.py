@@ -46,12 +46,12 @@ class OfflineApp(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "00-posix-runtime").touch()
 
-    def invoke(self, *options, args=("input",), stdin=b"", cwd=None):
+    def invoke(self, *options, args=("input",), stdin=b"", cwd=None, timeout=8):
         working_directory = self.root if cwd is None else cwd
         (working_directory / self.calls.name).unlink(missing_ok=True)
         with self.trace.open("wb") as trace:
             argv = [self.binary, *options, f"--trace-fd={trace.fileno()}", self.agent, "--", *args]
-            return subprocess.run(argv, capture_output=True, input=stdin, timeout=8, env=self.env,
+            return subprocess.run(argv, capture_output=True, input=stdin, timeout=timeout, env=self.env,
                                   cwd=working_directory, pass_fds=(trace.fileno(),))
 
     def success(self, *options, **kwargs):

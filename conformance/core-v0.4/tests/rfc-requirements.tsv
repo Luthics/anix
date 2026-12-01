@@ -102,6 +102,9 @@
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
 4.1-04	| **`fd 1`** | W | 纯净 Payload（stdout） | 遵循静态单写者 **`output`** 契约：<br>• **`output = reply`（默认）**：仅输出本轮周期成功结束（无 `tool_calls` 正常 `done`）时最终轮的 assistant 正文（不再重复写入 `fd 2`）。`shell = none` 时实时流式直出 `fd 1`；`shell != none` 时按轮缓冲，确认无 `tool_calls` 后整块写出 `fd 1`（否则按 `stderr` 模式刷至 `fd 2`，`fd 1` 保持 0 字节）。仅当 `isatty(1)` 为真、内容非空且末尾非 `\n` 时补 1 个 `\n`；非 TTY 字节级原样输出。<br>• **`output = explicit`**：仅转发子进程写入 `$ANIX_OUT` 的原始字节流，严禁写入模型文本、日志或自动补换行。<br>• **`output = none`**：严禁向 `fd 1` 写入任何字节（严格 0 字节）。 |	核对 PTY 补换行、管道字节与三模式单写者	!test_reply_newline_depends_on_output_tty_and_last_byte !test_shell_channels_and_turn_result_for_all_output_modes !test_wait_replies_contain_only_the_current_cycle_fd_one_delivery
 4.1-05	| **`fd 2`** | W | 人类诊断流（stderr） | `auto` 模式：接收中间文本、思考摘要、工具执行状态、`$ANIX_ERR` 内容、致命错误及静态 ANSI Dim `[usage]` 汇总行（阶段边界与退出前强制 `\n` 收尾，ANSI 重置必须在 `\n` 之前）。`explicit` 模式（`-q`）：仅输出 `$ANIX_ERR` 与致命错误，不输出 `[usage]`。 |	安静模式仅转发 ANIX_ERR 诊断	!test_shell_channels_and_turn_result_for_all_output_modes
+4.1-06	阻塞读取全部字节直至 EOF	stdin 保留写端直至后续字节送达，Provider 未提前启动	!test_main_and_static_input_wait_for_both_live_writers_to_close
+4.1-07	凡可读者阻塞读至 EOF	额外动态 FD 的写端保持在线，新字节须在本轮一次送给 Provider	!test_main_and_static_input_wait_for_both_live_writers_to_close
+4.1-08	实时流式直出	先观察 Core 接收首段的 Trace，确认纯文本即时输出而工具模式等待 done	!test_reply_commits_before_done_only_in_pure_text_mode
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -254,6 +257,7 @@
 7.2-09	* **POSIX `StrictModes` 强校验（取代 `anix trust`）**：加载任何外部 `pre-context.d/`、`pre-tool.d/`、`post-tool.d/` 脚本、外部 `[compact].bin` 或自定义 `[providers.<name>].bin` 前，内核必须校验该文件及其所在钩子目录：	核对 Provider 和摘要器的权限门禁均阻止执行	!test_custom_provider_and_compactor_require_private_write_permissions
 7.2-10	截断至 32 KiB	字节上限前后与多字节字符不会破坏 post-tool 输入 JSON	!test_post_tool_output_limit_is_measured_in_utf8_bytes
 7.2-11	* 内核提供精简的三阶段生命周期目录，均位于 `$ANIX_HOOKS_DIR/`（未设时取生效配置文件同级 `hooks/`）：	显式钩子目录覆盖当前有效配置的同级路径	!test_hook_root_follows_selected_config_until_environment_overrides
+7.2-18	工具钩子默认超时 `10s`	默认值实际限制两个阶段的阻塞钩子，并保留不同的失败策略	!test_tool_hooks_use_the_default_ten_second_deadline
 8.1-01	保持 `ir_version = 1` 不变：	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
 8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.1-03	仅传 `{mime, path}` 延迟读盘	核对 Provider 端真实附件结构及延迟读取	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives

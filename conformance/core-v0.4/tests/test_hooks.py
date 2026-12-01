@@ -1,6 +1,7 @@
 """Exercise declarative config selection and the protocol boundary of external hooks."""
 import json
 import sys
+import time
 
 from offline_app import OfflineApp
 
@@ -253,6 +254,39 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
                                          (0, True, True, True))
                 finally:
                     hook.unlink()
+
+    # RFC §7.2-18 — 前后置钩子都运行真实阻塞程序。省略覆盖变量时必须耗尽默认十秒并停止该钩子。
+    def test_tool_hooks_use_the_default_ten_second_deadline(self):
+        self.prepare_tool(": > shell-completed; printf shell-output")
+        shell_marker = self.root / "shell-completed"
+        entered = self.root / "hook-entered"
+        completed = self.root / "hook-completed"
+        for stage in ("pre", "post"):
+            with self.subTest(stage=stage):
+                shell_marker.unlink(missing_ok=True)
+                entered.unlink(missing_ok=True)
+                hook = self.install(f"{stage}-tool.d", "10-deadline", """import time
+from pathlib import Path
+Path("hook-entered").touch()
+time.sleep(24)
+Path("hook-completed").touch()
+""")
+                try:
+                    start = time.monotonic()
+                    result = self.invoke("-q", timeout=16)
+                    elapsed = time.monotonic() - start
+                finally:
+                    hook.unlink()
+                calls = self.records(self.calls)
+                warns = [row["message"] for row in self.records(self.trace) if row["type"] == "warning"]
+                pre = stage == "pre"
+                noted = b"timed out after 10s" in result.stderr if pre else any(
+                    "timed out after 10s" in message for message in warns)
+                # RFC-ASSERT §7.2-18
+                self.assertEqual((entered.exists(), completed.exists(), 9.7 <= elapsed < 15, noted,
+                                  result.returncode, shell_marker.exists(), result.stdout, len(calls)),
+                                 (True, False, True, True, 75 if pre else 0, not pre, b"" if pre else b"final",
+                                  1 if pre else 2), (stage, elapsed, result.stderr, warns))
 
     # RFC §7.2-07 — 逐一设置普通文件或钩子目录的 group/write、other/write；已拒绝的钩子不得获得执行机会。
     # RFC §7.2-08 — 受检资源由当前用户拥有时，去掉共享写权限即可恢复；拒绝时应向 stderr 诊断并退出 75。
