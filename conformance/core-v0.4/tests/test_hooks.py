@@ -1,0 +1,201 @@
+"""Exercise declarative config selection and the protocol boundary of external hooks."""
+import json
+import sys
+
+from offline_app import OfflineApp
+
+
+class Hooks(OfflineApp):
+    def install(self, stage, name, program, *, shell=False):
+        folder = self.root / "hooks" / stage
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        hook = folder / name
+        hook.write_text(("#!/bin/sh\n" if shell else f"#!{sys.executable}\n") + program)
+        hook.chmod(0o700)
+        return hook
+
+    # RFC §7.1-01 — 实际加载 HOME、XDG_CONFIG_HOME、ANIX_CONFIG 和 --config 所选配置；忽略 cwd 的 .anix 文件。
+    # RFC §3.1-03 — 用四个不同模型名区分缺省、环境和 CLI 指定的独立配置来源。
+    def test_config_selection_observed_at_driver(self):
+        base = self.config.read_text()
+        home = self.root / ".config/anix/config.toml"
+        xdg = self.root / "xdg/anix/config.toml"
+        specified = self.root / "cli.toml"
+        project = self.root / ".anix/config.toml"
+        for path, name in ((home, "home"), (xdg, "xdg"), (specified, "cli"), (project, "unexpected")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(base.replace("config-model", name))
+            path.chmod(0o600)
+        self.env.pop("ANIX_CONFIG")
+        for env, cli, expected in [({}, [], "home"), ({"XDG_CONFIG_HOME": str(xdg.parent.parent)}, [], "xdg"),
+                                   ({"ANIX_CONFIG": str(self.config)}, [], "config-model"),
+                                   ({}, ["--config", specified], "cli")]:
+            with self.subTest(expected=expected):
+                self.env.update(env)
+                self.success(*cli)
+                # RFC-ASSERT §7.1-01, §3.1-03
+                self.assertEqual(self.records(self.calls)[0]["model"], expected)
+
+    # RFC §7.1-02 — 分别在根、defaults、providers、compact、sandbox 插入一个未定义键，每次要求退出 2。
+    def test_config_unknown_keys_are_rejected_at_each_schema_level(self):
+        base = self.config.read_text()
+        for phase in ("root", "defaults", "providers.first", "compact", "sandbox"):
+            with self.subTest(phase=phase):
+                if phase == "root":
+                    raw = 'typo="x"\n' + base
+                elif phase in ("defaults", "providers.first"):
+                    raw = base.replace(f"[{phase}]\n", f'[{phase}]\ntypo="x"\n')
+                else:
+                    raw = base + f'\n[{phase}]\ntypo="x"\n'
+                self.config.write_text(raw)
+                result = self.invoke("-c", self.wal)
+                # RFC-ASSERT §7.1-02
+                self.assertEqual((result.returncode, bool(result.stderr), self.wal.exists(), self.calls.exists()),
+                                 (2, True, False, False))
+
+    # RFC §4.4-01 — 默认系统契约、外部同名替换、0 字节和 /dev/null 屏蔽逐一进入实际 Provider 请求。
+    # RFC §7.2-01 — 逆序创建两个 hook，最终系统消息仍按 ASCII 顺序变换，未设置 +x 的同级文件被忽略。
+    # RFC §8.3-01 — 每个成功 hook 读上一阶段的 Canonical IR 并将自己的输出传到下一阶段。
+    def test_pre_context_order_and_builtin_override_or_masks(self):
+        transform = '''import json, sys
+from pathlib import Path
+for line in sys.stdin.buffer:
+    record = json.loads(line)
+    if record.get("role") == "system":
+        record["text"] += "|" + Path(sys.argv[0]).name
+    print(json.dumps(record))
+'''
+        for name in ("30-last", "10-first"):
+            self.install("pre-context.d", name, transform)
+        ignored = self.install("pre-context.d", "20-disabled", "exit 1", shell=True)
+        ignored.chmod(0o600)
+        builtin = ignored.parent / "00-posix-runtime"
+        for mode in ("builtin", "external", "empty", "devnull"):
+            with self.subTest(mode=mode):
+                if mode == "external":
+                    self.install("pre-context.d", builtin.name, transform)
+                elif mode == "empty":
+                    builtin.write_bytes(b"")
+                elif mode == "devnull":
+                    builtin.unlink()
+                    builtin.symlink_to("/dev/null")
+                self.success()
+                ir = self.records(self.calls)[0]["ir"]
+                system, = [r["text"] for r in ir if r.get("role") == "system"]
+                if mode == "builtin":
+                    # RFC-ASSERT §4.4-01
+                    self.assertIn("<posix_runtime>", system)
+                else:
+                    # RFC-ASSERT §4.4-01
+                    self.assertEqual(system, "prompt" + ("|00-posix-runtime" if mode == "external" else "")
+                                     + "|10-first|30-last")
+                # RFC-ASSERT §7.2-01, §8.3-01
+                self.assertEqual((system.endswith("|10-first|30-last"), "20-disabled" in system), (True, False))
+
+    # RFC §8.3-02 — 一个 hook 返回非零时，后续 hook 与 Provider 都不运行，父进程退出 1。
+    # RFC §8.1-02 — 格式非法或不满足 IR 约束的 hook 输出不得交给 Provider。
+    def test_pre_context_failure_and_invalid_ir_stop_dispatch(self):
+        self.install("pre-context.d", "20-later", ": > later-ran\ncat\n", shell=True)
+        change = '''import json, sys
+records = [json.loads(line) for line in sys.stdin.buffer]
+'''
+        broken = {
+            "nonzero": "exit 9",
+            "no-header": 'print(json.dumps(records[1]))',
+            "missing-messages": 'print(json.dumps(records[0]))',
+            "turn-order": 'records += [{"role":"user","turn_id":4,"text":"A"},'
+                          '{"role":"user","turn_id":3,"text":"B"}]\nfor row in records: print(json.dumps(row))',
+            "tool-open": 'records += [{"role":"assistant","turn_id":1,"tool_calls":'
+                         '[{"id":"test","name":"shell","arguments":{"cmd":":"}}]}]\n'
+                         'for row in records: print(json.dumps(row))',
+        }
+        for case, script in broken.items():
+            with self.subTest(case=case):
+                self.install("pre-context.d", "10-change", script if case == "nonzero" else change + script,
+                             shell=case == "nonzero")
+                later = self.root / "later-ran"
+                later.unlink(missing_ok=True)
+                r = self.invoke()
+                if case == "nonzero":
+                    # RFC-ASSERT §8.3-02
+                    self.assertEqual((r.returncode, later.exists(), self.calls.exists()), (1, False, False))
+                elif case == "missing-messages":
+                    # §8.1 applies at dispatch: the initial CLI input can populate an empty hook result.
+                    calls = self.records(self.calls) if self.calls.exists() else []
+                    # RFC-ASSERT §8.1-02
+                    self.assertTrue(all(len(c["ir"]) > 1 and c["ir"][0]["type"] == "header" for c in calls)
+                                    and (bool(calls) or r.returncode != 0))
+                else:
+                    # RFC-ASSERT §8.1-02
+                    self.assertEqual((r.returncode != 0, self.calls.exists()), (True, False))
+
+    def prepare_tool(self, cmd):
+        self.script({"shell": "/bin/sh"})
+        frames = [[{"type": "tool_call", "id": "t1", "name": "shell", "arguments": {"cmd": cmd}},
+                   {"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "final"}, {"type": "done", "finish_reason": "stop"}]]
+        (self.root / "responses.json").write_text(json.dumps(frames))
+
+    # RFC §7.2-02 — 读取 pre-tool 钩子的 JSON 单行与环境字段，再由 stdout 改写为另一个无副作用的命令。
+    # RFC §7.2-03 — post-tool 读取改写命令的状态和实际输出，返回的文本包装进 tool 消息。
+    def test_pre_and_post_tool_json_env_rewrite_and_feedback(self):
+        observe = '''import json, os, sys
+from pathlib import Path
+wire = sys.stdin.buffer.read()
+env = {k: os.environ.get(k) for k in ("ANIX_HOOK_EVENT", "ANIX_TOOL_CMD", "ANIX_TURN_ID", "ANIX_MODEL",
+                                       "ANIX_PROVIDER", "ANIX_SESSION_ID", "ANIX_WAL", "ANIX_TOOL_EXIT")}
+Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
+'''
+        self.install("pre-tool.d", "10-rewrite", observe + 'print("printf rewritten")')
+        self.install("post-tool.d", "10-feedback", observe + 'print("feedback-text")')
+        self.prepare_tool("printf original")
+        self.success("-c", self.wal)
+        for stage, cmd in (("pre_tool", "printf original"), ("post_tool", "printf rewritten")):
+            with self.subTest(stage=stage):
+                wire, env = json.loads((self.root / stage).read_bytes())
+                frame = json.loads(wire)
+                # RFC-ASSERT §7.2-02, §7.2-03
+                self.assertEqual((wire.count("\n"), wire.endswith("\n"), env["ANIX_HOOK_EVENT"], env["ANIX_TOOL_CMD"],
+                                  int(env["ANIX_TURN_ID"]), env["ANIX_MODEL"], env["ANIX_PROVIDER"],
+                                  env["ANIX_SESSION_ID"], env["ANIX_WAL"]),
+                                 (1, True, stage, cmd, frame["turn_id"], "config-model", "first",
+                                  self.records(self.wal)[0]["session_id"], str(self.wal)))
+                if stage == "post_tool":
+                    # RFC-ASSERT §7.2-03
+                    self.assertEqual((env["ANIX_TOOL_EXIT"], frame["exit_code"], frame["output"].strip()),
+                                     ("0", 0, "rewritten"))
+        tool, = [r for r in self.records(self.calls)[-1]["ir"] if r.get("role") == "tool"]
+        # RFC-ASSERT §7.2-03
+        self.assertEqual(("<hook_feedback" in tool["text"], "feedback-text" in tool["text"],
+                          "rewritten" in tool["text"]), (True, True, True))
+
+    # RFC §7.2-04 — pre-tool 的软拒绝将 126 交回模型，75、其他非零或超时则中止；四种情况均不执行命令。
+    # RFC §7.2-05 — post-tool 非零或超时保留已完成的工具结果，产生 warning，允许下一次推理。
+    def test_tool_hook_status_and_timeout_boundaries(self):
+        self.env["ANIX_HOOK_TIMEOUT_SEC"] = "1"
+        marker = self.root / "tool-ran"
+        for stage, script, expected in [("pre", "exit 126", 0), ("pre", "exit 75", 75), ("pre", "exit 4", 75),
+                                        ("pre", "exec sleep 4", 75), ("post", "exit 4", 0),
+                                        ("post", "exec sleep 4", 0)]:
+            with self.subTest(stage=stage, script=script):
+                hook = self.install(f"{stage}-tool.d", "10-result", script, shell=True)
+                try:
+                    marker.unlink(missing_ok=True)
+                    self.prepare_tool(": > tool-ran; printf kept")
+                    r = self.invoke()
+                    calls = self.records(self.calls)
+                    if stage == "pre":
+                        # RFC-ASSERT §7.2-04
+                        self.assertEqual((r.returncode, marker.exists(), len(calls)), (expected, False, 2 if not expected else 1))
+                        if expected == 0:
+                            tool, = [row for row in calls[-1]["ir"] if row.get("role") == "tool"]
+                            # RFC-ASSERT §7.2-04
+                            self.assertIn("exit=126", tool["text"])
+                    else:
+                        tool, = [row for row in calls[-1]["ir"] if row.get("role") == "tool"]
+                        # RFC-ASSERT §7.2-05
+                        self.assertEqual((r.returncode, marker.exists(), "kept" in tool["text"],
+                                          "warning" in [e["type"] for e in self.records(self.trace)]),
+                                         (0, True, True, True))
+                finally:
+                    hook.unlink()

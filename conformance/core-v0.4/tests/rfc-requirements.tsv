@@ -1,6 +1,7 @@
 2-01	前置（prepend）	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args
 3.1-01	值优先按 JSON 字面量解析	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
 3.1-02	省略秒数时无限等待	同一 WAL 锁的缺省、限时及释放后的等锁行为	!test_wal_lock_conflict_timeout_then_success
+3.1-03	未传时回退 `$ANIX_CONFIG`	显式配置路径优先于环境、XDG 或 HOME 默认位置	!test_config_selection_observed_at_driver
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	无 `---` 块时全文作为	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -49,6 +50,9 @@
 4.3-13	退出前（无论	信号退出后有且仅有一份带正确状态及关联标识的通知	!test_interrupt_and_terminate_notify_and_release_writer_lock
 4.3-14	指定 `--notify <MAILDIR>` 时	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
 4.3-15	本轮最终回复/错误摘要	外部收件人能读取非零退出的错误摘要	!test_notify_for_success_runtime_failure_gate_and_timeout #72
+4.3-16	自动释放租约	相关回复和无关回复按 ID 匹配，释放后才允许空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
+4.3-17	若租约到达 `deadline` 仍未释放	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
+4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
 5.1-03	全量压缩，写入	通过 SIGUSR1 触发的压缩在 WAL 留下 checkpoint	!test_usr1_compacts_before_next_inference
@@ -79,5 +83,18 @@
 6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
 6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
+6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
+6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
+7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
+7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
+7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
+7.2-02	非空 `stdout` 可改写命令	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
+7.2-03	以 `<hook_feedback>` 追加回喂模型	核实后置钩子的输入、退出码和反馈在下一轮的实际内容	!test_pre_and_post_tool_json_env_rewrite_and_feedback
+7.2-04	退出 `126` 软拒绝并回喂模型	分别检查前置钩子的软拒绝、非零中止及超时	!test_tool_hook_status_and_timeout_boundaries
+7.2-05	非零或超时 Fail-Open	后置钩子的失败与超时均产生警告并保留工具交付	!test_tool_hook_status_and_timeout_boundaries
 8.1-01	第 1 行 `header`	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
+8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
+8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks
+8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
+8.4-02	`idle`（含 `active_holds`）	对照独立租约操作逐次读取真实 idle 计数	!test_explicit_and_correlated_releases_only_remove_the_matching_lease

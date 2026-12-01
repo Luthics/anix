@@ -22,12 +22,12 @@ def notification(path):
 
 
 class Lifecycle(OfflineApp):
-    def start_inbox(self, *, options=(), args=("first-input",)):
+    def start_inbox(self, *, idle=0, options=(), args=("first-input",)):
         self.inbox = self.root / "inbox"
         self.notify = self.root / "notify"
         self.stderr = self.root / "stderr"
         with self.trace.open("wb") as trace, self.stderr.open("wb") as err:
-            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", "0",
+            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", str(idle),
                     "--inbox-debounce-ms", "0", "--notify", self.notify, "--notify-id", "lifecycle",
                     f"--trace-fd={trace.fileno()}", *options, self.agent, "--", *args]
             self.child = subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
@@ -207,3 +207,52 @@ class Lifecycle(OfflineApp):
                 if case != "success":
                     # RFC-ASSERT §4.3-15
                     self.assertTrue(body.strip(), f"exit {r.returncode} had no error summary")
+
+    def plan_leases(self, commands, final_replies):
+        self.script({"shell": "/bin/sh"})
+        tool = {"type": "tool_call", "name": "shell", "id": "lease", "arguments": {"cmd": commands}}
+        responses = [[tool, {"type": "done", "finish_reason": "tool_calls"}]]
+        for text in final_replies:
+            responses.append([{"type": "text_delta", "text": text}, {"type": "done", "finish_reason": "stop"}])
+        (self.root / "responses.json").write_text(json.dumps(responses))
+
+    # RFC §6.2-03 — 同一个外部工具提交两个 hold 帧并显式 release 其中一个，Trace 可逐个核对 ID。
+    # RFC §4.3-16 — 无关的 In-Reply-To 不得释放剩余租约；匹配的回信释放它，随后允许 idle 正常退出。
+    # RFC §8.4-02 — 每次进入 idle 的 Trace active_holds 必须反映当时剩余租约数。
+    def test_explicit_and_correlated_releases_only_remove_the_matching_lease(self):
+        controls = [{"op": "hold", "id": "A", "deadline_sec": 30}, {"op": "hold", "id": "B", "deadline_sec": 30},
+                    {"op": "release", "id": "B"}]
+        lines = "\n".join(map(json.dumps, controls))
+        self.plan_leases("cat > \"$ANIX_CTL\" <<'FRAMES'\n" + lines + "\nFRAMES", ["initial", "foreign", "matched"])
+        self.start_inbox(idle=1)
+        for count, name in enumerate(("unrelated", "A"), 2):
+            r = subprocess.run([self.binary, "send", self.inbox, "--in-reply-to", name, "message-" + name],
+                               cwd=self.root, env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.wait_for_idle(count)
+        rc = self.child.wait(timeout=6)
+        events = self.events()
+        # RFC-ASSERT §6.2-03
+        self.assertEqual([e["id"] for e in events if e["type"] == "hold_started"], ["A", "B"])
+        # RFC-ASSERT §4.3-16
+        self.assertEqual(([e["id"] for e in events if e["type"] == "hold_released"], rc), (["B", "A"], 0))
+        # RFC-ASSERT §8.4-02
+        self.assertEqual([e["active_holds"] for e in events if e["type"] == "idle"], [1, 1, 0])
+
+    # RFC §4.3-17 — 租约期限长于 idle-timeout 时仍须等到期，随后合成一次 runtime_update 并最终正常退出。
+    # RFC §6.2-04 — 外部 shell 登记的过期 ID 和标签可在下一轮模型实际收到的 runtime_update 中找到。
+    def test_lease_deadline_outlives_idle_timeout_and_wakes_model_once(self):
+        hold = json.dumps({"op": "hold", "id": "deadline-test", "deadline_sec": 3, "label": "slow worker"})
+        self.plan_leases("printf '%s\\n' '" + hold + "' > \"$ANIX_CTL\"", ["waiting", "handled"])
+        self.start_inbox(idle=1)
+        rc = self.child.wait(timeout=8)
+        calls = self.records(self.calls)
+        events = self.events()
+        # RFC-ASSERT §4.3-17
+        self.assertEqual((rc, len(calls), [e["id"] for e in events if e["type"] == "hold_expired"],
+                          [e["active_holds"] for e in events if e["type"] == "idle"]),
+                         (0, 3, ["deadline-test"], [1, 0]))
+        updates = [r["text"] for r in calls[-1]["ir"] if "<runtime_update>Hold expired:" in r.get("text", "")]
+        # RFC-ASSERT §6.2-04
+        self.assertEqual((len(updates), all(s in updates[0] for s in ("deadline-test", "slow worker", "</runtime_update>"))
+                          if updates else False), (1, True))
