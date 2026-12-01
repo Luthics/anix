@@ -1,4 +1,5 @@
 1.2-01	通过 Shebang 直接执行	PATH 和绝对路径均能在未发送 EOF 的终端直接启动可执行 .agent	!test_executable_agent_by_path_and_name_with_live_tty
+1.2-02	同等进程、管道、重定向与信号语义	实际 Bash 前台管道以终端 Ctrl+C 中断后恢复原提示和管道	!test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 1.3-01	严格单向依赖	从应用 Cargo 元数据核实两个 Layer 1 crate 的工作区依赖闭包	!test_layer_one_cannot_reach_reference_runtime_crates
 1.4-01	历史 WAL 兼容	保留历史 config 字段和线性 WAL 的默认回放	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
 2-01	前置（prepend）	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args
@@ -76,6 +77,7 @@
 4.3-21	默认 `60s`	安静的替换队列无需下一封新邮件也能在安全扫描期限内恢复消费	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-22	投递所有 `Anix-Reply-To` 响应	在真实 SIGKILL 两侧核验已完成请求的独立应答与去重	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 4.3-23	Anix-Control: <op>	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input
+4.3-26	合并突发到达的并发消息	已空闲收件者在去抖窗口收三封不同到达时序的信，核验准确批次与 ASCII 顺序	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -86,6 +88,7 @@
 5.1-07	无存活 `assistant` 时对整个活跃窗口	使用较新的计量基准，或以足够小的未计量窗口续跑	!test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record
 5.1-08	全量压缩，写入	通过真实 aclr 调用生成 checkpoint 和对应 Trace，续推理看到摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 5.1-09	刷新冻结 `system_context`	Maildir 控制信重跑钩子，后续输入采用变化后的系统前缀	!test_maildir_compact_command_refreshes_context_before_later_input
+5.1-10	活跃分支维护单调递增	真实工具回喂的输出分别绑定各自递增的 turn_id	!test_trace_brackets_two_real_tools_between_provider_requests
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -106,7 +109,7 @@
 5.2-19	互不阻塞、零全量拷贝	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-20	WAL 崩溃落盘	输入落盘后强杀进程，完整旧字节、离线 fsck 与下一轮续写均可用	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
-5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock
+5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
 5.3-04	| **`SIGSTOP` / `SIGCONT`** | 遵循内核默认行为。 |	观察停止状态和恢复后消费排队消息	!test_stopped_inbox_process_resumes_pending_delivery
 5.3-05	| **`SIGUSR1`** | 置位原子标志，下一轮 Provider 调用前触发全量压缩（另有等价 Maildir 控制消息 `Anix-Control: compact`）。 |	下一次普通推理前必须完成全量压缩	!test_usr1_compacts_before_next_inference
@@ -158,3 +161,6 @@
 8.4-06	显式激活、非阻塞	管道读端在线且写缓冲耗尽时，推理须独立完成	!test_full_trace_pipe_does_not_hold_inference_open #11
 8.4-07	公共信封含	通过真实 journal.sock 核对公共字段和单次推理事件序列	!test_journal_peer_observes_fresh_and_resumed_session_events #78
 8.4-08	`fresh_session`/	核实两次 journal 连接的 fresh_session、会话标识与配置	!test_journal_peer_observes_fresh_and_resumed_session_events
+8.4-10	`tool_start`、`tool_end`	真实工具对出现在第一轮 Provider 响应和下一轮 Provider 调度之间	!test_trace_brackets_two_real_tools_between_provider_requests
+8.4-11	`start_turn_id`	cycle_id 与工具、最终叶见于 Trace 和 WAL；检查 start_turn_id 的存在与类型	!test_trace_brackets_two_real_tools_between_provider_requests #66
+8.4-12	`provider_error`	终止性 Provider 错误有独立 Trace，且不会产生成功响应或再次推理	!test_trace_brackets_terminal_provider_error_without_success_event

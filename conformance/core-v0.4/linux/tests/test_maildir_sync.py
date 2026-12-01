@@ -1,4 +1,5 @@
 """Observe successful file syncs and renames in the isolated Linux tracee, including their order."""
+import json
 import os
 from pathlib import Path
 import re
@@ -20,17 +21,40 @@ class MaildirSync(unittest.TestCase):
         self.box = self.root / "box"
         self.env = {"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root / "run"), "PATH": "/usr/bin:/bin"}
 
-    def trace(self, *args, data=b""):
-        trace = self.root / "syscall"
-        argv = ["strace", "-ff", "-qq", "-yy", "-s", "16384", "-o", trace,
-                "-e", "trace=%file,%desc", os.environ["ANIX_RFC_BINARY"], *args]
-        r = subprocess.run(argv, env=self.env, cwd=self.root, input=data, capture_output=True, timeout=15)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        # Each traced task has its own file. Inspect the task that claimed or published the message.
-        owners = [log for log in self.root.glob("syscall.*") if f'"{self.box}/' in log.read_text()
-                  and re.search(r"^rename(?:at2?)?\(", log.read_text(), re.M)]
-        self.assertEqual(len(owners), 1, owners)
-        return owners[0].read_text().splitlines()
+    def trace(self, *args, data=b"", trace_fd=None, timestamps=False):
+        with tempfile.TemporaryDirectory(dir=self.root) as logs:
+            argv = ["strace", "-ff", "-qq", "-yy", "-s", "16384", "-o", Path(logs) / "syscall",
+                    "-e", "trace=%file,%desc"]
+            if timestamps:
+                # Relative syscall timestamps use a monotonic clock.
+                argv.extend(["-r", "-v"])
+            options = [] if trace_fd is None else [f"--trace-fd={trace_fd}"]
+            argv.extend([os.environ["ANIX_RFC_BINARY"], *options, *args])
+            result = subprocess.run(argv, env=self.env, cwd=self.root, input=data, capture_output=True,
+                                    pass_fds=() if trace_fd is None else (trace_fd,), timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Each traced task has its own file. Inspect the task that claimed or published the message.
+            owners = []
+            for path in Path(logs).glob("syscall.*"):
+                log = path.read_text()
+                if f'"{self.box}/' in log and re.search(r"^\s*(?:\d+\.\d+\s+)?rename(?:at2?)?\(", log, re.M):
+                    owners.append(log.splitlines())
+            self.assertEqual(len(owners), 1)
+            return owners[0]
+
+    def receiver(self, *options):
+        driver = self.root / "driver"
+        driver.write_text('#!/bin/sh\ncat >/dev/null\n' +
+                          """printf '%s\\n' '{"type":"text_delta","text":"SYNC_OUTPUT_457"}' """ +
+                          """'{"type":"done","finish_reason":"stop"}'\n""")
+        driver.chmod(0o700)
+        config = self.root / "config.toml"
+        config.write_text(f'[defaults]\nmodel="offline"\nprovider="mock"\nshell="none"\n'
+                          f'[providers.mock]\nbin="{driver}"\nmode="oneshot"\n')
+        config.chmod(0o600)
+        agent = self.root / "sync.agent"
+        agent.write_text("prompt")
+        return "-q", "--config", config, "--inbox", self.box, "--idle-timeout", "1", *options, agent
 
     def position(self, trace, syscalls, *needles, after=-1, positive=False):
         # -yy annotates descriptor arguments with their resolved file paths. Failed syscalls cannot be witnesses.
@@ -57,37 +81,85 @@ class MaildirSync(unittest.TestCase):
         self.assertEqual((closed < renamed, final.read_bytes().split(b"\n\n", 1)[1], staged.exists()),
                          (True, body, False))
 
-    # RFC §5.2-14 — 对照 WAL 文件描述符与两个唯一正文标记，从系统调用确认输入、输出各自写入后均有成功同步。
+    # RFC §5.2-14 — 对照两个唯一正文标记，从系统调用确认输入、输出各自写入后均有成功同步。
     # RFC §4.3-19 — 对同一封邮件同时观测 new→cur、输入同步、输出同步和 cur→done，验证严格提交顺序。
+    # RFC §4.3-24 — 观察两份真实应答各自的写入、同步、关闭及原子投递；投递均在归档及输出同步之后。
+    # RFC §8.4-09 — strace 观察 cycle_end 真正写入 FD 时所有回复已经投递，并核对事件与同批 WAL 节点。
     def test_inbox_orders_both_wal_syncs_before_archiving(self):
         for queue in ("tmp", "new", "cur", "done"):
             (self.box / queue).mkdir(mode=0o700, parents=True)
-        name = "one"
-        new, cur, done = (self.box / queue / name for queue in ("new", "cur", "done"))
-        new.write_bytes(b"Anix-Message-Id: SYNC_INPUT_783\n\nwork\n")
-        driver = self.root / "driver"
-        driver.write_text('#!/bin/sh\ncat >/dev/null\n' +
-                          """printf '%s\\n' '{"type":"text_delta","text":"SYNC_OUTPUT_457"}' """ +
-                          """'{"type":"done","finish_reason":"stop"}'\n""")
-        driver.chmod(0o700)
-        config = self.root / "config.toml"
-        config.write_text(f'[defaults]\nmodel="offline"\nprovider="mock"\nshell="none"\n'
-                          f'[providers.mock]\nbin="{driver}"\nmode="oneshot"\n')
-        config.chmod(0o600)
-        agent = self.root / "sync.agent"
-        agent.write_text("prompt")
+        messages = {"aa": ("SYNC_INPUT_783", self.root / "peer-a"), "zz": ("SYNC_INPUT_795", self.root / "peer-z")}
+        # Publish in reverse of ASCII order so a coincidental directory iteration order is not required.
+        for name in reversed(messages):
+            message_id, peer = messages[name]
+            (self.box / "new" / name).write_bytes(
+                f"Anix-Message-Id: {message_id}\nAnix-Reply-To: {peer}\n\n{name}\n".encode())
         wal = self.root / "history.wal"
-        trace = self.trace("-q", "--config", config, "-c", wal, "--inbox", self.box,
-                           "--inbox-debounce-ms", "0", "--idle-timeout", "1", agent)
-        claim = self.position(trace, RENAME, f'"{new}"', f'"{cur}"')
+        event_file = self.root / "events.jsonl"
+        with event_file.open("wb") as events:
+            trace = self.trace(*self.receiver("-c", wal, "--inbox-debounce-ms", "0"), trace_fd=events.fileno())
+        claims = [self.position(trace, RENAME, f'"{self.box / "new" / name}"', f'"{self.box / "cur" / name}"')
+                  for name in messages]
+        archives = [self.position(trace, RENAME, f'"{self.box / "cur" / name}"', f'"{self.box / "done" / name}"')
+                    for name in messages]
         tag = f"<{wal}>"
-        input_write = self.position(trace, WRITE, tag, "SYNC_INPUT_783", positive=True)
+        input_write = self.position(trace, WRITE, tag, *[message_id for message_id, _ in messages.values()],
+                                    positive=True)
         input_sync = self.position(trace, SYNC, tag, after=input_write)
         output_write = self.position(trace, WRITE, tag, "SYNC_OUTPUT_457", positive=True)
         output_sync = self.position(trace, SYNC, tag, after=output_write)
-        archive = self.position(trace, RENAME, f'"{cur}"', f'"{done}"')
+
+        published = []
+        replies = []
+        for message_id, peer in messages.values():
+            final, = (peer / "new").iterdir()
+            staged = peer / "tmp" / final.name
+            descriptor = f"<{staged}>"
+            written = self.position(trace, WRITE, descriptor, message_id, positive=True)
+            synced = self.position(trace, SYNC, descriptor, after=written)
+            closed = self.position(trace, {"close"}, descriptor, after=synced)
+            renamed = self.position(trace, RENAME, f'"{staged}"', f'"{final}"')
+            published.append((written, closed, renamed))
+            head, body = final.read_bytes().split(b"\n\n", 1)
+            replies.append((f"Anix-In-Reply-To: {message_id}".encode() in head.splitlines(),
+                            b"Anix-Exit-Code: 0" in head.splitlines(), body))
+
+        cycle_end = self.position(trace, WRITE, f"<{event_file}>", "cycle_end", positive=True)
+        rows = [json.loads(line) for line in wal.read_bytes().splitlines()]
+        events = [json.loads(line) for line in event_file.read_bytes().splitlines()]
+        start, = [event for event in events if event["type"] == "cycle_start"]
+        end, = [event for event in events if event["type"] == "cycle_end"]
+        ids = [message_id for message_id, _ in messages.values()]
         # RFC-ASSERT §5.2-14
-        self.assertTrue(claim < input_write < input_sync < output_write < output_sync)
+        self.assertTrue(claims[0] < claims[1] < input_write < input_sync < output_write < output_sync)
+        # RFC-ASSERT §4.3-24
+        self.assertEqual((all(max([*archives, output_sync]) < write < close < rename
+                              for write, close, rename in published), replies),
+                         (True, [(True, True, b"SYNC_OUTPUT_457")] * len(messages)))
+        # RFC-ASSERT §8.4-09
+        self.assertEqual((all(rename < cycle_end for _, _, rename in published),
+                          start.get("message_ids"), end.get("message_ids"), start.get("cycle_id") == end.get("cycle_id"),
+                          end.get("leaf_id"), rows[-1].get("role")),
+                         (True, ids, ids, True, rows[-1]["id"], "assistant"))
         # RFC-ASSERT §4.3-19
-        self.assertGreater(archive, output_sync, {"claim": claim, "input_sync": input_sync,
-                                                  "output_sync": output_sync, "archive": archive})
+        self.assertGreater(min(archives), output_sync, {"claims": claims, "input_sync": input_sync,
+                                                        "output_sync": output_sync, "archives": archives})
+
+    # RFC §4.3-25 — 以 Linux 单进程系统调用的单调相对时间，测量发现 new/ 后到第一次认领的默认及覆盖下限。
+    def test_default_and_explicit_debounce_delay_claim_after_discovery(self):
+        for queue in ("tmp", "new", "cur", "done"):
+            (self.box / queue).mkdir(mode=0o700, parents=True)
+        for name, value, minimum in [("default-debounce", None, 0.098), ("overridden-debounce", "400", 0.398)]:
+            with self.subTest(name=name):
+                staged = self.box / "new" / name
+                claimed = self.box / "cur" / name
+                staged.write_text("timed message")
+                options = [] if value is None else ["--inbox-debounce-ms", value]
+                timed = self.trace(*self.receiver(*options), timestamps=True)
+                syscalls = [line.strip().partition(" ") for line in timed]
+                trace = [call.lstrip() for _, _, call in syscalls]
+                first_scan = self.position(trace, {"getdents64"}, f'<{staged.parent}>', f'"{name}"', positive=True)
+                claim = self.position(trace, RENAME, f'"{staged}"', f'"{claimed}"', after=first_scan)
+                elapsed = sum(float(delta) for delta, _, _ in syscalls[first_scan + 1:claim + 1])
+                # RFC-ASSERT §4.3-25
+                self.assertGreaterEqual(elapsed, minimum)

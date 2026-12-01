@@ -37,3 +37,5 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 `journal.sock` 的测试按 v0.0.12 参考实现建立 Unix stream 监听器，再按照 §8.4 验收收到的事件。第三方发现该 socket 的规则见 [#78](https://github.com/Luthics/anix/issues/78)。
 
 配置用例用实际 Provider header、Trace 与输出区分四种配置来源；另测环境中的 Trace FD、钩子目录、闲置期限和叶子选择。环境叶子的实现与规范差异见 [#80](https://github.com/Luthics/anix/issues/80)。压缩用例经真实 `aclr -s` 和 `anix send --control compact` 触发，检查摘要请求、WAL checkpoint 和刷新后的系统前缀。
+
+批量去抖测试先等待接收进程进入 idle，再分次投递三封邮件并核对一次推理中的文件名顺序和消息 ID。Linux 额外测量默认和显式的去抖间隔，并在同一进程的系统调用记录中追踪两份回复的写入、同步、关闭和发布，直到实际写出 `cycle_end`。终端测试会在 Bash 的前台管道中等到 Provider 读完请求，再从 PTY 发送 Ctrl+C，检查退出通知、终端设置和原 shell 的下一条管道。

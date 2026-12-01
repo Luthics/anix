@@ -3,8 +3,11 @@ import json
 import os
 from pathlib import Path
 import pty
+import runpy
+import shlex
 import subprocess
 import sys
+import time
 import tty
 
 from offline_app import OfflineApp
@@ -170,3 +173,58 @@ class PosixIO(OfflineApp):
         # RFC-ASSERT §6.1-03
         self.assertEqual((json.loads(env["ANIX_TOOL_ARGS"]), int(env["ANIX_EXEC_TIMEOUT_SEC"]),
                           env["ANIX_EXEC_KILL_ON_TIMEOUT"] in ("1", "true")), (args, 4, True))
+
+    # RFC §1.2-02 — 在有作业控制的 Bash 前台管道中按一次 Ctrl+C，原 shell 应恢复并可再次执行管道。
+    # RFC §5.3-02 — Provider 已读完整输入时发送终端 VINTR；退出 130、丢弃未完成回答并发出通知。
+    def test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt(self):
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tests/terminal_fixture.py"))
+        controlling_terminal = fixture["controlling_terminal"]
+        read_until = fixture["read_until"]
+        provider = self.root / "first"
+        provider.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys
+import time
+sys.stdin.buffer.read()
+Path("provider-ready").touch()
+time.sleep(15)
+""")
+        prompt = b"rfc-prompt$ "
+        self.env.update(TERM="dumb", PS1=prompt.decode())
+        notify = self.root / "interrupt-notify"
+        shell = ["/bin/bash", "--noprofile", "--norc", "-i"]
+        with controlling_terminal(shell, self.root, self.env) as (terminal, _):
+            read_until(terminal, prompt)
+            os.write(terminal, b"stty -g > tty-before\n")
+            read_until(terminal, prompt)
+            args = [self.binary, "-q", "-c", self.wal.name, "--notify", notify.name,
+                    self.agent.relative_to(self.root)]
+            command = "printf 'piped question' | " + shlex.join(map(str, args)) + " > interrupted-output\n"
+            # A short terminal command avoids readline redisplay exhausting
+            # the PTY's output buffer while we wait on the Provider marker.
+            (self.root / "start-pipeline").write_text(command)
+            os.write(terminal, b". ./start-pipeline\n")
+            deadline = time.monotonic() + 6
+            while not (self.root / "provider-ready").exists():
+                if time.monotonic() >= deadline:
+                    self.fail("the offline Provider did not receive the foreground pipeline input")
+                time.sleep(0.02)
+            # Exercise the terminal driver's foreground-group signal, rather
+            # than delivering SIGINT directly to an individual process.
+            os.write(terminal, b"\x03")
+            read_until(terminal, prompt)
+            os.write(terminal, b'printf "%s" "$?" > interrupt-status; stty -g > tty-after; '
+                              b'printf recovered | cat > recovered\n')
+            read_until(terminal, prompt)
+            os.write(terminal, b"exit\n")
+        def read(name):
+            return (self.root / name).read_bytes()
+
+        # RFC-ASSERT §1.2-02
+        self.assertEqual((read("tty-after"), read("recovered")), (read("tty-before"), b"recovered"))
+        reply, = (notify / "new").iterdir()
+        persisted = [row["role"] for row in self.records(self.wal) if row.get("role") == "assistant"]
+        # RFC-ASSERT §5.3-02
+        self.assertEqual((read("interrupt-status"), read("interrupted-output"), persisted,
+                          b"Anix-Exit-Code: 130" in reply.read_bytes().split(b"\n\n", 1)[0].splitlines()),
+                         (b"130", b"", [], True))

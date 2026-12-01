@@ -12,6 +12,7 @@ import sys
 import time
 
 from offline_app import OfflineApp
+from test_maildir import publish
 
 
 def inbox_files(directory):
@@ -24,13 +25,13 @@ def notification(path):
 
 
 class Lifecycle(OfflineApp):
-    def start_inbox(self, *, idle=0, options=(), args=("first-input",)):
+    def start_inbox(self, *, idle=0, debounce=0, options=(), args=("first-input",)):
         self.inbox = self.root / "inbox"
         self.notify = self.root / "notify"
         self.stderr = self.root / "stderr"
         with self.trace.open("wb") as trace, self.stderr.open("wb") as err:
             argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox.name, "--idle-timeout", str(idle),
-                    "--inbox-debounce-ms", "0", "--notify", self.notify, "--notify-id", "lifecycle",
+                    "--inbox-debounce-ms", str(debounce), "--notify", self.notify, "--notify-id", "lifecycle",
                     f"--trace-fd={trace.fileno()}", *options, self.agent, "--", *args]
             self.child = subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                                           stdout=subprocess.DEVNULL, stderr=err, pass_fds=(trace.fileno(),))
@@ -355,3 +356,22 @@ for line in sys.stdin:
         # RFC-ASSERT §3.4-19
         self.assertEqual(((self.root / "child-inbox").read_text(), count, (self.root / "not-the-inbox").exists()),
                          (str(self.inbox), 1, False))
+
+    # RFC §4.3-26 — 第一封唤醒已空闲的收件人，另外两封在去抖窗口内独立发布；三个 ID 合成一个 ASCII 有序批次。
+    def test_debounce_collects_later_arrivals_into_one_sorted_cycle(self):
+        self.start_inbox(debounce=1800, args=())
+        publish(self.inbox, "z-first-arrival", {"Anix-Message-Id": "Z"}, b"last by filename")
+        time.sleep(0.15)
+        publish(self.inbox, "A-next-arrival", {"Anix-Message-Id": "A"}, b"first by filename")
+        publish(self.inbox, "b-final-arrival", {"Anix-Message-Id": "B"}, b"second by filename")
+        self.wait_for_idle(2)
+        calls = self.records(self.calls)
+        rows = self.records(self.wal)
+        users = [r for r in rows if r.get("role") == "user"]
+        sent = [r["text"] for c in calls for r in c["ir"] if r.get("role") == "user"]
+        expected = ["first by filename", "second by filename", "last by filename"]
+        body_order = [line for line in "\n".join(sent).splitlines() if line in expected]
+        # RFC-ASSERT §4.3-26
+        self.assertEqual((len(calls), len(sent), [r["message_ids"] for r in users], body_order,
+                          sorted(p.name for p in (self.inbox / "done").iterdir())),
+                         (1, 1, [["A", "B", "Z"]], expected, ["A-next-arrival", "b-final-arrival", "z-first-arrival"]))

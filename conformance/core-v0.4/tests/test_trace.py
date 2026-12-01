@@ -84,3 +84,58 @@ class Trace(OfflineApp):
                                 "fresh_session": fresh, "inbox_mode": False}
                     # RFC-ASSERT §8.4-08
                     self.assertEqual({key: start.get(key) for key in expected}, expected)
+
+    # RFC §8.4-10 — 从同一轮 Trace 校验 Provider 请求、两个实际工具执行与普通应答的可观察边界。
+    # RFC §8.4-11 — 对照两个工具结果的 WAL turn_id、最终叶子以及 cycle_start/end 中的同一个 cycle_id。
+    # RFC §5.1-10 — 新会话的非 system 轮次从 1 开始且保持递增，两个工具输出带各自的回喂锚点。
+    def test_trace_brackets_two_real_tools_between_provider_requests(self):
+        self.script({"shell": "/bin/sh"})
+        markers = {"first-tool": ("one", 0), "second-tool": ("two", 7)}
+        tool_calls = [
+            {"type": "tool_call", "id": key, "name": "shell", "arguments": {"cmd": f"printf {label}; exit {status}"}}
+            for key, (label, status) in markers.items()
+        ]
+        frames = [tool_calls + [{"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "trace answer"}, {"type": "done", "finish_reason": "stop"}]]
+        (self.root / "responses.json").write_text(json.dumps(frames))
+        result = self.success("-q", "-c", self.wal)
+        events = self.records(self.trace)
+        names = [row["type"] for row in events]
+        positions = {name: [i for i, n in enumerate(names) if n == name]
+                     for name in ("llm_request_start", "llm_response", "tool_start", "tool_end")}
+        first_request, last_request = positions["llm_request_start"]
+        first_response, last_response = positions["llm_response"]
+        tool_start = {events[i]["tool_call_id"]: i for i in positions["tool_start"]}
+        tool_end = {events[i]["tool_call_id"]: i for i in positions["tool_end"]}
+        # RFC-ASSERT §8.4-10
+        self.assertEqual((set(tool_start), set(tool_end), len(positions["tool_start"]), len(positions["tool_end"]),
+                          names.index("cycle_start") < first_request < first_response,
+                          all(first_response < tool_start[k] < tool_end[k] < last_request for k in markers),
+                          last_request < last_response < names.index("cycle_end"), result.stdout),
+                         (set(markers), set(markers), 2, 2, True, True, True, b"trace answer"))
+        rows = self.records(self.wal)
+        tools = {row["tool_call_id"]: row for row in rows if row.get("role") == "tool"}
+        start, end = (events[names.index(name)] for name in ("cycle_start", "cycle_end"))
+        # RFC-ASSERT §8.4-11
+        self.assertEqual((type(start.get("start_turn_id")), start.get("cycle_id") == end.get("cycle_id"),
+                          end.get("leaf_id"), [(events[tool_end[k]]["turn_id"], events[tool_end[k]]["exit_code"])
+                                               for k in markers]),
+                         (int, True, rows[-1]["id"], [(tools[k]["turn_id"], code) for k, (_, code) in markers.items()]))
+        turns = [row["turn_id"] for row in rows if row.get("role") in ("user", "assistant", "tool")]
+        # RFC-ASSERT §5.1-10
+        self.assertEqual((turns[0], sorted(set(turns)), [tools[k]["text"].splitlines() for k in markers]),
+                         (1, turns, [[f'[t{tools[k]["turn_id"]}] exit={code}', label]
+                                     for k, (label, code) in markers.items()]))
+
+    # RFC §8.4-12 — 合法不可重试错误发生在 llm_request_start 后与 cycle_end 前；对应这一轮没有 llm_response。
+    def test_trace_brackets_terminal_provider_error_without_success_event(self):
+        failure = {"type": "error", "code": "unsupported_media", "message": "fixture refused request", "retryable": False}
+        (self.root / "responses.json").write_text(json.dumps([[failure]]))
+        result = self.invoke("-q")
+        relevant = {"cycle_start", "llm_request_start", "llm_response", "provider_error", "cycle_end", "run_end"}
+        events = [row for row in self.records(self.trace) if row["type"] in relevant]
+        errors = [(row.get("code"), row.get("retryable")) for row in events if row["type"] == "provider_error"]
+        # RFC-ASSERT §8.4-12
+        self.assertEqual((result.returncode, [row["type"] for row in events], errors, len(self.records(self.calls))),
+                         (1, ["cycle_start", "llm_request_start", "provider_error", "cycle_end", "run_end"],
+                          [("unsupported_media", False)], 1), result.stderr)
