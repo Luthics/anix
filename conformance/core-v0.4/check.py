@@ -60,6 +60,9 @@ def main():
             all_requirements[req.id] = req
         if root == suite:
             requirements, cases, edges = catalog, registered, linked
+    rfc_lines = spec.read_bytes().decode("utf-8").split("\n")
+    index["check_bullets"](rfc_lines, index["document_sections"](rfc_lines, index["RFC"]),
+                          all_requirements, {"4.3": None}, index["RFC"])
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip()
     print(f"Testing {revision} · {version} · {len(cases)} cases · {edges} assertion-linked pairs", flush=True)
     for req in requirements.values():

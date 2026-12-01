@@ -115,6 +115,34 @@ class IndexChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"docs/RFC.md:\d+ §6.2:.*Additional frame"):
             read()
 
+    def test_nested_maildir_bullets_accept_evidence_from_both_platforms(self):
+        spec = ("**版本** v1.2.0\n### 4.3 Maildir\n#### 4.3.1 Publish\n1. Sync before publication.\n"
+                "#### 4.3.2 Wait\n1. Wait in a private directory.\n"
+                "   * Return the response bytes.\n")
+        self.spec.write_text(spec)
+        self.catalog.write_text("4.3-02\t1. Wait in a private directory.\t独立目录\t!test_wait\n"
+                                "4.3-03\t* Return the response bytes.\t原样响应\t!test_wait\n")
+        linux = self.root / "linux"
+        (linux / "tests").mkdir(parents=True)
+        (linux / "tests/rfc-requirements.tsv").write_text(
+            "4.3-01\t1. Sync before publication.\t写入后同步\t!test_sync\n")
+        index = runpy.run_path(str(Path(__file__).with_name("rfc-test-index.py")))
+        read = partial(index["read_requirements"], spec_path=self.spec, checked_tables={})
+        _, portable = read(self.root)
+        _, native = read(linux)
+
+        def check(source, rows):
+            lines = source.split("\n")
+            sections = index["document_sections"](lines, index["RFC"])
+            index["check_bullets"](lines, sections, rows, {"4.3": None}, index["RFC"])
+
+        with self.assertRaisesRegex(ValueError, "Sync before publication"):
+            check(spec, portable)
+        merged = portable | native
+        check(spec, merged)
+        with self.assertRaisesRegex(ValueError, r"§4.3:.*New nested wait rule"):
+            check(spec + "   * New nested wait rule.\n", merged)
+
     def test_rejects_missing_stale_duplicate_or_ambiguous_anchors(self):
         self.mutate(self.spec, "Default is reply.", "Default changed.", "0 matches")
         self.mutate(self.spec, "Default is reply.", "Default is reply.\nDefault is reply.", "2 matches")

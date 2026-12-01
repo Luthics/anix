@@ -24,6 +24,10 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix --linux-syscalls
 
 两个环境都校验 [Linux 条款清单](linux/tests/rfc-requirements.tsv) 和测试之间的链接，系统调用用例只在 Linux 上执行。
 
+§4.3.1 至 §4.3.3 的列表项同样以完整原文为锚。CI 合并通用和 Linux 专属清单，检查每个嵌套条目都有断言。恢复用例验证初始参数与多路 FD 在收件前完成提交，也检查跨文件分支只沿选中的父链去重。常驻进程闲置退出时，独立 Mock Provider 须读到 EOF，WAL 须可重新加锁。
+
+同步应答的关联校验和纯控制信回执的规则分别在 [#94](https://github.com/Luthics/anix/issues/94) 和 [#95](https://github.com/Luthics/anix/issues/95) 跟踪。checkpoint 前仍在活跃父链上的邮件被重复执行，回归用例在 [#96](https://github.com/Luthics/anix/issues/96) 跟踪。
+
 查看各小节还有哪些原文行需要核对：
 
 ```sh

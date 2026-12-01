@@ -43,6 +43,11 @@ def publish_raw(maildir, name, raw):
     tmp.rename(maildir / "new" / name)
 
 
+def stage_recovery(maildir, name, message_id, body):
+    publish(maildir, name, {"Anix-Message-Id": message_id}, body)
+    (maildir / "new" / name).rename(maildir / "cur" / name)
+
+
 def envelope(path):
     header, body = path.read_bytes().split(b"\n\n", 1)
     fields = dict(line.decode().split(": ", 1) for line in header.split(b"\n"))
@@ -118,9 +123,12 @@ class Maildir(unittest.TestCase):
         (self.root / "case.agent").write_text("---\nname: mail-peer\n---\nTest fixture.")
         make_maildir(self.inbox)
 
+    def receiver_args(self, *options, initial=()):
+        return ("-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", "1",
+                "--inbox-debounce-ms", "0", *options, "case.agent", "--", *initial)
+
     def receive(self, *options, initial=()):
-        result = self.command("-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", "1",
-                              "--inbox-debounce-ms", "0", *options, "case.agent", "--", *initial)
+        result = self.command(*self.receiver_args(*options, initial=initial))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -147,6 +155,7 @@ class Maildir(unittest.TestCase):
                           len(set(ids)), all(ids)), (sorted(bodies), {"peer"}, len(bodies), True))
 
     # RFC §4.3-03 — 两个并发 --wait 请求必须各自声明独立的 0700 回复目录。
+    # RFC §4.3-43 — 请求头中的 Reply-To 是实际可投递的路径；两个对端分别按该字段回复。
     # RFC §4.3-04 — 先答第二个请求，检查两个调用各自的完整 stdout、远端退出码和目录清理。
     def test_waiters_receive_independent_replies_in_reverse_order(self):
         first = self.waiter("first")
@@ -154,7 +163,7 @@ class Maildir(unittest.TestCase):
         second = self.waiter("second")
         sent = self.wait_for_messages(2)
         first_dir, second_dir = [Path(sent[body]["Anix-Reply-To"]) for body in (b"first", b"second")]
-        # RFC-ASSERT §4.3-03
+        # RFC-ASSERT §4.3-03, §4.3-43
         self.assertEqual((first_dir != second_dir, stat.S_IMODE(first_dir.stat().st_mode),
                           stat.S_IMODE(second_dir.stat().st_mode)), (True, 0o700, 0o700))
         for name, path, child, code in [(b"second", second_dir, second, 75), (b"first", first_dir, first, 0)]:
@@ -164,6 +173,23 @@ class Maildir(unittest.TestCase):
             stdout, stderr = child.communicate(timeout=6)
             # RFC-ASSERT §4.3-04
             self.assertEqual((stdout, child.returncode, path.exists()), (body, code, False), stderr)
+
+    # RFC §4.3-35 — 替换了已登记的回复目录后，等待方仍发现替换目录的完整应答，输出和状态保持准确。
+    def test_waiter_rescans_replaced_reply_new_directory(self):
+        body = b"request backed by an independent peer"
+        child = self.waiter(body.decode())
+        headers = self.wait_for_messages(1)[body]
+        reply = Path(headers["Anix-Reply-To"])
+        new = reply / "new"
+        new.rename(reply / "old-watched-dir")
+        new.mkdir(mode=0o700)
+        expected = "来自替换目录\n第二段\n".encode()
+        publish(reply, "independent-reply", {"Anix-In-Reply-To": headers["Anix-Message-Id"],
+                                           "Anix-Exit-Code": "75"}, expected)
+        stdout, stderr = child.communicate(timeout=7)
+        # RFC-ASSERT §4.3-35
+        self.assertEqual((stdout, child.returncode, reply.exists(), len(entries(self.inbox / "new"))),
+                         (expected, 75, False, 1), stderr)
 
     # RFC §4.3-05 — 无接收端时，发送方在等待期限后退出 124、清理私有回复目录，原始投递仍在 new。
     def test_wait_timeout_cleans_reply_directory_and_preserves_request(self):
@@ -224,6 +250,7 @@ class Maildir(unittest.TestCase):
 
     # RFC §4.3-06 — 故意逆序投递，首轮先提交 CLI 输入；下一轮只出现一条按 ASCII 顺序拼合的用户消息。
     # RFC §4.3-07 — 纯文本与缺失 Message-Id 的头部使用文件名；正文里的 Anix-* 行不应当作头部丢弃。
+    # RFC §4.3-41 — 纯文本和带头部的两种格式可在同一批次混用，保留正文和显式或回退 ID。
     # RFC §4.3-08 — 同一批的两个应答都要携带原 ID、该轮 fd 1 的完整内容和状态；初始轮输出不得混入。
     # RFC §4.3-12 — 首轮 Provider 仍可看到预置的三封 new/ 信件，批次 Provider 已可看到提交的首轮助手节点。
     # RFC §3.1-19 — 通过 --inbox 启动收件者，首轮位置输入在队列信件之前处理并提交。
@@ -248,7 +275,7 @@ class Maildir(unittest.TestCase):
                           sorted(("first-piece", plain, "last-piece"), key=text.index)),
                          (["initial-only"], ["initial-only"], [1, 1, 1], ["first-piece", plain, "last-piece"]))
         users = [r for r in records(self.wal) if r.get("role") == "user"]
-        # RFC-ASSERT §4.3-07
+        # RFC-ASSERT §4.3-07, §4.3-41
         self.assertEqual((sorted(users[-1]["message_ids"]), plain in users[-1]["text"]),
                          (["B", "c", "peer-id"], True))
         replies = [envelope(next_file) for peer in peers for next_file in (peer / "new").iterdir()]
@@ -257,7 +284,41 @@ class Maildir(unittest.TestCase):
                          (ANSWER.encode() * 2, [(i, "0", ANSWER.encode()) for i in ("peer-id", "c")]))
         self.assertEqual(entries(self.inbox / "done"), ["A", "B", "c"])
 
+    # RFC §4.3-36 — 参数、stdin、额外 FD 合为首轮。真正的 cur 恢复批次随后运行，最后才领新信。
+    # RFC §4.3-37 — cur 中两封未提交信按 ASCII 顺序合为一轮，后到的新信独立提交。
+    def test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail(self):
+        self.configure_receiver()
+        (self.root / "four").write_bytes("四号描述符".encode())
+        (self.root / "nine").write_bytes(b"last descriptor")
+        stage_recovery(self.inbox, "z-cur", "second-cur", b"cur second")
+        stage_recovery(self.inbox, "a-cur", "first-cur", b"cur first")
+        publish(self.inbox, "b-new", {"Anix-Message-Id": "new-id"}, b"the new mail")
+        launch = 'exec "$@" 9<nine 4<four'
+        result = subprocess.run(["/bin/sh", "-c", launch, "fixture", self.binary,
+                                 *self.receiver_args(initial=("arguments",))],
+                                cwd=self.root, env=self.env, input="标准输入".encode(),
+                                capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        initial, recovery, new = records(self.calls)
+        text, = [r["text"] for r in initial["request"] if r.get("role") == "user"]
+        # RFC-ASSERT §4.3-36
+        self.assertEqual((text, initial["queues"]["cur"], initial["queues"]["new"],
+                          [r["text"] for r in recovery["wal"] if r.get("role") == "assistant"]),
+                         ('arguments\n\n标准输入\n\n<input fd="4">\n四号描述符\n</input>'
+                          '\n\n<input fd="9">\nlast descriptor\n</input>',
+                          ["a-cur", "z-cur"], ["b-new"], [ANSWER]))
+        recovery_input = [r["text"] for r in recovery["request"] if r.get("role") == "user"][-1]
+        new_input = [r["text"] for r in new["request"] if r.get("role") == "user"][-1]
+        committed = [r["message_ids"] for r in records(self.wal) if r.get("message_ids")]
+        # RFC-ASSERT §4.3-37
+        self.assertEqual(([line for line in recovery_input.splitlines() if line.startswith("cur ")],
+                          "the new mail" in recovery_input, "the new mail" in new_input,
+                          committed, entries(self.inbox / "done"), result.stdout),
+                         (["cur first", "cur second"], False, True,
+                          [["first-cur", "second-cur"], ["new-id"]], ["a-cur", "b-new", "z-cur"], ANSWER.encode() * 3))
+
     # RFC §4.3-30 — 显式 ID 与文件名回退保持独立，发送者及关联字段只从头部读取。
+    # RFC §4.3-42 — 同批分别消费显式 Message-Id 和缺省 ID，核对提交到 WAL 的两个标识及顺序。
     # RFC §4.3-31 — 极值退出状态为合法 i32；正文中的同名头保持逐字不变。
     def test_received_envelope_fields_reach_the_corresponding_provider_segments(self):
         self.configure_receiver()
@@ -271,7 +332,7 @@ class Maildir(unittest.TestCase):
         user, = [row["text"] for row in call["request"] if row.get("role") == "user"]
         first_part, last_part = ElementTree.fromstring("<batch>" + user + "</batch>")
         node, = [row for row in records(self.wal) if row.get("role") == "user"]
-        # RFC-ASSERT §4.3-30
+        # RFC-ASSERT §4.3-30, §4.3-42
         self.assertEqual(([part.attrib["source"] for part in (first_part, last_part)],
                           [part.attrib["from"] for part in (first_part, last_part)],
                           [part.attrib.get("in_reply_to") for part in (first_part, last_part)],
@@ -325,20 +386,16 @@ class Maildir(unittest.TestCase):
         publish(self.inbox, "sibling", {"Anix-Message-Id": "shared"}, b"sibling-only")
         self.receive()
 
-        def interrupted(name, message_id, body):
-            publish(self.inbox, name, {"Anix-Message-Id": message_id}, body)
-            (self.inbox / "new" / name).rename(self.inbox / "cur" / name)
-
-        interrupted("other-branch", "shared", b"branch-recovery")
+        stage_recovery(self.inbox, "other-branch", "shared", b"branch-recovery")
         self.receive("--leaf", str(leaf))
         branch_calls = records(self.calls)
         branch_text = "\n".join(r["text"] for r in branch_calls[-1]["request"] if r.get("role") == "user")
         # RFC-ASSERT §4.3-10
         self.assertEqual((len(branch_calls), "branch-recovery" in branch_text, "sibling-only" in branch_text),
                          (3, True, False))
-        interrupted("A-duplicate", "shared", b"must-skip")
-        interrupted("c-fresh", "id-c", b"later-fresh")
-        interrupted("B-fresh", "id-b", b"earlier-fresh")
+        stage_recovery(self.inbox, "A-duplicate", "shared", b"must-skip")
+        stage_recovery(self.inbox, "c-fresh", "id-c", b"later-fresh")
+        stage_recovery(self.inbox, "B-fresh", "id-b", b"earlier-fresh")
         self.receive()
         calls = records(self.calls)
         user = [r["text"] for r in calls[-1]["request"] if r.get("role") == "user"][-1]
@@ -349,6 +406,71 @@ class Maildir(unittest.TestCase):
         self.assertEqual((len(calls) - len(branch_calls), user.index("earlier-fresh") < user.index("later-fresh"),
                           entries(self.inbox / "cur"), entries(self.inbox / "done")),
                          (1, True, [], ["A-duplicate", "B-fresh", "c-fresh", "other-branch", "sibling"]))
+
+    # RFC §4.3-38 — 跨 WAL 分叉只继承被选父叶上的已提交 ID。父文件兄弟分支的 ID 不应使新工作被跳过。
+    # RFC §5.2-31 — 持续写子 WAL 时，真实父 WAL 的字节及固定叶引用保持不变。
+    def test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage(self):
+        self.configure_receiver()
+        publish(self.inbox, "initial", {"Anix-Message-Id": "inherited-id"}, b"selected origin")
+        self.receive()
+        selected = records(self.wal)[-1]["id"]
+        publish(self.inbox, "sibling", {"Anix-Message-Id": "sibling-id"}, b"excluded parent sibling")
+        self.receive()
+        parent = self.wal.rename(self.root / "parent.wal")
+        prefix = parent.read_bytes()
+        fork = self.command("fork", parent, "--leaf", str(selected), "-o", self.wal)
+        self.assertEqual(fork.returncode, 0, fork.stderr)
+        stage_recovery(self.inbox, "a-inherited", "inherited-id", b"skip already committed")
+        stage_recovery(self.inbox, "b-reuse", "sibling-id", b"recovered on child")
+        self.receive()
+        calls = records(self.calls)
+        users = [row["text"] for row in calls[-1]["request"] if row.get("role") == "user"]
+        persisted = [row["message_ids"] for row in records(self.wal) if row.get("message_ids")]
+        # RFC-ASSERT §4.3-38
+        self.assertEqual((len(calls), persisted, "selected origin" in users[0], "recovered on child" in users[-1],
+                          any("skip already committed" in text or "excluded parent sibling" in text for text in users),
+                          entries(self.inbox / "cur"), entries(self.inbox / "done")),
+                         (3, [["sibling-id"]], True, True, False, [], ["a-inherited", "b-reuse", "initial", "sibling"]))
+        base = records(self.wal)[0]
+        # RFC-ASSERT §5.2-31
+        self.assertEqual((base["type"], base["base"], parent.read_bytes()), ("branch_base", f"{parent}#{selected}", prefix))
+
+    # RFC §4.3-40 — 已完整提交的信件即使位于 checkpoint 前，仍在活动父链内，cur 恢复不能重复推理。
+    # RFC §5.2-32 — 先沿真实节点的 parent_id 证明旧消息仍是祖先，再核对恢复不追加重复 WAL 事件。
+    def test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint(self):
+        self.configure_receiver()
+        message_id = "committed-before-checkpoint"
+        publish(self.inbox, "original", {"Anix-Message-Id": message_id}, b"one committed input")
+        self.receive()
+        original = self.inbox / "done" / "original"
+        self.assertTrue(original.is_file())
+        sent = self.command("send", self.inbox, "--control", "compact")
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.receive()
+        before = records(self.wal)
+        committed, = [node["id"] for node in before if node.get("message_ids") == [message_id]]
+        by_id = {node["id"]: node for node in before}
+        ancestors = []
+        cursor = before[-1]["id"]
+        while cursor is not None:
+            node = by_id[cursor]
+            ancestors.append(node)
+            cursor = node.get("parent_id")
+        # RFC-ASSERT §5.2-32
+        self.assertEqual((any(node["type"] == "checkpoint" for node in ancestors),
+                          committed in {node["id"] for node in ancestors}), (True, True))
+
+        prefix = self.wal.read_bytes()
+        old_calls = len(records(self.calls))
+        recovered = self.inbox / "cur" / "restored-copy"
+        recovered.write_bytes(original.read_bytes())
+        result = self.receive()
+        committed_ids = [node["id"] for node in records(self.wal) if node.get("message_ids") == [message_id]]
+        # RFC-ASSERT §4.3-40, §5.2-32
+        self.assertEqual((len(records(self.calls)) - old_calls, result, recovered.exists(),
+                          (self.inbox / "done" / recovered.name).is_file(),
+                          committed_ids, self.wal.read_bytes() == prefix),
+                         (0, b"", False, True, [committed], True))
 
     # RFC §5.2-20 — 在第二封输入已经落盘、Provider 尚未输出时真正 SIGKILL；同一 WAL 仍可 fsck 并续写，旧字节保持不变。
     # RFC §4.3-22 — 恢复后检查已完成请求只交付一次，新信有且仅有一次匹配应答，原来的 WAL 与 inbox 均被重新使用。

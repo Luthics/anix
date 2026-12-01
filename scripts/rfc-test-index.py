@@ -61,6 +61,7 @@ class Requirement:
     line: int
     refs: list
     document: Path = RFC
+    excerpt: str = ""
 
     @property
     def section(self):
@@ -201,7 +202,10 @@ def check_table_rows(lines, sections, requirements, tables, document=RFC):
             raise ValueError(f"{document}:{first + 1} empty table in §{section}")
 
 
-def check_bullets(lines, sections, exact_witnesses, groups, document):
+def check_bullets(lines, sections, requirements, groups, document):
+    exact_witnesses = {row.line for row in requirements.values()
+                       if row.document == document and row.excerpt == lines[row.line - 1].strip()
+                       and any(ref.startswith("!") for ref in row.refs)}
     for section, title in groups.items():
         if section not in sections:
             raise ValueError(f"{document}: missing list section §{section}")
@@ -255,7 +259,6 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, checked_bullets=N
         runtime_lines = runtime_path.read_bytes().decode("utf-8").split("\n")
         documents[RUNTIME] = runtime_lines, document_sections(runtime_lines, RUNTIME, "R")
     requirements = {}
-    exact_witnesses = defaultdict(set)
     seen = set()
     for n, row in enumerate((root / "tests/rfc-requirements.tsv").read_text().splitlines(), 1):
         if not row or row.startswith("#"):
@@ -281,9 +284,7 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, checked_bullets=N
             raise ValueError(f"{where}: §{id_} {document} excerpt {excerpt!r} has {len(matches)} matches")
         refs = evidence.split()
         line = matches[0]
-        requirements[id_] = Requirement(id_, behavior, line, refs, document)
-        if excerpt == lines[line - 1].strip() and any(ref.startswith("!") for ref in refs):
-            exact_witnesses[document].add(line)
+        requirements[id_] = Requirement(id_, behavior, line, refs, document, excerpt)
     if not requirements:
         raise ValueError("empty requirement catalog")
     for document, (lines, sections) in documents.items():
@@ -291,7 +292,7 @@ def read_requirements(root, *, checked_tables=CONTRACT_TABLES, checked_bullets=N
         tables = checked_tables if document == RFC else runtime_tables or {}
         bullets = checked_bullets if document == RFC else runtime_bullets
         check_table_rows(lines, sections, rows, tables, document)
-        check_bullets(lines, sections, exact_witnesses[document], bullets or {}, document)
+        check_bullets(lines, sections, rows, bullets or {}, document)
     return versions[0], requirements
 
 

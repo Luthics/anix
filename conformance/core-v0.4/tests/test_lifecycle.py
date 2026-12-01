@@ -29,8 +29,9 @@ class Lifecycle(OfflineApp):
         self.inbox = self.root / "inbox"
         self.notify = self.root / "notify"
         self.stderr = self.root / "stderr"
+        idle_option = () if idle is None else ("--idle-timeout", str(idle))
         with self.trace.open("wb") as trace, self.stderr.open("wb") as err:
-            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox.name, "--idle-timeout", str(idle),
+            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox.name, *idle_option,
                     "--inbox-debounce-ms", str(debounce), "--notify", self.notify, "--notify-id", "lifecycle",
                     f"--trace-fd={trace.fileno()}", *options, self.agent, "--", *args]
             self.child = subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
@@ -131,13 +132,48 @@ class Lifecycle(OfflineApp):
                     self.assertEqual((self.calls.exists(), self.wal.read_bytes() == prefix), (False, True))
 
     # RFC §3.1-20 — --idle-timeout 0 的空队列在实际进入 idle 后跨过一秒，不自行退出或触发 Provider。
+    # RFC §4.3-39 — 禁用空闲退出时，队列空且无租约也应保持接收进程存活。
     def test_zero_idle_timeout_remains_live_with_no_pending_hold(self):
         self.start_inbox(idle=0, args=())
         with self.assertRaises(subprocess.TimeoutExpired):
             self.child.wait(timeout=1.25)
         idles = [row["active_holds"] for row in self.events() if row["type"] == "idle"]
-        # RFC-ASSERT §3.1-20
+        # RFC-ASSERT §3.1-20, §4.3-39
         self.assertEqual((self.child.poll(), idles, self.calls.exists()), (None, [0], False))
+
+    # RFC §3.1-23 — 省略 CLI、环境和配置的空闲限制后，真实 idle 事件报告默认的 300 秒。
+    def test_unconfigured_inbox_idle_timeout_reports_the_default(self):
+        self.start_inbox(idle=None, args=())
+        first, = [row for row in self.events() if row["type"] == "idle"]
+        # RFC-ASSERT §3.1-23
+        self.assertEqual((first["idle_timeout_sec"], first["active_holds"], self.child.poll(), self.calls.exists()),
+                         (300, 0, None, False))
+
+    # RFC §4.3-39 — 耗尽真正的空闲期后，常驻 Provider 读到 EOF，接收进程退出 0，WAL 可立即再锁。
+    # RFC §8.2-14 — 真实 coprocess 服务首轮与下一封邮件，两个请求使用同一个子进程。
+    def test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal(self):
+        self.config.write_text(self.config.read_text().replace('mode="oneshot"', 'mode="coprocess"'))
+        provider = self.root / "first"
+        with provider.open("a") as source:
+            source.write('\nPath("provider-eof").write_text(str(os.getpid()))\n')
+        self.start_inbox(idle=3, args=("initial",))
+        self.send("last queued work")
+        self.wait_for_idle(2)
+        self.assertEqual(self.child.wait(timeout=8), 0, self.stderr.read_bytes())
+        calls = self.records(self.calls)
+        # RFC-ASSERT §8.2-14
+        self.assertEqual((len(calls), {call["pid"] for call in calls},
+                          all(call["env"]["ANIX_PROVIDER_MODE"] == "coprocess" for call in calls),
+                          any("last queued work" in row.get("text", "") for row in calls[-1]["ir"])),
+                         (2, {calls[0]["pid"]}, True, True))
+        end, = [row for row in self.events() if row["type"] == "run_end"]
+        with self.wal.open("rb") as sink:
+            fcntl.flock(sink, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # RFC-ASSERT §4.3-39
+        self.assertEqual(((self.root / "provider-eof").read_text(), end["exit_code"],
+                          [row["active_holds"] for row in self.events() if row["type"] == "idle"],
+                          sorted(entry.name for entry in (self.inbox / "new").iterdir())),
+                         (str(calls[0]["pid"]), 0, [0, 0], []))
 
     # RFC §5.3-02 — 等待真实 idle 后逐个发送 SIGINT、SIGTERM；验证返回 130/143、回执、释放 WAL 锁。
     # RFC §5.3-03 — SIGTERM 运行与 SIGINT 相同的退出通知及清理流程。
@@ -259,6 +295,9 @@ class Lifecycle(OfflineApp):
         (self.root / "responses.json").write_text(json.dumps(responses))
 
     # RFC §6.2-03 — 同一个外部工具提交两个 hold 帧并显式 release 其中一个，Trace 可逐个核对 ID。
+    # RFC §4.3-44 — 活跃租约跨过空闲期限；收到关联邮件解除剩余租约后才能退出。
+    # RFC §4.3-45 — 从真实工具控制管道登记两个租约并释放指定 ID，核对 Trace 中的登记及释放。
+    # RFC §4.3-39 — 有活跃租约时跨过实际一秒的空闲期限，匹配邮件解除租约后才退出 0。
     # RFC §4.3-16 — 无关的 In-Reply-To 不得释放剩余租约；匹配的回信释放它，随后允许 idle 正常退出。
     # RFC §8.4-02 — 每次进入 idle 的 Trace active_holds 必须反映当时剩余租约数。
     # RFC §6.2-13 — 实际工具发送 hold 和 release，Core 根据每条帧的 ID 独立管理租约。
@@ -268,6 +307,8 @@ class Lifecycle(OfflineApp):
         lines = "\n".join(map(json.dumps, controls))
         self.plan_leases("cat > \"$ANIX_CTL\" <<'FRAMES'\n" + lines + "\nFRAMES", ["initial", "foreign", "matched"])
         self.start_inbox(idle=1)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.child.wait(timeout=1.25)
         for count, name in enumerate(("unrelated", "A"), 2):
             r = subprocess.run([self.binary, "send", self.inbox, "--in-reply-to", name, "message-" + name],
                                cwd=self.root, env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
@@ -275,11 +316,11 @@ class Lifecycle(OfflineApp):
             self.wait_for_idle(count)
         rc = self.child.wait(timeout=6)
         events = self.events()
-        # RFC-ASSERT §6.2-03, §6.2-13
+        # RFC-ASSERT §6.2-03, §6.2-13, §4.3-45
         self.assertEqual([e["id"] for e in events if e["type"] == "hold_started"], ["A", "B"])
-        # RFC-ASSERT §4.3-16
+        # RFC-ASSERT §4.3-16, §4.3-39, §4.3-45
         self.assertEqual(([e["id"] for e in events if e["type"] == "hold_released"], rc), (["B", "A"], 0))
-        # RFC-ASSERT §8.4-02
+        # RFC-ASSERT §8.4-02, §4.3-44
         self.assertEqual([e["active_holds"] for e in events if e["type"] == "idle"], [1, 1, 0])
 
     # RFC §4.3-17 — 租约期限长于 idle-timeout 时仍须等到期，随后合成一次 runtime_update 并最终正常退出。

@@ -25,6 +25,7 @@
 3.1-20	* `--idle-timeout <SEC>`：常驻模式闲置自动退出秒数（默认 `300`；`0` 表示永不因闲置退出）。仅在本轮结束、`new/` 为空且**无未到期 `hold` 租约**时开始计时。	空队列按 CLI 到期，活跃租约在该期限后仍阻止退出	!test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides !test_asub_async_preserves_the_parent_until_the_matching_completion_mail !test_zero_idle_timeout_remains_live_with_no_pending_hold
 3.1-21	* `--inbox-debounce-ms <MS>`：常驻模式唤醒后的批量合并去抖窗口毫秒数（默认 `100`；`0` 表示立即消费）。	实际 --inbox-debounce-ms 窗口合并三次投递，按文件名形成同一批	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
 3.1-22	* `--notify <MAILDIR>`：进程退出前（覆盖正常退出、`1`、`75`、`124`、`130`、`143`）原子向 `<MAILDIR>` 投递退出状态与本轮最终输出摘要（可配合 `--notify-id <ID>` 写入 `Anix-In-Reply-To` 头以释放调用方 `hold` 租约）。	启动、门禁、超时和信号的通知统一经真实 Maildir，核对 CLI 的关联 ID	!test_notify_for_success_runtime_failure_gate_and_timeout !test_interrupt_and_terminate_notify_and_release_writer_lock
+3.1-23	（默认 `300`；	真实 idle 事件报告默认 300 秒、无租约和无 Provider 调用	!test_unconfigured_inbox_idle_timeout_reports_the_default
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	无 `---` 块时全文作为	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -74,36 +75,47 @@
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-04	| **`ANIX_ERR`** | W | 指向匿名 `pipe()` 写端，主进程中转至外部 `fd 2`。 |	匿名错误管道向父进程实际递交原始诊断	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-05	| **`ANIX_CTL`** | W | 指向匿名 `pipe()` 写端，供子进程写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB，见 §6.2）。 |	三种模式均提供控制管道	!test_shell_channels_and_turn_result_for_all_output_modes
-4.3-01	不存在时以权限 `0700` 自动创建	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
-4.3-02	每行 `Key: Value`	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
-4.3-03	发送方创建私有临时回复目录	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order
-4.3-04	收到回复后将正文原样写入自身	按独立消息 ID 倒序回复，逐一核对正文、状态、清理	!test_waiters_receive_independent_replies_in_reverse_order
+4.3-01	1. **目录结构**：`<MAILDIR>/{tmp,new,cur,done}`（不存在时以权限 `0700` 自动创建）。	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
+4.3-02	* 若消息顶部包含 `Anix-*:` 头行（每行 `Key: Value`，以首个空行 `\n\n` 与正文分隔），内核解析以下标准头：	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
+4.3-03	1. 发送方创建私有临时回复目录 `<reply_dir>`（权限 `0700`），在消息头写入 `Anix-Reply-To: <reply_dir>` 后原子投递至目标 `<MAILDIR>/new/`；	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order
+4.3-04	3. 发送方事件驱动等待 `<reply_dir>/new/`（含 rescan 兜底），收到回复后将正文原样写入自身 `stdout`，清理 `<reply_dir>` 并以对端 `Anix-Exit-Code` 退出（超时以退出码 `124` 退出）。	按独立消息 ID 倒序回复，逐一核对正文、状态、清理	!test_waiters_receive_independent_replies_in_reverse_order #94
 4.3-05	超时以退出码 `124` 退出	收件端离线时等待期限生效，等待目录清理	!test_wait_timeout_cleans_reply_directory_and_preserves_request
 4.3-06	多条按序分段	初始位置参数先推理并提交，下一轮按 ASCII 序收完整批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
-4.3-07	整个文件内容直接视作纯文本正文	缺省 ID 回退文件名，保留纯文本里的类头部行	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
-4.3-08	本轮 `fd 1` 交付内容及退出码	每个同步收件人均收到完整的本轮交付与关联 ID	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-07	* 若消息首行不以 `Anix-` 头开头，整个文件内容直接视作纯文本正文，`message_id` 取文件名。	缺省 ID 回退文件名，保留纯文本里的类头部行	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-08	2. 目标常驻 Agent 完成包含该消息的推理循环后，将本轮 `fd 1` 交付内容及退出码原子投递至 `<reply_dir>/new/`（携带 `Anix-In-Reply-To` 与 `Anix-Exit-Code`）；	每个同步收件人均收到完整的本轮交付与关联 ID	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-09	执行推理并提交 WAL	Provider 响应前 WAL 中已经有输入且文件仍在 cur，done 与回复为空	!test_claimed_message_stays_in_cur_until_inference_commits #69
-4.3-10	已存在于当前 WAL 活跃分支	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch
-4.3-11	先按 ASCII 序扫描	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
+4.3-10	* 若某消息的 `message_id` 已存在于当前 WAL 活跃分支（已提交落盘），直接原子移入 `done/`（不重复执行）；	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch
+4.3-11	2. **启动崩溃去重（`cur/` 恢复）**：进入主循环前，先按 ASCII 序扫描 `cur/`：	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
 4.3-12	先将其作为首轮推理执行并提交 WAL	先处理位置参数并落盘回复，再处理预置的收件批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-13	退出前（无论	信号退出后有且仅有一份带正确状态及关联标识的通知	!test_interrupt_and_terminate_notify_and_release_writer_lock
 4.3-14	指定 `--notify <MAILDIR>` 时	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
 4.3-15	本轮最终回复/错误摘要	外部收件人能读取非零退出的错误摘要	!test_notify_for_success_runtime_failure_gate_and_timeout #72
-4.3-16	自动释放租约	相关回复和无关回复按 ID 匹配，释放后才允许空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
-4.3-17	若租约到达 `deadline` 仍未释放	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
-4.3-20	每次事件唤醒后全量 rescan	在替换的 new 目录中一次发现两个预置文件并按序推理	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
+4.3-16	* `Anix-In-Reply-To: <id>`：关联的租约/消息 ID（收到时自动释放匹配的 `hold` 租约）；	相关回复和无关回复按 ID 匹配，释放后才允许空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
+4.3-17	* 若租约到达 `deadline` 仍未释放，内核自动合成一条 `<runtime_update>Hold expired: ...</runtime_update>` 唤醒事件并触发新一轮推理（兜底外部进程/reaper 被 `kill -9`）；	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
+4.3-20	3. **事件监听 + 兜底 rescan**：使用 `inotify`（Linux）/ `kqueue`（macOS/BSD）监听 `new/`；同时由于容器 overlayfs / bind mount 存在丢事件与 `IN_Q_OVERFLOW` 风险，**必须**在每次事件唤醒后全量 rescan `new/`，并保留低频安全扫描超时（默认 `60s`，无活跃事件时仍极低功耗）。	在替换的 new 目录中一次发现两个预置文件并按序推理	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-21	默认 `60s`	安静的替换队列无需下一封新邮件也能在安全扫描期限内恢复消费	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-22	投递所有 `Anix-Reply-To` 响应	在真实 SIGKILL 两侧核验已完成请求的独立应答与去重	!test_killed_receiver_reopens_same_history_and_delivers_next_message
-4.3-23	Anix-Control: <op>	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input
-4.3-26	合并突发到达的并发消息	已空闲收件者在去抖窗口收三封不同到达时序的信，核验准确批次与 ASCII 顺序	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
-4.3-27	收到带 `Anix-In-Reply-To: <id>`	真实 msh 回信所关联的租约只唤醒一轮	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
+4.3-23	* `Anix-Control: <op>`：内核控制指令（支持 `compact`，等价于 `SIGUSR1`）；	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input #95
+4.3-26	4. **去抖与批量取空（防事件风暴）**：检测到 `new/` 非空后，等待 `--inbox-debounce-ms`（默认 `100ms`）合并突发到达的并发消息，随后将当前 `new/` 中**全部**文件按 ASCII 序原子移至 `cur/`，合并为单条 `role: "user"` 批次输入（单条消息纯文本或 `<input source="...">`，多条按序分段）触发**一轮**推理。	已空闲收件者在去抖窗口收三封不同到达时序的信，核验准确批次与 ASCII 顺序	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
+4.3-27	* 收到带 `Anix-In-Reply-To: <id>` 的消息时自动释放租约 `<id>`；	真实 msh 回信所关联的租约只唤醒一轮	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 4.3-28	清理 `<reply_dir>`	信号退出只清理本地回复目录，已发布的请求保持字节完整	!test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 4.3-29	本轮 `fd 1` 交付内容及退出码	真实收发双方逐字对照三种交付契约下的 stdout、同步应答及原始请求 ID	!test_wait_replies_contain_only_the_current_cycle_fd_one_delivery
-4.3-30	`Anix-From: <label>`	独立信件的发件人和关联字段映射到实际 IR 分段，显式与缺省 ID 都落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
-4.3-31	`Anix-Exit-Code: <i32>`	有符号整数的上下界准确进入各自文本分段，正文的同名头行原样保留	!test_received_envelope_fields_reach_the_corresponding_provider_segments
+4.3-30	* `Anix-From: <label>`：可选发送方标识；	独立信件的发件人和关联字段映射到实际 IR 分段，显式与缺省 ID 都落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
+4.3-31	* `Anix-Exit-Code: <i32>`：由 `reply-to` 响应或 `--notify` 携带的退出码。	有符号整数的上下界准确进入各自文本分段，正文的同名头行原样保留	!test_received_envelope_fields_reach_the_corresponding_provider_segments
 4.3-32	多条按序分段	批次中有图与无图的独立信件只合并成一条且按文件名排序，两条消息 ID 均落盘	!test_maildir_media_references_survive_the_batched_canonical_ir
 4.3-33	当前无任何未到期 `hold` 租约	子 Provider 被屏障暂停时父进程跨过空闲期限，收到匹配通知后仅释放一次	!test_asub_async_preserves_the_parent_until_the_matching_completion_mail
 4.3-34	本轮最终回复/错误摘要	真实子进程退出的关联 ID、发件人、退出码和正文逐项核对	!test_asub_async_preserves_the_parent_until_the_matching_completion_mail
+4.3-35	含 rescan 兜底	等待方在私有 new 目录被替换后发现真实应答并保留正文和退出状态	!test_waiter_rescans_replaced_reply_new_directory
+4.3-36	1. **初始输入共存**：若启动时同时提供了位置参数 / `fd 0` / `fd 4..=9` 非空输入，先将其作为首轮推理执行并提交 WAL，再进入 Maildir 循环。	位置参数、标准输入和两个额外描述符合并推理并提交，然后才处理 cur 与 new	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
+4.3-37	* 否则将其作为待处理消息进入首轮恢复批次。	两封未提交的 cur 消息按 ASCII 序合为一轮，new 独立运行	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
+4.3-38	已存在于当前 WAL 活跃分支	跨文件选叶的已提交祖先跳过恢复，排除在父链外的消息允许重新消费	!test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage
+4.3-39	* **`--idle-timeout <SEC>` 计时规则**：仅当本轮推理结束、`new/` 为空且**当前无任何未到期 `hold` 租约**时开始计时（有 `hold` 时绝不空闲退出）；若超时仍无新消息，优雅关闭 Provider、释放锁并以 `0` 退出（`0` 表示永不因闲置退出）。	空队列的期限到达后 Provider 收到 EOF、WAL 解锁，进程返回 0	!test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal !test_zero_idle_timeout_remains_live_with_no_pending_hold !test_explicit_and_correlated_releases_only_remove_the_matching_lease
+4.3-40	已存在于当前 WAL 活跃分支	checkpoint 前仍位于父链上的已提交消息不应重新执行或改写 WAL	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #96
+4.3-41	3. **可选头部信封（纯文本完全兼容）**：	纯文本和带头部消息同批输入，回退文件名并保留形似头部的正文	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-42	* `Anix-Message-Id: <id>`：全局唯一消息 ID（用于崩溃去重与 `hold` 匹配；省略时回退文件名）；	独立消息的显式 Message-Id 与文件名回退以输入顺序落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
+4.3-43	* `Anix-Reply-To: <maildir_path>`：同步应答目标目录（`anix send --wait` 使用）；	两个等待者各在 Anix-Reply-To 头声明独立且可投递的私有目录	!test_waiters_receive_independent_replies_in_reverse_order
+4.3-44	6. **`hold` 租约与 `--idle-timeout` 精确语义**：	两个租约分别按 ID 释放，持续活跃的租约阻止空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
+4.3-45	* 工具通过 `$ANIX_CTL` 发送 `{"op":"hold","id":"<id>","deadline_sec":<N>,"label":"..."}` 登记租约（可选 `{"op":"release","id":"<id>"}` 主动释放）；	从工具控制管道登记两个租约并主动释放其中一个，Trace 按 ID 核对	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -148,6 +160,8 @@
 5.2-28	不可变 Prefix	复用同一 WAL 打开三种叶子，每种只还原所选分支的历史和五项用量	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
 5.2-29	Append-Only 树状 JSONL	外部摘要失败是普通工具结果，真实历史仍可重放且无新增折叠节点	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary
 5.2-30	checkpoint` 作为分支上的压缩屏障	检查点之后首个合法 turn 可折叠，保留冻结前缀和旧文件字节	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint
+5.2-31	* 为在不引入细粒度锁的前提下支持真正的多进程并行分支探索，`anix fork <SRC_WAL> [--leaf <ID>] -o <DST_WAL>` 创建新 WAL 文件，首行写入 `branch_base` 节点：	真实 fork 写出指向选定父叶的 branch_base，子进程恢复保持父 WAL 字节	!test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage
+5.2-32	供崩溃重启去重	沿 checkpoint 的实际父链检查 message_ids，并要求恢复后原记录与文件保持不变	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #96
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -213,6 +227,7 @@
 8.2-11	`opaque` 状态透传	实际 Responses 的加密 reasoning 与响应头在 WAL 保存并按分支回放	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage
 8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.2-13	包含式 5 字段	手工和自动多层折叠的五项用量按已知离线响应相加	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
+8.2-14	两种模式、公共环境变量	常驻 Provider 以单个进程处理初始输入与下一批 Maildir，再观察标准输入 EOF	!test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal
 8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
