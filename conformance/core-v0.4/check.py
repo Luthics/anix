@@ -18,7 +18,7 @@ def main():
     args = parser.parse_args()
     app = args.application.resolve()
     spec = app / "docs/RFC.md"
-    version, requirements = index["read_requirements"](SUITE, checked_tables={}, spec_path=spec)
+    version, requirements = index["read_requirements"](SUITE, checked_tables={"3.3": "字段"}, spec_path=spec)
     cases = index["read_cases"](SUITE)
     edges, marked = index["reconcile"](cases, requirements)
     if edges != marked:

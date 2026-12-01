@@ -1,0 +1,195 @@
+"""Frontmatter, configuration and field boundaries through public CLI, Trace, IR and WAL."""
+from offline_app import OfflineApp
+
+
+class AgentConfig(OfflineApp):
+    # RFC §3.2-01 — 对 LF、CRLF 分别输入中文、内部空行和缩进，冻结 system 提示保留正文。
+    # RFC §3.2-02 — 仅移除首行 shebang；正文中的 #! 和 --- 作为文字保留，首尾空行被裁掉。
+    # RFC §3.2-03 — x-* 扩展的嵌套值不进入提示词，缺失 frontmatter 时全文仍可用作提示词。
+    def test_prompt_boundary_and_line_endings_reach_the_provider(self):
+        self.mask_contract_hook()
+        body = "  保留缩进\n\n#!inside\n---\nend"
+        for eol in ("\n", "\r\n"):
+            for prefix in ("", "#!/usr/bin/env anix\n", "---\nx-case: {nested: [1, 2]}\n---\n",
+                           "#!/usr/bin/env anix\n---\nx-extra: ok\n---\n"):
+                with self.subTest(eol=eol, prefix=prefix):
+                    raw = (prefix + "\n" + body + "\n\n").replace("\n", eol).encode()
+                    self.agent.write_bytes(raw)
+                    self.success()
+                    ir = self.records(self.calls)[0]["ir"]
+                    # RFC-ASSERT §3.2-01, §3.2-02, §3.2-03
+                    self.assertEqual([r["text"] for r in ir if r.get("role") == "system"], [body])
+
+    # RFC §3.2-04 — 无效 UTF-8、未闭合分隔、错误 YAML 与未定义字段分别导致静态失败。
+    # RFC §3.4-01 — 解析失败发生在首次 WAL 写入与 Provider 调度之前，诊断写入 stderr。
+    def test_malformed_agent_stops_before_creating_wal_or_dispatching(self):
+        for raw in (b"\xff", b"---\nname: foo", b"---\nname: [\n---\ntext", b"---\nxcase: 1\n---\ntext"):
+            with self.subTest(raw=raw):
+                self.agent.write_bytes(raw)
+                r = self.invoke("-c", self.wal)
+                # RFC-ASSERT §3.2-04, §3.4-01
+                self.assertEqual((r.returncode, bool(r.stderr), self.wal.exists(), self.calls.exists()),
+                                 (2, True, False, False))
+
+    # RFC §3.3-01 — Trace 使用文件 stem 作缺省名称，显式名称允许点、下划线和连字符，拒绝空格。
+    def test_agent_name_is_visible_in_trace(self):
+        for fields, name in [({}, "sample"), ({"name": "Az.0_9-x"}, "Az.0_9-x")]:
+            self.script(fields)
+            self.success()
+            # RFC-ASSERT §3.3-01
+            self.assertEqual({r["agent"] for r in self.records(self.trace)}, {name})
+        self.script({"name": "not valid"})
+        # RFC-ASSERT §3.3-01
+        self.assertEqual(self.invoke().returncode, 2)
+
+    # RFC §3.3-02 — provider 必须能从配置解析，按实际启动的可执行文件区分两个离线后端。
+    # RFC §3.3-03 — model 不得为空，观察 Provider 实际收到的 ANIX_MODEL。
+    # RFC §3.4-02 — 配置、frontmatter、环境和 CLI 四层逐层覆盖，各层保留时选择最高者。
+    def test_provider_and_model_precedence_through_driver(self):
+        for fm, env, cli, expected in [
+            ({}, {}, [], ("first", "config-model")),
+            ({"provider": "second", "model": "script"}, {}, [], ("second", "script")),
+            ({"provider": "second", "model": "script"}, {"ANIX_PROVIDER": "first", "ANIX_MODEL": "env"},
+             [], ("first", "env")),
+            ({"provider": "second", "model": "script"}, {"ANIX_PROVIDER": "first", "ANIX_MODEL": "env"},
+             ["--provider", "second", "--model", "cli"], ("second", "cli")),
+        ]:
+            with self.subTest(expected=expected):
+                self.script(fm)
+                self.env.update(env)
+                self.success(*cli)
+                call, = self.records(self.calls)
+                # RFC-ASSERT §3.3-02, §3.3-03, §3.4-02
+                self.assertEqual((call["provider_bin"], call["model"]), expected)
+        self.env.pop("ANIX_MODEL")
+        self.env.pop("ANIX_PROVIDER")
+        self.script({"provider": "unconfigured"})
+        # RFC-ASSERT §3.3-02
+        self.assertEqual(self.invoke().returncode, 2)
+        self.script({"model": ""})
+        # RFC-ASSERT §3.3-03
+        self.assertEqual(self.invoke().returncode, 2)
+
+    # RFC §3.3-04 — shell=none 清空 tools，启用 shell 时只公布一个工具。
+    # RFC §3.3-05 — 默认工具名 shell，自定义名保留字母、下划线、连字符与数字；非法名称启动失败。
+    # RFC §8.1-01 — 对照实际请求的首行，核实协议版本、header 类型、工具和 cwd。
+    def test_shell_capability_changes_canonical_header(self):
+        for fields, names in [({"shell": "none"}, []), ({"shell": "/bin/sh"}, ["shell"]),
+                              ({"shell": "/bin/sh", "tool_name": "shell_test-2"}, ["shell_test-2"])]:
+            self.script(fields)
+            self.success()
+            header = self.header()
+            # RFC-ASSERT §3.3-04, §3.3-05, §8.1-01
+            self.assertEqual((header["type"], header["ir_version"], header["meta"]["cwd"],
+                              [t["name"] for t in header["tools"]]), ("header", 1, str(self.root), names))
+        self.script({"tool_name": "dot.forbidden"})
+        # RFC-ASSERT §3.3-05
+        self.assertEqual(self.invoke().returncode, 2)
+
+    # RFC §3.3-06 — 在真实管道上读取三种模式的 stdout，并检查错误枚举会在启动时拒绝。
+    # RFC §3.3-11 — auto 输出 usage；explicit 与 -q 必须抑制 usage；拒绝未知 stderr 值。
+    def test_output_and_stderr_enums_control_observable_streams(self):
+        for mode, want in [("reply", b"answer"), ("explicit", b""), ("none", b"")]:
+            self.script({"shell": "/bin/sh", "output": mode})
+            r = self.success()
+            # RFC-ASSERT §3.3-06
+            self.assertEqual((r.stdout, self.header()["meta"]["output_mode"]), (want, mode))
+        for mode, cli, want in [("auto", [], True), ("explicit", [], False), ("auto", ["-q"], False)]:
+            self.script({"stderr": mode})
+            r = self.success(*cli)
+            # RFC-ASSERT §3.3-11
+            self.assertEqual(b"[usage]" in r.stderr, want)
+        self.script({"output": "other"})
+        # RFC-ASSERT §3.3-06
+        self.assertEqual(self.invoke().returncode, 2)
+        self.script({"stderr": "other"})
+        # RFC-ASSERT §3.3-11
+        self.assertEqual(self.invoke().returncode, 2)
+
+    # RFC §3.3-07 — 轮数默认 20，值 1 传入 turn_budget；零、负数、uint32 溢出均失败。
+    def test_turn_budget_bounds(self):
+        for fields, want in [({}, 20), ({"max_turns": 1}, 1)]:
+            self.script(fields)
+            self.success()
+            # RFC-ASSERT §3.3-07
+            self.assertEqual(self.header()["meta"]["turn_budget"], want)
+        for value in (0, -1, 2**32):
+            self.script({"max_turns": value})
+            # RFC-ASSERT §3.3-07
+            self.assertEqual(self.invoke().returncode, 2)
+
+    # RFC §3.3-08 — 在 1023/1024 处检查上下文最小值；禁用压缩时过大的实际输入直接熔断。
+    # RFC §5.1-01 — 硬上限检查先于 Provider 推理；UTF-8 字节数高但字符数低的输入同样触发 124。
+    def test_context_minimum_and_hard_limit_before_dispatch(self):
+        self.script({"max_tokens": 1023})
+        # RFC-ASSERT §3.3-08
+        self.assertEqual(self.invoke().returncode, 2)
+        self.script({"max_tokens": 1024})
+        self.success("--no-compact")
+        r = self.invoke("--no-compact", args=("字" * 1200,))
+        # RFC-ASSERT §3.3-08, §5.1-01
+        self.assertEqual((r.returncode, self.calls.exists(), r.stdout), (124, False, b""))
+
+    # RFC §3.3-09 — 省略或 0 时 IR 不含键；1 与上限减一逐字透传，等于或超出 max_tokens 时拒绝。
+    def test_output_token_limit_omission_and_boundaries(self):
+        for value in (None, 0, 1, 1023, 1024, 1025):
+            with self.subTest(value=value):
+                fields = {"max_tokens": 1024}
+                if value is not None:
+                    fields["max_output_tokens"] = value
+                self.script(fields)
+                r = self.invoke()
+                if value is not None and value >= 1024:
+                    # RFC-ASSERT §3.3-09
+                    self.assertEqual((r.returncode, self.calls.exists()), (2, False))
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    header = self.header()
+                    # RFC-ASSERT §3.3-09
+                    self.assertEqual(("max_output_tokens" in header, header.get("max_output_tokens")),
+                                     (bool(value), value or None))
+
+    # RFC §3.3-10 — 在相同输入下对照比例、绝对阈值、0、达到上限、超过上限和 --no-compact。
+    # RFC §5.1-02 — 启用压缩时多一次 tools=[] 的摘要调用，推理恢复后重新公布 shell 工具。
+    def test_compaction_threshold_controls_distinct_provider_calls(self):
+        self.mask_contract_hook()
+        for value, cli, expected in [(0.25, [], [[], ["shell"]]), (256, [], [[], ["shell"]]),
+                                     (512, [], [["shell"]]), (0, [], [["shell"]]),
+                                     (1024, [], [["shell"]]), (1025, [], [["shell"]]),
+                                     (256, ["--no-compact"], [["shell"]])]:
+            with self.subTest(value=value, cli=cli):
+                self.script({"max_tokens": 1024, "shell": "/bin/sh", "compact_threshold": value})
+                self.success(*cli, args=("x" * 950,))
+                tools = [[t["name"] for t in call["ir"][0]["tools"]] for call in self.records(self.calls)]
+                # RFC-ASSERT §3.3-10, §5.1-02
+                self.assertEqual(tools, expected)
+
+    # RFC §3.3-12 — 脚本位于子目录时，相对 context 在 cwd 下产生可重放的 WAL。
+    # RFC §3.4-03 — 环境空串与 CLI 空串分别压过脚本的 context，已有 WAL 字节保持不变。
+    def test_relative_context_and_explicit_stateless_overrides(self):
+        self.script({"context": self.wal.name})
+        self.success(args=("persisted",))
+        before = self.wal.read_bytes()
+        # RFC-ASSERT §3.3-12
+        self.assertEqual(([r["text"] for r in self.records(self.wal) if r.get("role") == "user"],
+                          (self.agent.parent / self.wal.name).exists()), (["persisted"], False))
+        for cli, env in [([], ""), (["-c", ""], str(self.wal))]:
+            self.env["ANIX_CONTEXT"] = env
+            self.success(*cli, args=("memory-only",))
+            ir = self.records(self.calls)[0]["ir"]
+            # RFC-ASSERT §3.4-03
+            self.assertEqual((self.wal.read_bytes(), [r["text"] for r in ir if r.get("role") == "user"]),
+                             (before, ["memory-only"]))
+
+    # RFC §3.3-13 — Provider 请求保留未覆盖的键、数组、对象、布尔值、null 和普通字符串。
+    # RFC §3.4-04 — 同名对象被高优先级整体替换，CLI、脚本和配置文件的独立键共存。
+    # RFC §3.1-01 — --param 可重复，先尝试 JSON 字面量；非法 JSON 字面量按原字符串传递。
+    def test_params_shallow_merge_with_typed_cli_values(self):
+        self.configure(extra='[providers.first.params]\nfrom_config=42\nobj={old=1}\nui={old=2}')
+        self.script({"params": {"obj": {"script": 7}, "ui": {"script": 8}, "list": [1, "two"]}})
+        self.success("--param", 'obj={"cli":3}', "--param", "enable=false", "--param", "empty=null",
+                     "--param", "label=plain text")
+        # RFC-ASSERT §3.3-13, §3.4-04, §3.1-01
+        self.assertEqual(self.header()["params"], {"from_config": 42, "obj": {"cli": 3}, "ui": {"script": 8},
+                                                   "list": [1, "two"], "enable": False, "empty": None,
+                                                   "label": "plain text"})
