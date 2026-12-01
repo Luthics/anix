@@ -57,3 +57,11 @@ jobs:
       - name: Verify current RFC links and run every linked assertion
         if: ${{ !cancelled() }}
         run: python3 -B harness/conformance/core-v0.4/check.py application
+      - name: Observe Maildir and WAL sync order on Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes strace
+          fi
+          python3 -B harness/conformance/core-v0.4/check.py application --linux-syscalls

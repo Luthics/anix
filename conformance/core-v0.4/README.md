@@ -12,7 +12,13 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 §3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码五张表以每一行的完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
 
-Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。该观察点只验证可见顺序；验证掉电持久性需要独立的故障注入。
+Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。Linux 的附加用例用 `strace` 直接观察同一批次的暂存文件同步、关闭、改名和 WAL 两次同步。运行命令如下。
+
+```sh
+python3 -B conformance/core-v0.4/check.py /path/to/anix --linux-syscalls
+```
+
+两个环境都校验 [Linux 条款清单](linux/tests/rfc-requirements.tsv) 和测试之间的链接，系统调用用例只在 Linux 上执行。
 
 查看各小节还有哪些原文行需要核对：
 

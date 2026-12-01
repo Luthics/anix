@@ -1,0 +1,3 @@
+4.3-18	执行 `fsync`（`sync_data()`）关闭文件后	Linux 系统调用记录证明暂存文件写入后同步、关闭再发布	!test_send_syncs_and_closes_the_staged_file_before_publication
+4.3-19	执行推理并提交 WAL	Linux 核对入队认领、两次 WAL 同步与最终归档的顺序	!test_inbox_orders_both_wal_syncs_before_archiving #69
+5.2-14	每轮或每批 Maildir 消息写入后执行	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
