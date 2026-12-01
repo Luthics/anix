@@ -13,8 +13,11 @@ SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
 CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量", "5.3": "信号", "5.4": "退出码"}
-CLOSED_BULLETS = {"2": None, "3.1": "核心 CLI 选项（优先级最高）：", "3.2": None,
-                  "3.4": None, "5.1": None, "6.1": None, "6.2": None, "8.1": None, "8.2": None, "8.4": None}
+CORE_BULLETS = {
+    "2": None, "3.1": "核心 CLI 选项（优先级最高）：", "3.2": None, "3.4": None, "4.3": None,
+    "5.1": None, "5.2": None, "6.1": None, "6.2": None, "7.2": None, "8.1": None, "8.2": None, "8.4": None,
+}
+RUNTIME_BULLETS = dict.fromkeys(("R3", "R4", "R5", "R6", "R7", "R8"))
 MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 
 
@@ -43,9 +46,7 @@ def main():
     for root, tables in [(SUITE, CLOSED_TABLES), (SUITE / "linux", {}), (SUITE / "linux-static", {})]:
         version, catalog = index["read_requirements"](
             root, checked_tables=tables, spec_path=spec, runtime_path=runtime,
-            checked_bullets=CLOSED_BULLETS if root == SUITE else {},
-            runtime_tables={"R2": "组件"} if root == SUITE else {},
-            runtime_bullets={"R5": None} if root == SUITE else {})
+            runtime_tables={"R2": "组件"} if root == SUITE else {})
         registered = index["read_cases"](root)
         linked, strict = index["reconcile"](registered, catalog)
         if linked != strict:
@@ -61,9 +62,11 @@ def main():
             all_requirements[req.id] = req
         if root == suite:
             requirements, cases, edges = catalog, registered, linked
-    rfc_lines = spec.read_bytes().decode("utf-8").split("\n")
-    index["check_bullets"](rfc_lines, index["document_sections"](rfc_lines, index["RFC"]),
-                          all_requirements, {"4.3": None, "5.2": None, "7.2": None}, index["RFC"])
+    for path, document, prefix, groups in ((spec, index["RFC"], "", CORE_BULLETS),
+                                           (runtime, index["RUNTIME"], "R", RUNTIME_BULLETS)):
+        lines = path.read_bytes().decode("utf-8").split("\n")
+        sections = index["document_sections"](lines, document, prefix)
+        index["check_bullets"](lines, sections, all_requirements, groups, document)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip()
     print(f"Testing {revision} · {version} · {len(cases)} cases · {edges} assertion-linked pairs", flush=True)
     for req in requirements.values():

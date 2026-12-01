@@ -460,6 +460,7 @@ for line in sys.stdin:
     # RFC §6.2-08 — 超长 Unicode 工具命令仍登记一个可匹配租约，后续回信释放同一个 ID。
     # RFC §4.3-27 — 完成信按 Anix-In-Reply-To 精确关联并只触发一次后续推理。
     # RFC §R3-07 — 实际 msh 以 timeout_sec=0 交接后台，验证长命令尾部真正执行、真实退出文件及完整日志。
+    # RFC §R3-09 — 实际后台 reaper 通过同一 Maildir 完成请求，回信关联已登记的租约并让父 Agent 续跑。
     def test_msh_background_reaper_finishes_long_command_and_wakes_parent_once(self):
         msh = Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "msh"
         self.script({"shell": shlex.quote(str(msh))})
@@ -503,7 +504,7 @@ raise SystemExit(23)
         headers, body = notification(completion)
         calls = self.records(self.calls)
         messages = [row["text"] for row in calls[-1]["ir"] if row.get("role") == "user"]
-        # RFC-ASSERT §4.3-27
+        # RFC-ASSERT §4.3-27, §R3-09
         self.assertEqual((headers.get("Anix-In-Reply-To"), len(calls),
                           sum("complete long command" in text for text in messages)), (job_id, 3, 1))
         log = jobs / f"{job_id}.log"

@@ -119,6 +119,7 @@ esac
     # RFC §R2-04 — 三个异名软链均指向同一个真实 Provider 二进制。
     # RFC §R2-05 — aview、aclr、aplan 位于 Core 注入的私有工具目录。
     # RFC §R2-06 — 20-skills 和 30-tips 的安装链接解析为可执行、不可由 group/world 写入的独立钩子。
+    # RFC §R8-01 — 两个安装入口都从私有 HOME 启动实际二进制，且安装默认 skills/tips 钩子。
     def test_source_and_release_installers_publish_the_fhs_layout(self):
         expected_version = subprocess.check_output([os.environ["ANIX_RFC_BINARY"], "--version"], timeout=8)
         for entry in (self.source_install, self.release_install):
@@ -131,7 +132,7 @@ esac
                 env = self.environment(home)
                 self.install(entry, home, env)
                 version = self.anix(home, env, "--version")
-                # RFC-ASSERT §3.1-05, §R2-01
+                # RFC-ASSERT §3.1-05, §R2-01, §R8-01
                 self.assertEqual((version.returncode, version.stdout, os.access(prefix / "bin/anix", os.X_OK),
                                   {path.name for path in existing.parent.iterdir()}, existing.read_bytes()),
                                  (0, expected_version, True, {"anix", "retained"}, b"existing"))
@@ -147,7 +148,7 @@ esac
                 # RFC-ASSERT §R2-05
                 self.assertTrue(all(os.access(private / "tools" / name, os.X_OK) for name in PORTABLE_TOOLS))
                 directory = home / ".config/anix/hooks/pre-context.d"
-                # RFC-ASSERT §R2-06
+                # RFC-ASSERT §R2-06, §R8-01
                 self.assertEqual([mode(directory / name) & 0o722 for name in ("20-skills", "30-tips")], [0o700] * 2)
 
     # RFC §3.1-05 — 两种入口安装后都先执行实际 anix --version，验证本地可调用。

@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 import shlex
 import stat
+import subprocess
 import sys
+import time
 
 from offline_app import OfflineApp
 
@@ -165,6 +167,56 @@ time.sleep(10)
                 # RFC-ASSERT §R3-06
                 self.assertEqual(("timed out after 1s" in row["text"], "worker ready" in row["text"], marker.read_text()),
                                  (True, True, "SIGTERM"))
+
+    # RFC §R3-10 — 只设置 MSH_TIMEOUT_SEC=0，默认 false 使工作进程交接后台并能在放行后完成。
+    # RFC §R3-11 — 直接读真实 msh 写进匿名管道的 hold 帧，核对期限、命令标签及与后台退出文件相同的 ID。
+    # RFC §6.2-14 — ANIX_CTL 只收到一行有效 UTF-8 JSON，标准 hold 契约可由独立消费者解码。
+    def test_default_background_mode_writes_one_hold_frame_to_the_control_pipe(self):
+        msh = Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "msh"
+        jobs = self.root / "background"
+        gate = self.root / "release-worker"
+        ready = self.root / "worker-ready"
+        worker = self.root / "background.py"
+        worker.write_text("""from pathlib import Path
+import time
+Path("worker-ready").touch()
+deadline = time.monotonic() + 8
+while not Path("release-worker").exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(99)
+    time.sleep(0.01)
+print("finished after hand-off")
+raise SystemExit(13)
+""")
+        command = shlex.join([sys.executable, worker.name]) + " # 后台"
+        read, write = os.pipe()
+        with os.fdopen(read, "rb"), os.fdopen(write, "wb"):
+            env = {**self.env, "ANIX_CTL": f"/dev/fd/{write}", "MSH_JOBS_DIR": str(jobs),
+                   "MSH_TIMEOUT_SEC": "0", "MSH_HOLD_DEADLINE_SEC": "24"}
+            try:
+                child = subprocess.run([msh, "-c", command], env=env, cwd=self.root, pass_fds=(write,),
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+                os.set_blocking(read, False)
+                wire = os.read(read, 4096)
+                frame, = [json.loads(line) for line in wire.splitlines()]
+                exit_file = jobs / f'{frame["id"]}.exit'
+                log_file = jobs / f'{frame["id"]}.log'
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                before = (ready.exists(), exit_file.exists())
+            finally:
+                gate.touch()
+        deadline = time.monotonic() + 5
+        while not exit_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # RFC-ASSERT §R3-10
+        self.assertEqual((child.returncode, before, exit_file.read_text().strip(), log_file.read_bytes()),
+                         (0, (True, False), "13", b"finished after hand-off\n"))
+        # RFC-ASSERT §R3-11, §6.2-14
+        self.assertEqual((wire.count(b"\n"), wire.endswith(b"\n"), frame["op"], frame["deadline_sec"], frame["label"],
+                          frame["id"].encode() in child.stdout),
+                         (1, True, "hold", 24, command, True))
 
     # RFC §6.1-02 — msh 强杀抗 SIGTERM 的真实工具后仍按协议向模型返回 124 并标记工具错误。
     # RFC §R3-08 — worker 先报告 SIGTERM 但继续占据一个真实 flock。等待期间结束后，锁释放且 worker 未自然运行到末尾。
