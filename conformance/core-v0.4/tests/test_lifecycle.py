@@ -375,3 +375,59 @@ for line in sys.stdin:
         self.assertEqual((len(calls), len(sent), [r["message_ids"] for r in users], body_order,
                           sorted(p.name for p in (self.inbox / "done").iterdir())),
                          (1, 1, [["A", "B", "Z"]], expected, ["A-next-arrival", "b-final-arrival", "z-first-arrival"]))
+
+    # RFC §6.2-08 — 超长 Unicode 工具命令仍登记一个可匹配租约，后续回信释放同一个 ID。
+    # RFC §4.3-27 — 完成信按 Anix-In-Reply-To 精确关联并只触发一次后续推理。
+    # RFC §R3-07 — 实际 msh 以 timeout_sec=0 交接后台，验证长命令尾部真正执行、真实退出文件及完整日志。
+    def test_msh_background_reaper_finishes_long_command_and_wakes_parent_once(self):
+        msh = Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "msh"
+        self.script({"shell": shlex.quote(str(msh))})
+        jobs = self.root / "private-jobs"
+        self.env["MSH_JOBS_DIR"] = str(jobs)
+        self.env["MSH_HOLD_DEADLINE_SEC"] = "20"
+        worker = self.root / "worker.py"
+        worker.write_text("""from pathlib import Path
+import time
+
+Path("worker-ready").touch()
+deadline = time.monotonic() + 12
+while not Path("worker-go").exists() and time.monotonic() < deadline:
+    time.sleep(0.025)
+print("complete long command", flush=True)
+raise SystemExit(23)
+""")
+        long_command = "# " + "命" * 12000 + "\n" + shlex.join([sys.executable, str(worker)])
+        tool = {"type": "tool_call", "id": "long-msh", "name": "shell",
+                "arguments": {"cmd": long_command, "timeout_sec": 0, "kill_on_timeout": False}}
+        frames = [[tool, {"type": "done", "finish_reason": "tool_calls"}]]
+        frames.extend([[{"type": "text_delta", "text": reply}, {"type": "done", "finish_reason": "stop"}]
+                       for reply in ("handed off", "completion processed")])
+        (self.root / "responses.json").write_text(json.dumps(frames))
+        go = self.root / "worker-go"
+        try:
+            self.start_inbox(idle=2)
+            self.until("the long command reached its suffix", (self.root / "worker-ready").is_file)
+            initial, = [e for e in self.events() if e["type"] == "hold_started"]
+            self.assertEqual(list((self.inbox / "done").iterdir()), [])
+        finally:
+            go.touch()
+        self.wait_for_idle(2)
+        self.assertEqual(self.child.wait(timeout=6), 0, self.stderr.read_bytes())
+        job_id = initial["id"]
+        released = [e["id"] for e in self.events() if e["type"] == "hold_released"]
+        # RFC-ASSERT §6.2-08
+        self.assertEqual((released, [e["active_holds"] for e in self.events() if e["type"] == "idle"]),
+                         ([job_id], [1, 0]))
+        completion, = (self.inbox / "done").iterdir()
+        headers, body = notification(completion)
+        calls = self.records(self.calls)
+        messages = [row["text"] for row in calls[-1]["ir"] if row.get("role") == "user"]
+        # RFC-ASSERT §4.3-27
+        self.assertEqual((headers.get("Anix-In-Reply-To"), len(calls),
+                          sum("complete long command" in text for text in messages)), (job_id, 3, 1))
+        log = jobs / f"{job_id}.log"
+        status = jobs / f"{job_id}.exit"
+        # RFC-ASSERT §R3-07
+        self.assertEqual((headers.get("Anix-From"), headers.get("Anix-Exit-Code"), str(log).encode() in body,
+                          status.read_text().strip(), log.read_text()),
+                         ("msh", "23", True, "23", "complete long command\n"))

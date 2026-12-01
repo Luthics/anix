@@ -43,3 +43,5 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 编号 `R<章节>-<条目>` 指向应用提交中的 `docs/RUNTIME.md`。参考发行包用例仍须有 Core RFC 的可执行断言，同时把发行包的具体预期连到 Runtime 原文。CI 对 Runtime §2 的 FHS 表也逐行核对。新增数据行需要断言，已有原文锚点变更需要复核。源码安装在私有 HOME 中执行真实 `scripts/install-local.sh`，Cargo 使用已缓存依赖。发布安装执行真实 `install.sh`，下载命令只返回由同一应用提交的二进制生成的本地归档和校验文件。两个入口都验证公开命令、私有组件、Provider 链接和前置钩子。已安装的包装器运行本地工具，系统提示通过离线 Provider 检查。
 
 安装模板、自检连通性与异常运行目录的跟踪记录分别见 [#7](https://github.com/Luthics/anix/issues/7)、[#31](https://github.com/Luthics/anix/issues/31) 和 [#81](https://github.com/Luthics/anix/issues/81)。
+
+参考 `msh` 用例在实际 Shell 后代和下一份 Canonical IR 中核对非交互环境、独立进程组、ANSI 与 CR 清洗、二进制抑制和输出折叠的等值与超限边界。另以真实信号和文件锁核对超时清理，以一条超过 36 KB 的本地命令验证实际 reaper 的退出记录、Maildir 回信和租约释放。参考 `anix-approve` 用例覆盖拒绝模式、外部裁决器及真实控制终端的放行、拒绝和编辑。跟踪记录见 [reaper 正文 #82](https://github.com/Luthics/anix/issues/82) 和 [控制字节抑制 #83](https://github.com/Luthics/anix/issues/83)。

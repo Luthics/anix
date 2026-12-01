@@ -81,6 +81,7 @@
 4.3-22	投递所有 `Anix-Reply-To` 响应	在真实 SIGKILL 两侧核验已完成请求的独立应答与去重	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 4.3-23	Anix-Control: <op>	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input
 4.3-26	合并突发到达的并发消息	已空闲收件者在去抖窗口收三封不同到达时序的信，核验准确批次与 ASCII 顺序	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
+4.3-27	收到带 `Anix-In-Reply-To: <id>`	真实 msh 回信所关联的租约只唤醒一轮	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -123,9 +124,10 @@
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching
-6.1-01	独立进程组	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes
-6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes
+6.1-01	独立进程组	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
+6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock
 6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
+6.1-04	捕获输出拼接	通过实际参考执行器或审批器出具模型可见的工具状态、捕获结果与摘要	!test_msh_session_environment_and_merged_output_reach_the_model !test_nul_output_is_preserved_only_in_a_private_binary_artifact !test_high_control_character_density_is_treated_as_binary_output !test_ansi_cleanup_keeps_only_the_latest_progress_frame !test_msh_folds_only_above_default_and_configured_output_limits !test_deny_allowlist_and_fail_on_deny_control_actual_execution
 6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -133,6 +135,7 @@
 6.2-05	校验 MIME 白名单后原样附加	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
 6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
 6.2-07	全量压缩帧	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
+6.2-08	收到对应 `Anix-In-Reply-To: <id>`	超过 36 KB 的实际命令登记租约，完成回信释放相同 ID	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
@@ -173,7 +176,18 @@ R2-03	| **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell
 R2-04	| **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过同目录 BusyBox 软链 `anix-provider-{openai-responses,openai-compat,anthropic}` 自动分流方言。 |	Provider 三种软链都解析到同一可执行文件	!test_source_and_release_installers_publish_the_fhs_layout
 R2-05	| **`aview`、`aclr`、`aplan`** | `~/.local/libexec/anix/tools/` | 模型侧显式工具（通过 `$ANIX_CTL` 与 `anix` 通信）；由 `anix` 运行时前置注入子进程 `$PATH`。 |	三种参考工具安装到私有工具目录	!test_source_and_release_installers_publish_the_fhs_layout
 R2-06	| **`20-skills`、`30-tips`** | `~/.config/anix/hooks/pre-context.d/` | 独立 `pre-context.d/` 可执行钩子脚本（与内置 `builtin-tips/` 一并安装），遵循 POSIX `StrictModes`。 |	两个默认前置钩子可执行且不可由组和其他用户写入	!test_source_and_release_installers_publish_the_fhs_layout
+R3-01	以 `setsid()` 独立会话/进程组	实际 Shell 后代把六项非交互变量和新的会话、进程组写回	!test_msh_session_environment_and_merged_output_reach_the_model
+R3-02	含 NUL 字节	首段 NUL 触发 0600 存档，模型只收到包含大小和 MIME 的摘要	!test_nul_output_is_preserved_only_in_a_private_binary_artifact
+R3-03	高比例不可打印控制字符	高密度且合法 UTF-8 的 C0 控制字节也应转存	!test_high_control_character_density_is_treated_as_binary_output #83
+R3-04	折叠为末帧	ANSI 标题和颜色清洗，CR 覆盖前帧，Unicode 保留	!test_ansi_cleanup_keeps_only_the_latest_progress_frame
+R3-05	超过 `MSH_MAX_LINES`	默认阈值和两种环境阈值的等值与 +1，核对首尾各 20 行和完整私有文件	!test_msh_folds_only_above_default_and_configured_output_limits
+R3-06	回退 `MSH_TIMEOUT_SEC`	显式工具超时和终止策略优先于相反回退值，实际 worker 收到 SIGTERM	!test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback
+R3-07	后台 reaper 进程	后台 msh 执行长命令尾部，实际日志、退出记录与完成信相符	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once #82
+R3-08	SIGTERM` 整个进程组	观察抗 TERM 子进程已处理 TERM、被强制结束并释放锁	!test_msh_kills_a_term_resistant_worker_and_releases_its_lock
 R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并向模型交付输出	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
+R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
+R4-03	ask` 先查白名单	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal
+R4-04	打开 `/dev/tty` 提供	裁决器退出 2 后用真终端按 y、n、e 验证原命令、拒绝及编辑后的命令	!test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 R7-01	0 字节文件或 `/dev/null`	空掩码、软链掩码及配置重装后保留，实际跳过两个独立钩子	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R8-01	初始配置模板	发布和源码安装分别在空配置目录生成实际可解析模板	!test_both_installers_supply_a_parseable_initial_config #7
 R8-02	检查内核环境、配置文件	自检验证真实管道环境和私有运行目录上的互斥锁，结束后无探测文件	!test_doctor_checks_valid_configuration_pipe_and_local_locking
