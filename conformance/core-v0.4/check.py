@@ -10,7 +10,7 @@ import sys
 SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
-CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量"}
+CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量", "5.3": "信号", "5.4": "退出码"}
 
 
 def main():

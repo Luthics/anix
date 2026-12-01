@@ -1,5 +1,6 @@
 2-01	前置（prepend）	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args
 3.1-01	值优先按 JSON 字面量解析	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
+3.1-02	省略秒数时无限等待	同一 WAL 锁的缺省、限时及释放后的等锁行为	!test_wal_lock_conflict_timeout_then_success
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	无 `---` 块时全文作为	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -45,8 +46,12 @@
 4.3-10	已存在于当前 WAL 活跃分支	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch
 4.3-11	先按 ASCII 序扫描	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
 4.3-12	先将其作为首轮推理执行并提交 WAL	先处理位置参数并落盘回复，再处理预置的收件批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-13	退出前（无论	信号退出后有且仅有一份带正确状态及关联标识的通知	!test_interrupt_and_terminate_notify_and_release_writer_lock
+4.3-14	指定 `--notify <MAILDIR>` 时	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
+4.3-15	本轮最终回复/错误摘要	外部收件人能读取非零退出的错误摘要	!test_notify_for_success_runtime_failure_gate_and_timeout #72
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
+5.1-03	全量压缩，写入	通过 SIGUSR1 触发的压缩在 WAL 留下 checkpoint	!test_usr1_compacts_before_next_inference
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -56,7 +61,19 @@
 5.2-07	未闭合 `tool_calls` 严格退出	显式恢复部分工具批次须拒绝，恢复闭合祖先后请求历史完整	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.2-08	`branch_base` 可达性	逐层检验祖先可达性与恢复后的重放	!test_fsck_follows_branch_base_references_beyond_the_immediate_parent
 5.2-09	旧线性格式/分节头	显式选取无效叶子时返回 2 并保留现有文件	!test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals
+5.2-10	本地文件系统与 `flock` 边界	持锁失败不写 WAL，释放后追加唯一的新输入	!test_wal_lock_conflict_timeout_then_success
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
+5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock
+5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
+5.3-04	| **`SIGSTOP` / `SIGCONT`** | 遵循内核默认行为。 |	观察停止状态和恢复后消费排队消息	!test_stopped_inbox_process_resumes_pending_delivery
+5.3-05	| **`SIGUSR1`** | 置位原子标志，下一轮 Provider 调用前触发全量压缩（另有等价 Maildir 控制消息 `Anix-Control: compact`）。 |	下一次普通推理前必须完成全量压缩	!test_usr1_compacts_before_next_inference
+5.3-06	| **`SIGUSR2`** | 将当前内存 Canonical IR JSONL 快照原子写入 `/tmp/anix_<pid>_<epoch_ms>.ctx.jsonl`（权限 `0600`），在 `fd 2` 打印路径。 |	快照由 stderr 宣布，校验实际文件权限、文件名和内容	!test_usr2_snapshot_is_private_parseable_and_announced_on_stderr
+5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
+5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	限时等锁约束及退出 124	!test_wal_lock_conflict_timeout_then_success
+5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock
+5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
+5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
+5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 6.1-01	独立进程组	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes
 6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes
 6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args

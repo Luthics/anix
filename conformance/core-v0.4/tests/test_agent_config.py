@@ -22,12 +22,13 @@ class AgentConfig(OfflineApp):
 
     # RFC §3.2-04 — 无效 UTF-8、未闭合分隔、错误 YAML 与未定义字段分别导致静态失败。
     # RFC §3.4-01 — 解析失败发生在首次 WAL 写入与 Provider 调度之前，诊断写入 stderr。
+    # RFC §5.4-06 — 语法和字段错误对外返回 EX_USAGE。
     def test_malformed_agent_stops_before_creating_wal_or_dispatching(self):
         for raw in (b"\xff", b"---\nname: foo", b"---\nname: [\n---\ntext", b"---\nxcase: 1\n---\ntext"):
             with self.subTest(raw=raw):
                 self.agent.write_bytes(raw)
                 r = self.invoke("-c", self.wal)
-                # RFC-ASSERT §3.2-04, §3.4-01
+                # RFC-ASSERT §3.2-04, §3.4-01, §5.4-06
                 self.assertEqual((r.returncode, bool(r.stderr), self.wal.exists(), self.calls.exists()),
                                  (2, True, False, False))
 
