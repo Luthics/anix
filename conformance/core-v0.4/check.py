@@ -13,7 +13,7 @@ SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
 CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量", "5.3": "信号", "5.4": "退出码"}
-CLOSED_BULLETS = {"3.1": "核心 CLI 选项（优先级最高）：", "6.2": None}
+CLOSED_BULLETS = {"3.1": "核心 CLI 选项（优先级最高）：", "3.4": None, "6.2": None}
 MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 
 

@@ -7,7 +7,7 @@ import sys
 
 keys = ("ANIX_OUT", "ANIX_ERR", "ANIX_CTL", "ANIX_CONFIG", "ANIX_MODEL", "ANIX_INBOX",
         "ANIX_TRACE_FD", "ANIX_LOG", "ANIX_TRACE_LEVEL", "ANIX_TOOL_ARGS", "ANIX_TEST_PARENT_ONLY",
-        "ANIX_EXEC_TIMEOUT_SEC", "ANIX_EXEC_KILL_ON_TIMEOUT", "PEER_MARKER")
+        "ANIX_EXEC_TIMEOUT_SEC", "ANIX_EXEC_KILL_ON_TIMEOUT", "PEER_MARKER", "OPENAI_API_KEY")
 env = {key: os.environ[key] for key in keys if key in os.environ}
 channels = {key: stat.S_ISFIFO(os.stat(env[key]).st_mode)
             for key in ("ANIX_OUT", "ANIX_ERR", "ANIX_CTL") if key in env}

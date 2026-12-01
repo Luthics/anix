@@ -2,6 +2,7 @@
 1.2-02	同等进程、管道、重定向与信号语义	实际 Bash 前台管道以终端 Ctrl+C 中断后恢复原提示和管道	!test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 1.3-01	严格单向依赖	从应用 Cargo 元数据核实两个 Layer 1 crate 的工作区依赖闭包	!test_layer_one_cannot_reach_reference_runtime_crates
 1.4-01	历史 WAL 兼容	保留历史 config 字段和线性 WAL 的默认回放	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
+1.4-03	* 配置收口为 **4 层显式优先级**（`CLI > Env > Frontmatter > 单一显式配置文件`），移除向上遍历 `.anix/config.toml`；	父目录的配置保持无效，明确指定同一配置文件才会使用	!test_core_config_ignores_project_ancestors_until_explicitly_selected
 2-01	前置（prepend）	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 2-02	先按用户	裸组件名对 PATH 项及私有目录的选择顺序	!test_component_path_search_and_slash_resolution_select_the_real_executable
 2-03	若值包含	区分带斜杠组件的相对、HOME 与绝对路径	!test_component_path_search_and_slash_resolution_select_the_real_executable
@@ -46,25 +47,33 @@
 3.3-14	| `max_tokens` | uint32 | `128000` | 必须 `>= 1024`；上下文硬上限，超出且无法压缩时以退出码 `124` 退出。 |	省略所有来源时的默认水位和真实熔断阈值均为 128000	!test_builtin_context_cap_matches_reported_and_enforced_default #76
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
-3.4-03	强制本次运行无状态	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
-3.4-04	键级浅合并	同键完整覆盖，异键保留	!test_params_shallow_merge_with_typed_cli_values
-3.4-05	观测白名单透传	工具进程只继承指定的观测变量和普通标识	!test_shell_environment_and_generic_tool_args
-3.4-06	永不作为自身配置读取	伪造的父 ANIX_INBOX 不启用队列也不继续传给工具	!test_shell_environment_and_generic_tool_args
-3.4-07	启动期静态校验	错误 shell、输出和 leaf 组合均在 Provider 调度与写入 WAL 前被拒绝	!test_static_combinations_fail_before_wal_or_driver_use
-3.4-08	非阻断警告	观察两项静态告警仍允许推理且仅在适用时出现	!test_static_warnings_do_not_abort_dispatch
+3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
+3.4-04	* **`params` 浅合并规则**：按 `CLI --param > Frontmatter params > 配置文件 [providers.<name>.params]` 键级浅合并。	同键完整覆盖，异键保留	!test_params_shallow_merge_with_typed_cli_values
+3.4-05	* **观测白名单透传**：若父环境存在 `ANIX_LOG` 或 `ANIX_TRACE_LEVEL`，原样透传（`ANIX_TRACE_FD` 绝不透传）；	工具进程只继承指定的观测变量和普通标识	!test_shell_environment_and_generic_tool_args
+3.4-06	* **`ANIX_INBOX` 永不作为自身配置读取（硬铁律）**：`ANIX_INBOX` 仅由运行在 `--inbox` 模式的父 `anix` 主动注入给 Shell 子进程作为回流投递地址；任何 `anix` 进程启动时 **严禁（MUST NOT）** 将 `ANIX_INBOX` 解析为自身的 `--inbox` 目录。	伪造的父 ANIX_INBOX 不启用队列也不继续传给工具	!test_shell_environment_and_generic_tool_args
+3.4-07	* **启动期静态校验（Fail-Fast）**：在配置合并完成后、打开/写入 WAL 之前执行确定性校验，违规立即向 `fd 2` 报错并以退出码 **`2`** 退出：	错误 shell、输出和 leaf 组合均在 Provider 调度与写入 WAL 前被拒绝	!test_static_combinations_fail_before_wal_or_driver_use
+3.4-08	5. **非阻断警告（输出至 `fd 2`）**：`output == none && shell == none`，以及 `output != explicit` 但脚本正文出现 `ANIX_OUT`。	观察两项静态告警仍允许推理且仅在适用时出现	!test_static_warnings_do_not_abort_dispatch
 3.4-09	按 `CLI --param	逐进程更换 instructions，实际 HTTP 请求与持久化历史保持清晰边界	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
-3.4-10	`ANIX_SHELL`、`ANIX_OUTPUT`	观察六项环境配置在四层冲突下的实际运行参数及交付	!test_engine_environment_sits_between_cli_and_frontmatter
+3.4-10	* `ANIX_CONFIG`、`ANIX_HOOKS_DIR`、`ANIX_PROVIDER`、`ANIX_MODEL`、`ANIX_SHELL`、`ANIX_OUTPUT`、`ANIX_MAX_TURNS`、`ANIX_MAX_TOKENS`、`ANIX_MAX_OUTPUT_TOKENS`、`ANIX_COMPACT_THRESHOLD`、`ANIX_STDERR`、`ANIX_LOG`、`ANIX_TRACE_FD`、`ANIX_TRACE_LEVEL`、`ANIX_CONTEXT`、`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`。	观察六项环境配置在四层冲突下的实际运行参数及交付	!test_engine_environment_sits_between_cli_and_frontmatter
 3.4-11	`ANIX_COMPACT_THRESHOLD`	独立观察环境阈值、CLI 阈值以及禁用标记造成的请求次数差异	!test_compact_threshold_environment_can_be_overridden_at_cli
 3.4-12	打开/写入 WAL 之前	非法环境枚举、路径和数值在打开 WAL 及调度 Provider 前失败	!test_selected_environment_errors_stop_before_any_persistent_work
 3.4-13	`ANIX_CONTEXT`、`ANIX_LEAF`	环境有效节点决定 Provider 重放路径和新 WAL 节点的父节点	!test_leaf_environment_selects_a_lineage_and_yields_to_cli #80
 3.4-14	CLI 参数 > 环境变量	冲突的两个叶子参数按 CLI 优先	!test_leaf_environment_selects_a_lineage_and_yields_to_cli
-3.4-15	或 `<ID> == 0` / 非法整数	环境叶子参数缺 WAL、非法或不可达时都拒绝续写和推理	!test_invalid_environment_leaf_is_rejected_before_dispatch #80
+3.4-15	4. 指定 `--leaf <ID>` / `ANIX_LEAF` 但无有效 `-c <FILE>`，或 `<ID> == 0` / 非法整数，或目标 WAL 为空、旧线性格式、节点缺失、指向分节头、或破坏工具闭合 → 退出 `2`；	环境叶子参数缺 WAL、非法或不可达时都拒绝续写和推理	!test_invalid_environment_leaf_is_rejected_before_dispatch #80
 3.4-16	`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`	环境闲置期限作用于空队列，显式 CLI 可覆盖非法环境值	!test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides
 3.4-17	`ANIX_LOG`、`ANIX_TRACE_FD`	Trace 环境变量选择写端，CLI 换用另一个真实 FD	!test_trace_descriptor_environment_and_cli_use_separate_streams
 3.4-18	`ANIX_CONFIG`、`ANIX_HOOKS_DIR`	Provider 只能看到有效配置同级或显式环境目录中的钩子	!test_hook_root_follows_selected_config_until_environment_overrides
-3.4-19	只写回流地址主动注入	子工具从实际信箱绝对路径用公共 anix send 回投，父错误路径没有被使用	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
+3.4-19	* **只写回流地址主动注入**：仅当父进程运行在 `--inbox <DIR>` 模式时，主动注入 `ANIX_INBOX=<abs_dir>`；	子工具从实际信箱绝对路径用公共 anix send 回投，父错误路径没有被使用	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
 3.4-20	永不作为自身配置读取	伪造的父环境不能启动后台任务或让参考工具写入伪造的 WAL	!test_asub_rejects_missing_parent_wal_or_inbox #92
 3.4-21	CLI 参数 > 环境变量	参考工具默认选用父会话实际生效的 Agent、配置和 Provider，逐项检查子 IR	!test_asub_defaults_use_the_active_parent_agent_and_selected_configuration #91 #92
+3.4-22	1. `output`、`stderr` 枚举值非法或 `tool_name` 非法 → 退出 `2`；	校验三个 Frontmatter 字段并检查既有 WAL 未变、Provider 未启动	!test_invalid_frontmatter_enums_and_tool_name_leave_existing_wal_untouched
+3.4-23	2. `output == explicit` 且 `shell == none` → 退出 `2`；	可用的脚本声明被 CLI 或环境覆盖为非法组合，既有 WAL 未改且缺省路径未创建	!test_explicit_and_none_conflict_is_checked_after_config_merge
+3.4-24	3. `shell != none` 但首词可执行文件无法解析或无 `+x` 权限 → 退出 `2`；	缺失和无执行权限的 Shell 在持久化或 Provider 调度前都被拒绝	!test_static_combinations_fail_before_wal_or_driver_use
+3.4-25	* **子进程隔离规则（默认清空 + 白名单透传 + 主动注入）**：`anix` 拉起 Shell 子进程前必须**清空所有 `ANIX_*` 环境变量**，仅按以下规则向下传递：	Shell 过滤真实父配置、Trace 描述符和额外父 ANIX 变量	!test_shell_environment_and_generic_tool_args #92
+3.4-26	* **侧信道主动注入**：仅当 `output == explicit` 时注入 `ANIX_OUT`（指向已挂载匿名写端管道），否则移除 `ANIX_OUT` 并显式关闭对应 FD；始终注入 `ANIX_ERR` 与 `ANIX_CTL`；	伪造侧信道变量不被继承，按输出模式公开实际匿名输出、诊断和控制管道	!test_shell_channels_and_turn_result_for_all_output_modes
+3.4-27	* **通用调用参数注入**：如工具入参提供 `timeout_sec` / `kill_on_timeout`，按配置裁剪后注入 `ANIX_EXEC_TIMEOUT_SEC` 与 `ANIX_EXEC_KILL_ON_TIMEOUT`（并注入完整工具入参 JSON 至 `ANIX_TOOL_ARGS`）；	工具选项的省略和 false 与父环境的旧值隔离，完整嵌套 JSON 可逐项读回	!test_tool_execution_options_preserve_false_absence_and_complete_arguments #97
+3.4-28	* 非 `ANIX_` 前缀变量（如 `OPENAI_API_KEY`）保持常规继承。	普通标识及合成 OPENAI_API_KEY 按常规环境继承规则保留	!test_shell_environment_and_generic_tool_args
+3.4-29	配置合并严格遵循以下 **4 层显式优先级**（高覆盖低；严禁向上级目录隐式搜寻项目 `.anix/config.toml`）：	在多个上级路径和脚本旁放不同配置，观察缺省和显式路径各自选中的模型	!test_core_config_ignores_project_ancestors_until_explicitly_selected
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams

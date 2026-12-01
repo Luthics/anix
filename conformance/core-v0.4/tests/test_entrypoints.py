@@ -84,18 +84,52 @@ class EntryPoints(OfflineApp):
             self.assertEqual(self.success().stdout, b"driver-1")
 
     # RFC §3.4-07 — 合并完成后拒绝无工具配 explicit、找不到或不可执行的 shell、缺少上下文的 leaf 及 leaf=0。
+    # RFC §3.4-24 — 找不到的路径与确实存在但缺少执行权限的 Shell 均在打开 WAL 前拒绝。
     def test_static_combinations_fail_before_wal_or_driver_use(self):
         missing = self.root / "missing"
         ordinary = self.root / "plain-file"
         ordinary.touch(mode=0o600)
         for options in (["-c", self.wal, "-o", "explicit", "--shell", "none"],
-                        ["-c", self.wal, "--shell", missing], ["-c", self.wal, "--shell", ordinary],
                         ["--leaf", "1"], ["-c", self.wal, "--leaf", "0"]):
             with self.subTest(options=options):
                 r = self.invoke(*options)
                 # RFC-ASSERT §3.4-07
                 self.assertEqual((r.returncode, bool(r.stderr), self.wal.exists(), self.calls.exists()),
                                  (2, True, False, False))
+        for invalid in (missing, ordinary):
+            with self.subTest(shell=invalid):
+                r = self.invoke("-c", self.wal, "--shell", invalid)
+                # RFC-ASSERT §3.4-07, §3.4-24
+                self.assertEqual((r.returncode, bool(r.stderr), self.wal.exists(), self.calls.exists()),
+                                 (2, True, False, False), r.stderr)
+
+    # RFC §3.4-22 — 非法 output、stderr 和 tool_name 各自返回 2，现有 WAL 的字节不变且 Provider 未启动。
+    def test_invalid_frontmatter_enums_and_tool_name_leave_existing_wal_untouched(self):
+        self.success("-c", self.wal)
+        original = self.wal.read_bytes()
+        for field, invalid in (("output", "unknown"), ("stderr", "verbose"), ("tool_name", "dot.forbidden")):
+            with self.subTest(field=field):
+                self.script({"shell": "/bin/sh", field: invalid})
+                r = self.invoke("-c", self.wal)
+                # RFC-ASSERT §3.4-22
+                self.assertEqual((r.returncode, r.stdout, bool(r.stderr), self.wal.read_bytes(), self.calls.exists()),
+                                 (2, b"", True, original, False), r.stderr)
+
+    # RFC §3.4-23 — Frontmatter 的 explicit 与可调用 Shell 原本有效；来自 CLI 或环境的 none 使最终配置非法。
+    def test_explicit_and_none_conflict_is_checked_after_config_merge(self):
+        self.script({"output": "explicit", "shell": "/bin/sh"})
+        self.success("-c", self.wal)
+        original = self.wal.read_bytes()
+        r = self.invoke("-c", self.wal, "--shell", "none")
+        # RFC-ASSERT §3.4-23
+        self.assertEqual((r.returncode, bool(r.stderr), self.wal.read_bytes(), self.calls.exists()),
+                         (2, True, original, False), r.stderr)
+        self.env["ANIX_SHELL"] = "none"
+        unopened = self.root / "unopened.wal"
+        r = self.invoke("-c", unopened)
+        # RFC-ASSERT §3.4-23
+        self.assertEqual((r.returncode, bool(r.stderr), unopened.exists(), self.calls.exists()),
+                         (2, True, False, False), r.stderr)
 
     # RFC §3.4-08 — 两项静态警告均写 stderr 并允许推理；把声明改为匹配配置后警告消失。
     def test_static_warnings_do_not_abort_dispatch(self):

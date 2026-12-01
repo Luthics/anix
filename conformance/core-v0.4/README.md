@@ -46,6 +46,8 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 
 配置用例用实际 Provider header、Trace 与输出区分四种配置来源；另测环境中的 Trace FD、钩子目录、闲置期限和叶子选择。环境叶子的实现与规范差异见 [#80](https://github.com/Luthics/anix/issues/80)。压缩用例经真实 `aclr -s` 和 `anix send --control compact` 触发，检查摘要请求、WAL checkpoint 和刷新后的系统前缀。
 
+CI 对 §3.4 的每个嵌套列表项核对完整原文及关联断言。用例检查祖先目录中的项目配置只有显式选择才生效，非法合并提前拒绝，且既有 WAL 原始字节保持不变。实际 Shell 用例核对父进程旧 FD 环境变量的清理、可选工具参数的省略与显式 false，以及完整参数 JSON。超时参数在哪一层裁剪见 [#97](https://github.com/Luthics/anix/issues/97)。
+
 批量去抖测试先等待接收进程进入 idle，再分次投递三封邮件并核对一次推理中的文件名顺序和消息 ID。Linux 额外测量默认和显式的去抖间隔，并在同一进程的系统调用记录中追踪两份回复的写入、同步、关闭和发布，直到实际写出 `cycle_end`。终端测试会在 Bash 的前台管道中等到 Provider 读完请求，再从 PTY 发送 Ctrl+C，检查退出通知、终端设置和原 shell 的下一条管道。
 
 编号 `R<章节>-<条目>` 指向应用提交中的 `docs/RUNTIME.md`。参考发行包用例仍须有 Core RFC 的可执行断言，同时把发行包的具体预期连到 Runtime 原文。CI 对 Runtime §2 的 FHS 表也逐行核对。新增数据行需要断言，已有原文锚点变更需要复核。源码安装在私有 HOME 中执行真实 `scripts/install-local.sh`，Cargo 使用已缓存依赖。发布安装执行真实 `install.sh`，下载命令只返回由同一应用提交的二进制生成的本地归档和校验文件。两个入口都验证公开命令、私有组件、Provider 链接和前置钩子。已安装的包装器运行本地工具，系统提示通过离线 Provider 检查。

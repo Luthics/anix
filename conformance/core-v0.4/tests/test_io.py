@@ -100,13 +100,14 @@ class PosixIO(OfflineApp):
                     # RFC-ASSERT §4.1-04
                     self.assertEqual((pipe.stdout, b"".join(chunks)), (tail.encode(), "非空\n".encode()))
 
-    def run_shell_peer(self, mode):
+    def run_shell_peer(self, mode, args=None):
         fixture = Path(__file__).resolve().parents[1] / "fixtures/shell_peer.py"
         peer = self.root / "peer"
         peer.write_text(f"#!{sys.executable}\n" + fixture.read_text())
         peer.chmod(0o700)
         self.script({"shell": f"{peer} prefix-one prefix-two", "output": mode})
-        args = {"cmd": "body with spaces", "timeout_sec": 4, "kill_on_timeout": True}
+        if args is None:
+            args = {"cmd": "body with spaces", "timeout_sec": 4, "kill_on_timeout": True}
         frames = [[{"type": "text_delta", "text": "INTERMEDIATE"},
                    {"type": "tool_call", "id": "round-1", "name": "shell", "arguments": args},
                    {"type": "done", "finish_reason": "tool_calls"}],
@@ -122,18 +123,21 @@ class PosixIO(OfflineApp):
     # RFC §4.2-03 — 只有 explicit 公布 ANIX_OUT，重复打开匿名管道仍顺序交付两个含非文本字节的片段。
     # RFC §4.2-04 — ANIX_ERR 在三种模式下都是可写管道，其数据出现在父进程 fd 2。
     # RFC §4.2-05 — ANIX_CTL 在三种模式下都指向管道。
+    # RFC §3.4-26 — 父进程给出伪造侧信道后，工具仍只看到当前模式分配的真实匿名管道。
     # RFC §6.1-01 — 核实外部 shell 收到的完整前置参数、-c、原 cmd、工作目录及独立进程组。
     # RFC §6.1-02 — 退出 124 的工具输出带对应 turn_id 锚点和 is_error，再进入 Provider。
     def test_shell_channels_and_turn_result_for_all_output_modes(self):
+        for key in ("ANIX_OUT", "ANIX_ERR", "ANIX_CTL"):
+            self.env[key] = str(self.root / ("stale-" + key))
         for mode, expected in (("reply", b"FINAL"), ("explicit", b"one\x00two\xff"), ("none", b"")):
             with self.subTest(mode=mode):
                 result, peer, args = self.run_shell_peer(mode)
-                # RFC-ASSERT §4.1-04, §4.2-03
+                # RFC-ASSERT §4.1-04, §4.2-03, §3.4-26
                 self.assertEqual((result.stdout, peer["channels"].get("ANIX_OUT")),
                                  (expected, True if mode == "explicit" else None))
-                # RFC-ASSERT §4.1-05, §4.2-04
+                # RFC-ASSERT §4.1-05, §4.2-04, §3.4-26
                 self.assertEqual((result.stderr, peer["channels"]["ANIX_ERR"]), (b"PEER-DIAGNOSTIC\n", True))
-                # RFC-ASSERT §4.2-01, §4.2-05
+                # RFC-ASSERT §4.2-01, §4.2-05, §3.4-26
                 self.assertEqual((peer["stdin_devnull"], peer["channels"]["ANIX_CTL"]), (True, True))
                 # RFC-ASSERT §6.1-01
                 self.assertEqual((peer["args"], peer["cwd"], peer["pid"] == peer["pgrp"]),
@@ -148,6 +152,8 @@ class PosixIO(OfflineApp):
 
     # RFC §2-01 — 工具实际收到的 PATH 首项是私有工具目录，并保留其余继承目录的顺序。
     # RFC §3.4-05 — 父环境传入的普通标识和两个观测变量继承，其他测试用 ANIX_* 与父配置被清理。
+    # RFC §3.4-25 — 父进程提供 Trace FD 时，工具仍不会收到 ANIX_TRACE_FD、配置或自定义 ANIX 变量。
+    # RFC §3.4-28 — 普通标识与合成 OPENAI_API_KEY 均按非 ANIX 命名空间规则保留。
     # RFC §3.4-06 — 父 ANIX_INBOX 不启用消费模式，也不传给单次调用的工具。
     # RFC §6.1-03 — 调用中的参数经 ANIX_TOOL_ARGS 完整回读，同时单独提供有效超时与 kill 标记。
     # RFC §3.1-19 — 启动时提供的 ANIX_INBOX 不会启用收件或进入工具的环境。
@@ -160,20 +166,41 @@ class PosixIO(OfflineApp):
         helper.chmod(0o700)
         bogus = self.root / "inherited-inbox"
         self.env.update(ANIX_INBOX=str(bogus), ANIX_TEST_PARENT_ONLY="parent", ANIX_LOG="info",
-                        ANIX_TRACE_LEVEL="events", PEER_MARKER="inherited")
+                        ANIX_TRACE_LEVEL="events", ANIX_TRACE_FD="2", PEER_MARKER="inherited",
+                        OPENAI_API_KEY="fixture-only-key")
         _, peer, args = self.run_shell_peer("reply")
         env = peer["env"]
         # RFC-ASSERT §2-01
         self.assertEqual(peer["path"], [str(self.root / ".local/libexec/anix/tools"), "/usr/bin", "/bin"])
-        # RFC-ASSERT §3.4-05
+        # RFC-ASSERT §3.4-05, §3.4-25
         self.assertEqual(([env[k] for k in ("ANIX_LOG", "ANIX_TRACE_LEVEL", "PEER_MARKER")],
                           {"ANIX_MODEL", "ANIX_TEST_PARENT_ONLY", "ANIX_TRACE_FD", "ANIX_CONFIG"} & env.keys()),
                          (["info", "events", "inherited"], set()))
+        # RFC-ASSERT §3.4-28
+        self.assertEqual((env.get("PEER_MARKER"), env.get("OPENAI_API_KEY")), ("inherited", "fixture-only-key"))
         # RFC-ASSERT §3.4-06, §3.1-19
         self.assertEqual(("ANIX_INBOX" in env, bogus.exists()), (False, False))
         # RFC-ASSERT §6.1-03
         self.assertEqual((json.loads(env["ANIX_TOOL_ARGS"]), int(env["ANIX_EXEC_TIMEOUT_SEC"]),
                           env["ANIX_EXEC_KILL_ON_TIMEOUT"] in ("1", "true")), (args, 4, True))
+
+    # RFC §3.4-27 — 可选参数按帧独立注入。省略值不会使用父环境旧值，显式 false 保持 false，完整 JSON 不变。
+    def test_tool_execution_options_preserve_false_absence_and_complete_arguments(self):
+        self.env.update(ANIX_EXEC_TIMEOUT_SEC="123", ANIX_EXEC_KILL_ON_TIMEOUT="1", ANIX_TOOL_ARGS='{"old":true}')
+        base = {"cmd": "保持参数", "extension": {"sequence": [0, None, "日本語"]}}
+        flags = {None: None, "0": False, "false": False, "1": True, "true": True}
+        for inputs, timeout, kill in (({}, None, None), ({"timeout_sec": 7}, 7, None),
+                                      ({"kill_on_timeout": False}, None, False),
+                                      ({"timeout_sec": 7, "kill_on_timeout": True}, 7, True)):
+            with self.subTest(inputs=inputs):
+                arguments = base | inputs
+                _, peer, _ = self.run_shell_peer("reply", arguments)
+                env = peer["env"]
+                raw_timeout = env.get("ANIX_EXEC_TIMEOUT_SEC")
+                raw_kill = env.get("ANIX_EXEC_KILL_ON_TIMEOUT")
+                # RFC-ASSERT §3.4-27
+                self.assertEqual((json.loads(env["ANIX_TOOL_ARGS"]), None if raw_timeout is None else int(raw_timeout),
+                                  flags.get(raw_kill, raw_kill)), (arguments, timeout, kill))
 
     # RFC §1.2-02 — 在有作业控制的 Bash 前台管道中按一次 Ctrl+C，原 shell 应恢复并可再次执行管道。
     # RFC §5.3-02 — Provider 已读完整输入时发送终端 VINTR；退出 130、丢弃未完成回答并发出通知。

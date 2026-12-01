@@ -36,6 +36,31 @@ class Hooks(OfflineApp):
                 # RFC-ASSERT §7.1-01, §3.1-03
                 self.assertEqual(self.records(self.calls)[0]["model"], expected)
 
+    # RFC §3.4-29 — cwd、本地 Agent 旁及各级祖先均有可解析的 .anix/config.toml。HOME 或 CLI 各只选一份配置。
+    # RFC §1.4-03 — v0.4 不沿目录树自动载入配置；同一路径需要显式 --config 才能生效。
+    def test_core_config_ignores_project_ancestors_until_explicitly_selected(self):
+        base = self.config.read_text()
+        project = self.root / "project"
+        cwd = project / "inner" / "work"
+        cwd.mkdir(parents=True)
+        for directory in (self.root, project, cwd.parent, cwd, self.agent.parent):
+            config = directory / ".anix/config.toml"
+            config.parent.mkdir()
+            config.write_text(base.replace("config-model", f"project-{directory.name}"))
+            config.chmod(0o600)
+        home = self.root / ".config/anix/config.toml"
+        home.parent.mkdir(parents=True)
+        home.write_text(base.replace("config-model", "home-only"))
+        home.chmod(0o600)
+        self.env.pop("ANIX_CONFIG")
+
+        for options, model in (([], "home-only"), (["--config", "../.anix/config.toml"], "project-inner")):
+            with self.subTest(options=options):
+                self.success(*options, cwd=cwd)
+                call, = self.records(cwd / self.calls.name)
+                # RFC-ASSERT §3.4-29, §1.4-03
+                self.assertEqual(call["model"], model)
+
     # RFC §7.2-11 — 默认用所选 config.toml 的同级 hooks；ANIX_HOOKS_DIR 覆盖该目录，两个钩子只执行其一。
     # RFC §3.4-18 — cwd、所选显式配置与环境显式目录三处各放一份钩子，根据 Provider 所见系统提示确定来源。
     def test_hook_root_follows_selected_config_until_environment_overrides(self):
