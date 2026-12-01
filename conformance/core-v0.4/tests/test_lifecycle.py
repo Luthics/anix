@@ -266,14 +266,14 @@ class Lifecycle(OfflineApp):
         self.start_inbox()
         snapshots = []
         saved = []
+        unchanged = []
 
         def capture():
             before = (self.wal.read_bytes(), self.calls.read_bytes())
             snapshot = self.take_snapshot(previous=len(snapshots))
             snapshots.append(snapshot)
             saved.append(snapshot.read_bytes())
-            # RFC-ASSERT §5.3-12
-            self.assertEqual((self.wal.read_bytes(), self.calls.read_bytes()), before)
+            unchanged.append((self.wal.read_bytes(), self.calls.read_bytes()) == before)
             return {role: [r["text"] for r in self.records(snapshot) if r.get("role") == role]
                     for role in ("user", "assistant")}
 
@@ -288,9 +288,9 @@ class Lifecycle(OfflineApp):
 
         # RFC-ASSERT §5.3-12
         self.assertEqual((first, second["assistant"], second["user"][:1], len(second["user"]),
-                          len(set(snapshots)), [snapshot.read_bytes() for snapshot in snapshots]),
+                          len(set(snapshots)), [snapshot.read_bytes() for snapshot in snapshots], unchanged),
                          ({"user": ["first-input"], "assistant": ["initial answer"]},
-                          ["initial answer", "second answer"], ["first-input"], 2, 3, saved))
+                          ["initial answer", "second answer"], ["first-input"], 2, 3, saved, [True] * 3))
         # RFC-ASSERT §5.3-12
         self.assertIn("second-input", second["user"][1])
         calls = self.records(self.calls)
@@ -339,12 +339,13 @@ print(json.dumps({{"type": "done", "finish_reason": "stop"}}))
         paths = snapshot_paths(child.pid, stderr)
         for path in paths:
             self.addCleanup(path.unlink, missing_ok=True)
-        # RFC-ASSERT §5.3-14
-        self.assertEqual((child.returncode, stdout, len(paths)), (0, b"released answer", 1), stderr)
         # The user message exists both before and after the final Provider response.
-        users = [row["text"] for row in self.records(paths[0]) if row.get("role") == "user"]
+        published = [(stat.S_IMODE(path.stat().st_mode),
+                      [row["text"] for row in self.records(path) if row.get("role") == "user"])
+                     for path in paths if path.is_file()]
         # RFC-ASSERT §5.3-14
-        self.assertEqual((stat.S_IMODE(paths[0].stat().st_mode), users), (0o600, ["snapshot input"]))
+        self.assertEqual((child.returncode, stdout, len(paths), published),
+                         (0, b"released answer", 1, [(0o600, ["snapshot input"])]), stderr)
 
     # RFC §4.3-14 — 正常完成、运行时锁冲突、外部钩子 75、等锁超时均投递恰好一封携带状态的通知。
     # RFC §4.3-15 — 锁冲突、超时及钩子中止均须将非空错误摘要交给外部收件人。
