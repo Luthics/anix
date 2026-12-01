@@ -42,7 +42,7 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix --linux-syscalls
 python3 -B conformance/core-v0.4/check.py /path/to/anix --inventory
 ```
 
-CI 摘要同时给出条款到测试、断言的链接和正文行索引。索引扫描编号章节中的段落、列表项与表格数据行，跳过标题、示例代码块和附录。行内含有多项义务时，需要逐项查看实际断言。独立适配器用例使用临时进程和合成凭据。参考 Responses 驱动通过仅监听 127.0.0.1 的 HTTP 服务验收；三个独立 Core 进程共用一份 WAL，核对冻结提示、对话历史和单轮 instructions。
+CI 从 Core RFC 和 Runtime 的全部编号章节提取正文段落、列表项与表格数据行，新增章节也走同一校验。每行必须有完整原文锚点。术语说明、三处栏目引导、标题、示例代码块及附录列作说明或跳过。CI 摘要给出条款、测试和实际断言的链接。行内含多项义务时，需要逐项查看断言。独立适配器用例使用临时进程和合成凭据。参考 Responses 驱动通过环回 HTTP 验收；三个独立 Core 进程共用一份 WAL，核对冻结提示、对话历史和单轮 instructions。
 
 协议问题的跟踪记录见 [回复退出码 #70](https://github.com/Luthics/anix/issues/70)、[零字节静态输入 #71](https://github.com/Luthics/anix/issues/71)、[post-tool 层级归属 #74](https://github.com/Luthics/anix/issues/74) 和 [Shell 返回 75 的处理 #77](https://github.com/Luthics/anix/issues/77)。当前 post-tool 用例按 §7.2 的可执行契约验收。
 

@@ -143,6 +143,42 @@ class IndexChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"§4.3:.*New nested wait rule"):
             check(spec + "   * New nested wait rule.\n", merged)
 
+    def test_current_body_gate_requires_new_prose_and_table_rows_even_in_new_sections(self):
+        coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "conformance/core-v0.4/rfc_coverage.py"))
+        check = coverage["check_body_witnesses"]
+        index = runpy.run_path(str(Path(__file__).with_name("rfc-test-index.py")))
+        baseline = ("**版本** v1.2.0\n### 3.2 Format\n示例：\n"
+                    "```text\nexample, not a rule\n```\n"
+                    "A script preserves the final field.\n")
+        row = "3.2-01\tA script preserves the final field.\t保留字段\t!test_default\n"
+        self.catalog.write_text(row)
+        read = partial(index["read_requirements"], self.root, checked_tables={})
+        self.spec.write_text(baseline)
+        _, witnesses = read()
+        check(self.spec, witnesses)
+        for extra, diagnostic in (
+            ("## 9. Added\nA new normative rule.\n", r"§9:.*A new normative rule"),
+            ("## 9. Added\n| Field | Meaning |\n| --- | --- |\n| new | Requires evidence |\n",
+             r"§9:.*Requires evidence"),
+        ):
+            self.spec.write_text(baseline + extra)
+            with self.assertRaisesRegex(ValueError, diagnostic):
+                check(self.spec, witnesses)
+        self.spec.write_text(baseline.replace("示例：", "示例：另有强制要求。"))
+        with self.assertRaisesRegex(ValueError, r"§3.2:.*另有强制要求"):
+            check(self.spec, witnesses)
+        self.spec.write_text(baseline)
+        self.catalog.write_text(row.replace("the final field.", "the final"))
+        _, witnesses = read()
+        with self.assertRaisesRegex(ValueError, r"§3.2: needs a full-line executable witness"):
+            check(self.spec, witnesses)
+
+    def test_current_body_gate_rejects_a_fence_that_hides_the_rest_of_the_document(self):
+        coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "conformance/core-v0.4/rfc_coverage.py"))
+        self.spec.write_text("### 3.2 Format\n```text\nfirst line\n")
+        with self.assertRaisesRegex(ValueError, "unterminated fenced example"):
+            coverage["check_body_witnesses"](self.spec, {})
+
     def test_rejects_missing_stale_duplicate_or_ambiguous_anchors(self):
         self.mutate(self.spec, "Default is reply.", "Default changed.", "0 matches")
         self.mutate(self.spec, "Default is reply.", "Default is reply.\nDefault is reply.", "2 matches")

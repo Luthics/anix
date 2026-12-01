@@ -4,7 +4,7 @@
 1.2-04	* **机制与策略彻底分离**：Shell 包装链（含审批、输出过滤与后台 reaper）、LLM 驱动（`[providers.<name>]`）、上下文摘要策略（`[compact].bin`）与上下文前置钩子（`hooks/pre-context.d/`）均通过语言无关的 POSIX 子进程线协议解耦。	公开协议分别连接外部 Shell、审批器、Provider、压缩器及前置钩子	!test_core_only_binary_composes_independent_posix_strategies
 1.2-05	* **确定性边界包裹概率性内核**：除模型推理本身外，所有 I/O 通道、FD 契约、Maildir 生命周期、WAL 校验、错误码、超时与权限位检查均遵循确定性行为（Fail-Fast / Fail-Closed）。	三个已撤回字段均触发静态拒绝；WAL 和 Provider 没有运行	!test_retired_policy_selectors_fail_before_wal_or_provider_dispatch
 1.2-06	Anix 将传统应用层 Agent Harness 溶解进 POSIX 操作系统。**内核（`anix-core`）只拥有三样东西：一个 `*.agent` 文件、一条树状 WAL、一个 Maildir。所有唤醒都是“有消息到了”，所有回流都是 `anix send`。**	真实 Agent 文件按顺序执行输入、WAL 和 Maildir 的启动恢复	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
-1.3-01	严格单向依赖	从应用 Cargo 元数据核实两个 Layer 1 crate 的工作区依赖闭包	!test_layer_one_cannot_reach_reference_runtime_crates
+1.3-01	Anix 生态按**逐级递进、严格单向依赖**划分为四层；**本 RFC 仅规范 Layer 1（`anix-core`）的强制契约与跨进程线协议**：	从应用 Cargo 元数据核实两个 Layer 1 crate 的工作区依赖闭包	!test_layer_one_cannot_reach_reference_runtime_crates
 1.3-02	| **Layer 1** | **`anix-core`** | **本文档（Normative）** | 仅包含 `anix` 核心解释器与 `anix-proto` 线协议契约：Agent 文件、树状 WAL（含跨文件 `fork`/`fsck`/`log`）、Maildir 统一事件循环（`--inbox`/`send`/`--wait`/`--notify`/`hold` 租约）、FD 契约、信号与 Provider/Compact/`pre-context.d` 协议。**零依赖**任何具体 Shell、审批策略、LLM SDK 或 TUI。 |	两个 Core 工作区 crate 的真实正常与构建依赖闭包	!test_layer_one_cannot_reach_reference_runtime_crates
 1.3-03	| **Layer 2** | **`anix-runtime`** | [RUNTIME.md](RUNTIME.md)（Informative） | 开箱即用的参考发行包：`anix` + `msh`（含后台 reaper）+ `anix-approve`（Shell 审批包装器）+ `a*`（`aclr`/`aview`）+ `anix-provider` + 独立钩子脚本（`20-skills`/`30-tips`）+ 安装分发。所有非 Core 组件均可按本 RFC 自由替换。 |	两种参考安装方式均发布独立外部组件和公开入口	!test_source_and_release_installers_publish_the_fhs_layout
 1.3-04	| **Layer 3** | **`anix-agent`** | **独立分仓**（非本 RFC 范围） | 面向人类日常工作流的交互式高阶控制壳（类 Claude Code / Pi）：TUI、可视化审批弹窗、多会话/分支浏览、团队编排、Diff 预览。完全通过本 RFC 的外部协议（`--trace-fd`、`-c`/`--leaf`/`fork`、`--inbox`/`anix send --wait`、`shell` 包装链）驱动底层，不限定实现语言。 |	第三方调用者通过公开 Trace 读取并用 CLI 续跑同一安全叶	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
@@ -30,7 +30,7 @@
 3.1-01	* `--param <KEY=VALUE>`：透传给 Provider 的额外模型参数（可重复指定；值优先按 JSON 字面量解析，否则作为字符串）。	检查重复 CLI 参数和 JSON 类型回退	!test_params_shallow_merge_with_typed_cli_values
 3.1-02	* `--lock-wait[=<SEC>]`：打开 WAL 获取 `flock(LOCK_EX)` 冲突时阻塞等待而非立即退出 `1`；省略秒数时无限等待（可被 `SIGINT`/`SIGTERM` 中断），指定秒数超时未获锁以退出码 `124` 退出。	同一 WAL 锁的缺省、限时及释放后的等锁行为	!test_wal_lock_conflict_timeout_then_success !test_unbounded_wal_lock_wait_remains_interruptible
 3.1-03	* `--config <FILE>`：显式指定单一 `config.toml` 路径（未传时回退 `$ANIX_CONFIG`，再回退 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`）。	显式配置路径优先于环境、XDG 或 HOME 默认位置	!test_config_selection_observed_at_driver
-3.1-04	以 `-` 开头的裸参数	直接执行 agent 文件时仍可使用参数分隔符	!test_executable_agent_by_path_and_name_with_live_tty
+3.1-04	`--` 可选，仅在传递以 `-` 开头的裸参数且不希望被 `anix` 解析为自身选项时用于分隔。	直接执行 agent 文件时仍可使用参数分隔符	!test_executable_agent_by_path_and_name_with_live_tty
 3.1-05	anix --version	从两个真实安装入口运行已安装二进制的版本命令	!test_source_and_release_installers_publish_the_fhs_layout !test_both_installers_supply_a_parseable_initial_config
 3.1-06	anix --doctor	用公开自检入口进入配置、系统环境及默认 Provider 检查	!test_doctor_checks_valid_configuration_pipe_and_local_locking !test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path !test_doctor_reports_when_configured_loopback_provider_is_unreachable !test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid
 3.1-07	`--sandbox[=best-effort|strict]`	未知模式与非法配置类型均在进入运行时之前拒绝	!test_sandbox_rejects_invalid_cli_and_config_before_starting
@@ -80,7 +80,7 @@
 3.4-11	`ANIX_COMPACT_THRESHOLD`	独立观察环境阈值、CLI 阈值以及禁用标记造成的请求次数差异	!test_compact_threshold_environment_can_be_overridden_at_cli
 3.4-12	打开/写入 WAL 之前	非法环境枚举、路径和数值在打开 WAL 及调度 Provider 前失败	!test_selected_environment_errors_stop_before_any_persistent_work
 3.4-13	`ANIX_CONTEXT`、`ANIX_LEAF`	环境有效节点决定 Provider 重放路径和新 WAL 节点的父节点	!test_leaf_environment_selects_a_lineage_and_yields_to_cli #80
-3.4-14	CLI 参数 > 环境变量	冲突的两个叶子参数按 CLI 优先	!test_leaf_environment_selects_a_lineage_and_yields_to_cli
+3.4-14	`CLI 参数 > 环境变量 > *.agent Frontmatter > 单一显式配置文件（--config / $ANIX_CONFIG / ~/.config/anix/config.toml） > 内置默认值`	冲突的两个叶子参数按 CLI 优先	!test_leaf_environment_selects_a_lineage_and_yields_to_cli
 3.4-15	4. 指定 `--leaf <ID>` / `ANIX_LEAF` 但无有效 `-c <FILE>`，或 `<ID> == 0` / 非法整数，或目标 WAL 为空、旧线性格式、节点缺失、指向分节头、或破坏工具闭合 → 退出 `2`；	环境叶子参数缺 WAL、非法或不可达时都拒绝续写和推理	!test_invalid_environment_leaf_is_rejected_before_dispatch #80
 3.4-16	`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`	环境闲置期限作用于空队列，显式 CLI 可覆盖非法环境值	!test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides
 3.4-17	`ANIX_LOG`、`ANIX_TRACE_FD`	Trace 环境变量选择写端，CLI 换用另一个真实 FD	!test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -121,7 +121,7 @@
 4.3-11	2. **启动崩溃去重（`cur/` 恢复）**：进入主循环前，先按 ASCII 序扫描 `cur/`：	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
 4.3-12	先将其作为首轮推理执行并提交 WAL	先处理位置参数并落盘回复，再处理预置的收件批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-13	退出前（无论	信号退出后有且仅有一份带正确状态及关联标识的通知	!test_interrupt_and_terminate_notify_and_release_writer_lock
-4.3-14	指定 `--notify <MAILDIR>` 时	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
+4.3-14	指定 `--notify <MAILDIR>` 时，进程在退出前（无论 `0`、`1`、`75`、`124`、`130`、`143`）必须向 `<MAILDIR>` 原子投递一条通知消息（携带 `Anix-Exit-Code`、可选 `Anix-In-Reply-To`（来自 `--notify-id`）、`Anix-From` 及本轮最终回复/错误摘要）。	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
 4.3-15	本轮最终回复/错误摘要	外部收件人能读取非零退出的错误摘要	!test_notify_for_success_runtime_failure_gate_and_timeout #72
 4.3-16	* `Anix-In-Reply-To: <id>`：关联的租约/消息 ID（收到时自动释放匹配的 `hold` 租约）；	相关回复和无关回复按 ID 匹配，释放后才允许空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-17	* 若租约到达 `deadline` 仍未释放，内核自动合成一条 `<runtime_update>Hold expired: ...</runtime_update>` 唤醒事件并触发新一轮推理（兜底外部进程/reaper 被 `kill -9`）；	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
@@ -150,7 +150,8 @@
 4.3-44	6. **`hold` 租约与 `--idle-timeout` 精确语义**：	两个租约分别按 ID 释放，持续活跃的租约阻止空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-45	* 工具通过 `$ANIX_CTL` 发送 `{"op":"hold","id":"<id>","deadline_sec":<N>,"label":"..."}` 登记租约（可选 `{"op":"release","id":"<id>"}` 主动释放）；	从工具控制管道登记两个租约并主动释放其中一个，Trace 按 ID 核对	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-46	Maildir 是 `anix-core` 唯一的进程间通信与唤醒原语。	工具经公开 anix send 向自己的父 Agent 回投，父进程从 Maildir 消费	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
-4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
+4.3-47	当指定 `--inbox <DIR>` 时：	以 --inbox 指定队列后，先处理初始输入，再接收恢复批次与新信	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
+4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
 5.1-03	全量压缩，写入	通过 SIGUSR1 触发的压缩在 WAL 留下 checkpoint	!test_usr1_compacts_before_next_inference
@@ -166,7 +167,7 @@
 5.1-13	边界校验	跨 checkpoint 或超出当前工具轮的真实 -t 请求不折叠，工具反馈显示校验失败	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint #3
 5.1-14	活跃分支维护单调递增	缺少正整数 turn ID 的参考 CLI 拒绝写入控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 5.1-15	3. **显式压缩与尾部折叠控制帧语义（通过 `$ANIX_CTL`）**：	实际 Shell 分别发送全量压缩与尾部折叠帧，观察真实 checkpoint 和 fold	!test_aclr_control_frame_commits_checkpoint_before_next_inference !test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
-5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
 5.2-04	全量校验 UTF-8	只含损坏记录的非空 WAL 必须报错	!test_fsck_rejects_a_file_containing_only_invalid_records #68
@@ -226,11 +227,11 @@
 6.1-07	当 `shell != "none"` 时，内核向模型暴露单一通用工具（名称由 `tool_name` 指定，默认 `"shell"`；参数 `cmd` 必填，可选 `timeout_sec` / `kill_on_timeout` 等透传参数），并将 `shell` 拆分为 `<program> <prefix_args...>` 按以下契约执行：	Provider 实际看见一个自定义工具名，唯一必填项 cmd 为字符串，两个控制字段可选	!test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes #99
 6.1-08	3. **退出码映射**：	不同工具退出状态进入对应工具结果的轮次锚点，并关联 Core 的实际工具结束事件	!test_trace_brackets_two_real_tools_between_provider_requests
 6.1-09	调用形式	包装器放行后实际启动的下游收到原工作目录、固定参数和原始 Unicode 命令	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
-6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
+6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
-6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
+6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
-6.2-05	校验 MIME 白名单后原样附加	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
+6.2-05	内核校验 MIME 白名单后原样附加至 `role: "tool"` 消息的 `media[]`（由 Provider 驱动按能力决定编码、转译或返回 `unsupported_media` 错误）。	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
 6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
 6.2-07	* **全量压缩帧（`compact`）**：`{"op":"compact"}`	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 6.2-08	收到对应 `Anix-In-Reply-To: <id>`	超过 36 KB 的实际命令登记租约，完成回信释放相同 ID	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
@@ -240,7 +241,7 @@
 6.2-12	* **多模态附加帧（`media`）**：	实际工具发送媒体控制帧，IR 与 WAL 留下被许可的 PNG	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
 6.2-13	* **通用租约帧（`hold` / `release`，`v0.4.0` 取代 `bg_job`）**：	真实 hold 和 release 帧按 ID 分别应用并由 Trace 观察	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 6.2-14	单行 UTF-8 JSONL 控制帧	独立读端核对真实 msh 发送的单行 hold 帧与关联 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
-7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
+7.1-01	默认路径 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`（可由 `--config` 或 `$ANIX_CONFIG` 显式覆盖），未知字段 Fail-Closed 退出 `2`：	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	1. **`pre-context.d/`**（核心）：会话启动与全量 `compact` 重建系统前缀前执行；按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内 `+x` 外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽。	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 7.2-02	2. **`pre-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：调用 `shell` 包装链之前执行，通过单行 JSON `stdin` 与环境变量（`ANIX_HOOK_EVENT`/`ANIX_TOOL_CMD`/`ANIX_TURN_ID`/`ANIX_MODEL`/`ANIX_PROVIDER`/`ANIX_SESSION_ID`/`ANIX_WAL`）传入上下文；退出 `0` 放行（非空 `stdout` 可改写命令），退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）。	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
@@ -276,7 +277,7 @@
 8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.2-13	包含式 5 字段	手工和自动多层折叠的五项用量按已知离线响应相加	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
 8.2-14	两种模式、公共环境变量	常驻 Provider 以单个进程处理初始输入与下一批 Maildir，再观察标准输入 EOF	!test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal
-8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
+8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
@@ -323,11 +324,13 @@ R3-08	* 设为 `kill_on_timeout=true` 超时时：`SIGTERM` 整个进程组 → 
 R3-09	2. **按需超时与后台 Reaper（接入 v0.4.0 `hold` + `ANIX_INBOX`）**：	真实后台 reaper 经 Maildir 送达完成信，释放其租约并唤醒同一父会话	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 R3-10	* 默认 `kill_on_timeout=false` 转后台时：	省略终止开关并指定立即后台时，命令在显式放行后完成且生成退出文件	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
 R3-11	* 向 `$ANIX_CTL` 写入标准租约帧 `{"op":"hold","id":"<job_id>","deadline_sec":...,"label":"<cmd>"}`；	读取标准 hold 帧原文，匹配期限、完整标签及后台任务 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
+R3-12	`msh` 面向非人类模型优化，作为默认 `shell = "msh"`（或组合 `shell = "anix-approve -- msh"`）：	缺省选择 msh，实际 Trace 与首次模型调用的工具声明一致	!test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
 R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并向模型交付输出	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-03	* **决策顺序**：`auto` 直接 `exec` 转发；`deny` 仅放行白名单（被拒时输出拒绝信息并按 `--fail-on-deny` 退出 `75`）；`ask` 先查白名单与可选 `--decider`（退出 `0`=放行、`1`=拒绝、`2`=回退人工），最后以 `O_RDWR` 打开 `/dev/tty` 提供 `[y/n/e]` 交互（无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`）。	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal
 R4-04	打开 `/dev/tty` 提供	裁决器退出 2 后用真终端按 y、n、e 验证原命令、拒绝及编辑后的命令	!test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 R4-05	* **调用格式**：`anix-approve [--mode ask|auto|deny] [--safe-cmd <PREFIX>]... [--decider <BIN>] [--decider-timeout <SEC>] [--fail-on-deny] -- <SHELL_BIN> [SHELL_ARGS...] -c <CMD>`	两种裁决期限有不同的实际执行结果，验证重复选项与下游 argv	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
+R4-06	审批策略已从 Layer 1 内核移出，作为独立的可组合 POSIX 包装器存在：	独立审批包装器由 Shell 链启用，实际允许和拒绝会返回不同工具结果	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R5-01	* **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
 R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
 R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
@@ -339,7 +342,7 @@ R5-08	* **`aclr -s`**：向 `$ANIX_CTL` 写入 `{"op":"compact"}`，触发全量
 R5-09	* **`aclr -t <turn_id> ["<summary>"]`**：向 `$ANIX_CTL` 写入 `fold` 帧，执行手工或自动摘要尾部折叠（保留冻结前缀缓存）。	手工摘要逐字落盘，自动摘要由无工具请求返回，冻结提示保持一致	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 R5-10	-t <turn_id>	无效 turn 参数不发布控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 R6-01	* **OpenAI-Compatible（`/v1/chat/completions`）**：兼容 DeepSeek / vLLM / Ollama / OpenRouter；免鉴权本地端点自动省略 `Authorization`。	核对真实 Chat 请求路径及按配置出现或省略的 Authorization	!test_chat_alias_and_optional_loopback_authorization_in_both_modes
-R6-02	单二进制通过 `argv[0]`	三种软链分别命中真实方言路径并返回工具结果	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
+R6-02	单二进制通过 `argv[0]` 软链分流（`openai-responses` / `openai-compat` / `anthropic`），支持 `coprocess`（HTTP/2 连接复用）与 `oneshot` 模式：	三种软链分别命中真实方言路径并返回工具结果	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
 R6-03	* **Anthropic Messages（`/v1/messages`）**：合并相邻同角色消息，处理 `thinking` `signature` 与 `cache_control: {"type":"ephemeral"}`。	合并相邻用户输入，验收默认 ephemeral 缓存和显式关闭	!test_anthropic_merges_neighboring_users_and_replays_signed_thinking
 R6-04	* **OpenAI Responses（`/v1/responses`）**：冻结首条 `system` 映射至 `input[0]` 的 `role: "developer"`（保障 GPT-6.2+ 前缀缓存命中），顶层 `instructions` 保留给 `params.instructions`；默认 `prompt_cache_key = session_id` 与 `session_id` 请求头；自动透传响应/请求头 `x-codex-turn-state` 及加密 `reasoning` 项 via `provider_opaque`。	两条分支各自回放稳定缓存键与最近转轮状态	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage
 R6-05	顶层 `instructions` 保留给	真实 HTTP 请求中单轮 instructions 与冻结 developer 前缀独立	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
@@ -353,6 +356,7 @@ R7-06	前 200 行 / 25 KiB	两种上限分别生效，超限内容不会出现�
 R7-07	* **`20-skills`**：按优先级扫描 `./.anix/skills/` → `./.agents/skills/` → `./.skills/` → `./.claude/skills/` → `~/.config/anix/skills/` → `~/.agents/skills/` → `~/.skills/` → `~/.claude/skills/`，向首条 `system` 追加 `<available_skills>` 索引。	每对相邻搜索目录都含同名技能，验证赢家、有效元数据与八处可发现性	!test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence
 R7-08	* **`30-tips`**：合并内置指南（`how-to-background.md`、`how-to-goal.md`、`how-to-loop.md`、`how-to-mcp.md`、`how-to-runtime.md`、`how-to-sub-agent.md`）、`~/.config/anix/tips/` 与 `./.anix/tips/`，输出 `<runtime_tips>` 索引。	六份真实内置指南及全局、项目指南均进入索引并可打开	!test_runtime_tips_index_merges_builtin_and_both_configuration_layers #63
 R7-09	`<available_skills>` 索引	通过 XML 读取路径属性，验证四种 POSIX 空白文件名都可指回原文件	!test_skill_index_paths_should_reopen_files_with_posix_whitespace #62
+R7-10	`10-agents-md`、`15-memory`、`20-skills` 与 `30-tips` 均以标准 `pre-context.d/` 可执行脚本随 Layer 2 分发（权限 `0755`，受 Core POSIX `StrictModes` 保护，且仅在启用工具/Shell 时生效）：	确认两个安装入口的四个钩子均已发布，实际文件模式为 0755	!test_source_and_release_installers_publish_the_fhs_layout
 R8-01	* **一键安装**：`install.sh` / `scripts/install-local.sh` 安装静态零依赖二进制至 `~/.local/{bin,libexec/anix}`，释放默认 `hooks/pre-context.d/{20-skills,30-tips}` 与初始配置模板。	发布和源码安装分别在空配置目录生成实际可解析模板	!test_both_installers_supply_a_parseable_initial_config !test_source_and_release_installers_publish_the_fhs_layout #7
 R8-02	* **`anix --doctor`**：检查内核环境、配置文件、权限位、`shell` 与默认 Provider 连通性。	自检验证真实管道环境和私有运行目录上的互斥锁，结束后无探测文件	!test_doctor_checks_valid_configuration_pipe_and_local_locking
 R8-03	权限位、`shell`	对损坏的运行目录、Shell 路径和可执行文件权限分别给出失败	!test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path

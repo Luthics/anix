@@ -286,6 +286,7 @@ class AgentConfig(OfflineApp):
             self.assertEqual((r.returncode, self.calls.exists()), (124, False))
 
     # RFC §3.3-04 — 所有来源省略 shell 时，安装态 PATH 可找到默认 msh，IR 公布 shell 工具。
+    # RFC §R3-12 — 缺省 Shell 选择为 msh，实际运行启动 Trace 与 Provider 的工具声明互相印证。
     # RFC §3.3-06 — 省略 output 的请求声明 reply，并将最终回答交付至 stdout。
     # RFC §3.3-11 — 省略 stderr 时在 Provider 实际收到的 IR 中声明 auto。
     # RFC §3.1-15 — 省略全部输出配置时，实际 IR 为 reply 并交付最终回复。
@@ -298,6 +299,6 @@ class AgentConfig(OfflineApp):
         result = self.success()
         header = self.header()
         start, = [e for e in self.records(self.trace) if e["type"] == "run_start"]
-        # RFC-ASSERT §3.3-04, §3.3-06, §3.3-11, §3.1-15
+        # RFC-ASSERT §3.3-04, §3.3-06, §3.3-11, §3.1-15, §R3-12
         self.assertEqual((start["shell"], [tool["name"] for tool in header["tools"]], header["meta"]["output_mode"],
                           header["meta"]["stderr_mode"], result.stdout), ("msh", ["shell"], "reply", "auto", b"answer"))

@@ -7,18 +7,12 @@ import runpy
 import subprocess
 import sys
 
-from rfc_coverage import report_inventory
+from rfc_coverage import check_body_witnesses, report_inventory
 
 SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
 CLOSED_TABLES = {"1.3": "层级", "3.3": "字段", "4.1": "FD", "4.2": "环境变量", "5.3": "信号", "5.4": "退出码"}
-CORE_BULLETS = {
-    "1.2": None, "1.4": None, "2": None, "3.1": "核心 CLI 选项（优先级最高）：",
-    "3.2": None, "3.4": None, "4.3": None,
-    "5.1": None, "5.2": None, "6.1": None, "6.2": None, "7.2": None, "8.1": None, "8.2": None, "8.4": None,
-}
-RUNTIME_BULLETS = dict.fromkeys(("R1", "R3", "R4", "R5", "R6", "R7", "R8"))
 MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 
 
@@ -63,11 +57,6 @@ def main():
             all_requirements[req.id] = req
         if root == suite:
             requirements, cases, edges = catalog, registered, linked
-    for path, document, prefix, groups in ((spec, index["RFC"], "", CORE_BULLETS),
-                                           (runtime, index["RUNTIME"], "R", RUNTIME_BULLETS)):
-        lines = path.read_bytes().decode("utf-8").split("\n")
-        sections = index["document_sections"](lines, document, prefix)
-        index["check_bullets"](lines, sections, all_requirements, groups, document)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip()
     print(f"Testing {revision} · {version} · {len(cases)} cases · {edges} assertion-linked pairs", flush=True)
     for req in requirements.values():
@@ -75,6 +64,9 @@ def main():
     if args.inventory:
         report_inventory(spec, all_requirements, sys.stdout)
         report_inventory(runtime, all_requirements, sys.stdout)
+    for document in (spec, runtime):
+        check_body_witnesses(document, all_requirements)
+    if args.inventory:
         return
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         repo = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'

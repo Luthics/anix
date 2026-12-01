@@ -286,6 +286,7 @@ class Maildir(unittest.TestCase):
 
     # RFC §4.3-36 — 参数、stdin、额外 FD 合为首轮。真正的 cur 恢复批次随后运行，最后才领新信。
     # RFC §4.3-37 — cur 中两封未提交信按 ASCII 顺序合为一轮，后到的新信独立提交。
+    # RFC §4.3-47 — 实际 --inbox 指定的同一队列在兼有初始输入时也会开始接收并提交后续事件。
     # RFC §1.2-06 — 同一个 Agent 文件、WAL 与 Maildir 进程实际经历启动、恢复和后续收件三个阶段。
     # RFC §1.4-05 — 同一 Maildir 启动恢复与新信分批进入 WAL，按各自 ID 提交并最终归档。
     def test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail(self):
@@ -312,7 +313,7 @@ class Maildir(unittest.TestCase):
         recovery_input = [r["text"] for r in recovery["request"] if r.get("role") == "user"][-1]
         new_input = [r["text"] for r in new["request"] if r.get("role") == "user"][-1]
         committed = [r["message_ids"] for r in records(self.wal) if r.get("message_ids")]
-        # RFC-ASSERT §4.3-37, §1.2-06, §1.4-05
+        # RFC-ASSERT §4.3-37, §4.3-47, §1.2-06, §1.4-05
         self.assertEqual(([line for line in recovery_input.splitlines() if line.startswith("cur ")],
                           "the new mail" in recovery_input, "the new mail" in new_input,
                           committed, entries(self.inbox / "done"), result.stdout),

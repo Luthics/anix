@@ -120,6 +120,7 @@ esac
     # RFC §R2-04 — 三个异名软链均指向同一个真实 Provider 二进制。
     # RFC §R2-05 — aview、aclr、aplan 位于 Core 注入的私有工具目录。
     # RFC §R2-06 — 20-skills 和 30-tips 的安装链接解析为可执行、不可由 group/world 写入的独立钩子。
+    # RFC §R7-10 — 安装脚本发布全部四个前置钩子，实际执行目标权限为 0755。
     # RFC §R8-01 — 两个安装入口都从私有 HOME 启动实际二进制，且安装默认 skills/tips 钩子。
     def test_source_and_release_installers_publish_the_fhs_layout(self):
         expected_version = subprocess.check_output([os.environ["ANIX_RFC_BINARY"], "--version"], timeout=8)
@@ -151,6 +152,8 @@ esac
                 directory = home / ".config/anix/hooks/pre-context.d"
                 # RFC-ASSERT §R2-06, §R8-01
                 self.assertEqual([mode(directory / name) & 0o722 for name in ("20-skills", "30-tips")], [0o700] * 2)
+                # RFC-ASSERT §R7-10
+                self.assertEqual({name: mode(directory / name) for name in HOOKS}, dict.fromkeys(HOOKS, 0o755))
 
     # RFC §3.1-05 — 两种入口安装后都先执行实际 anix --version，验证本地可调用。
     # RFC §R8-01 — 从空配置目录安装后，读取初始 TOML 模板，检查默认模型及 Provider 的关联项。

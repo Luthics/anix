@@ -45,6 +45,7 @@ print("wrapped peer ran")
 
     # RFC §6.1-04 — 通过实际 Core 调用包装器，模型收到放行时的真实工具输出或拒绝诊断和状态锚点。
     # RFC §R4-02 — deny 默认只允许显式白名单，开启 --fail-on-deny 的独立包装器对同一拒绝项返回 75。
+    # RFC §R4-06 — 独立 POSIX 包装器的规则由 Shell 链配置；对两种命令，实际 Core 记录不同交付。
     def test_deny_allowlist_and_fail_on_deny_control_actual_execution(self):
         gate = ["--mode", "deny", "--safe-cmd", "permitted"]
         allowed, rejected = "permitted literal argument", "rejected literal argument"
@@ -53,7 +54,7 @@ print("wrapped peer ran")
         self.observation.unlink()
         rejected_reply = self.through_core(rejected, *gate)
         hard = self.detached(rejected, *gate, "--fail-on-deny")
-        # RFC-ASSERT §6.1-04
+        # RFC-ASSERT §6.1-04, §R4-06
         self.assertEqual((accepted_reply["text"].splitlines(),
                           rejected_reply["text"].startswith(f'[t{rejected_reply["turn_id"]}] exit='),
                           "denied" in rejected_reply["text"].lower()),

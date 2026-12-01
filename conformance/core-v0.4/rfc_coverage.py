@@ -2,12 +2,24 @@
 import re
 
 
-def body_lines(spec):
+# These standalone explanatory lines introduce terminology, a list or an example.
+# Match their full source text within the stated section. Changes need a fresh review.
+DESCRIPTIVE_LINES = {
+    "RFC.md": {
+        ("1.1", "本文档中的关键词 **必须（MUST）**、**严禁（MUST NOT）**、**应当（SHOULD）**、"
+                 "**可以（MAY）** 均按 RFC 2119 解释。凡标注“必须/严禁”的条款，参考实现与第三方兼容实现均不得偏离。"),
+        ("3.1", "核心 CLI 选项（优先级最高）："),
+        ("3.2", "示例："),
+        ("3.4", "标准环境变量映射："),
+    },
+}
+
+
+def body_lines(lines):
     """Index prose, list items and table data rows in numbered sections, excluding fenced examples."""
     sections = {}
     section = None
     fence = None
-    lines = spec.read_text(encoding="utf-8").splitlines()
     for n, raw in enumerate(lines, 1):
         line = raw.strip()
         if fence:
@@ -20,6 +32,8 @@ def body_lines(spec):
         if line.startswith("#"):
             if match := re.match(r"^#{2,4} (\d+(?:\.\d+)*)(?:\.\s|\s)", line):
                 section = match[1]
+                if section in sections:
+                    raise ValueError(f"duplicate numbered section §{section} at line {n}")
                 sections[section] = []
             elif line.startswith("## "):
                 section = None
@@ -32,17 +46,42 @@ def body_lines(spec):
             if n < len(lines) and re.fullmatch(r"[ |:\-]+", lines[n].strip()) and "|" in lines[n]:
                 continue
         sections[section].append(n)
+    if fence is not None:
+        raise ValueError("unterminated fenced example")
     return {key: value for key, value in sections.items() if value}
 
 
+def evidence_by_source_line(spec, requirements):
+    # Use LF byte boundaries to agree with the catalog anchors and GitHub line numbers.
+    source = spec.read_bytes().decode("utf-8").split("\n")
+    linked = {req.line for req in requirements.values() if req.document.name == spec.name
+              and req.excerpt == source[req.line - 1].strip() and any(ref.startswith("!") for ref in req.refs)}
+    for section, lines in body_lines(source).items():
+        for line in lines:
+            excerpt = source[line - 1].strip()
+            descriptive = (section, excerpt) in DESCRIPTIVE_LINES.get(spec.name, ())
+            yield section, line, excerpt, line in linked, descriptive
+
+
+def check_body_witnesses(spec, requirements):
+    prefix = "R" if spec.name == "RUNTIME.md" else ""
+    for section, line, excerpt, linked, descriptive in evidence_by_source_line(spec, requirements):
+        if not linked and not descriptive:
+            raise ValueError(f"docs/{spec.name}:{line} §{prefix}{section}: needs a full-line executable witness: {excerpt}")
+
+
 def report_inventory(spec, requirements, out, spec_url=None):
-    sections = body_lines(spec)
-    linked = {req.line for req in requirements.values() if req.document.name == spec.name and any(ref.startswith("!") for ref in req.refs)}
+    sections = {}
+    for section, line, _, executable, descriptive in evidence_by_source_line(spec, requirements):
+        sections.setdefault(section, []).append((line, executable, descriptive))
     print(f"### {spec.stem} 正文逐行索引\n", file=out)
-    print("数字为已有断言锚点的原文行数及正文总行数。一行可能含多项义务。"
-          "待核对列包含尚无直接断言锚点的正文、列表或表格行，含说明性文字。\n", file=out)
-    print("| 小节 | 已关联行 / 正文行 | 待核对行 |\n| --- | --- | --- |", file=out)
-    for section, lines in sections.items():
-        pending = [n for n in lines if n not in linked]
-        refs = ", ".join(f"[{n}]({spec_url}#L{n})" if spec_url else str(n) for n in pending)
-        print(f"| §{section} | {len(lines) - len(pending)} / {len(lines)} | {refs or '—'} |", file=out)
+    print("数字为已有完整断言锚点的原文行数及正文总行数。一行可能含多项义务。"
+          "说明行只包括术语和栏目引导。\n", file=out)
+    print("| 小节 | 已关联行 / 正文行 | 待核对行 | 说明行 |\n| --- | --- | --- | --- |", file=out)
+    for section, entries in sections.items():
+        pending = [n for n, linked, descriptive in entries if not linked and not descriptive]
+        notes = [n for n, _, descriptive in entries if descriptive]
+        refs = [", ".join(f"[{n}]({spec_url}#L{n})" if spec_url else str(n) for n in lines) or "—"
+                for lines in (pending, notes)]
+        count = sum(linked for _, linked, _ in entries)
+        print(f"| §{section} | {count} / {len(entries)} | {refs[0]} | {refs[1]} |", file=out)
