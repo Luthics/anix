@@ -34,6 +34,35 @@ anix --doctor
 ~/.config/anix/agents/bash.agent "show disk usage"
 ```
 
+## Run with Docker
+
+The Layer 2 runtime image uses the Linux release binaries for `linux/amd64` and `linux/arm64`. Replace `vX.Y.Z` with the published release tag. Set `OPENAI_API_KEY` and `ANIX_MODEL` in your environment to use the bundled OpenAI Responses example.
+
+```sh
+image=ghcr.io/luthics/anix-runtime:vX.Y.Z
+config=/usr/share/anix/examples/config.toml
+agent=/usr/share/anix/examples/bash.agent
+
+printf '%s\n' 'Reply with a short greeting.' | docker run --rm -i \
+  -e OPENAI_API_KEY -e ANIX_MODEL "$image" --config "$config" --shell none "$agent"
+```
+
+For a resident agent, use a local named volume and mount it at `/data` on every run so the WAL, branch references, and Maildir persist across container replacement.
+
+```sh
+docker run --rm -d --name anix-worker --mount type=volume,src=anix-data,dst=/data \
+  -e OPENAI_API_KEY -e ANIX_MODEL "$image" --config "$config" --shell none \
+  -c /data/session.ctx.jsonl --inbox /data/inbox --idle-timeout 0 "$agent"
+docker exec anix-worker anix send /data/inbox --wait --timeout 60 'Reply with a short greeting.'
+docker stop anix-worker
+```
+
+Pass a different `.agent` or `--config` path to use your own agent or Provider. The image runs as UID/GID `10001`, so mounted input files must be readable by that user. For synchronous Maildir calls, run `anix send --wait` inside the worker container so both processes can access the temporary reply directory.
+
+To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash scripts/smoke-runtime-image.sh anix-runtime:local` to test the result with an offline Mock Provider.
+
+The Release workflow publishes the multi-platform image to GitHub Container Registry on `v*` tag pushes using its `GITHUB_TOKEN`. A manually dispatched Release workflow builds and tests the images. GHCR packages are private on first publication by default. For a private package, sign in to `ghcr.io` with a personal access token (classic) that has `read:packages` access before pulling.
+
 ## Workspace Architecture
 
 | Crate | Binary | Default FHS Install Path | Role |
