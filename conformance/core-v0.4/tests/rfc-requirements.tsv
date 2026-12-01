@@ -61,6 +61,8 @@
 4.3-15	本轮最终回复/错误摘要	外部收件人能读取非零退出的错误摘要	!test_notify_for_success_runtime_failure_gate_and_timeout #72
 4.3-16	自动释放租约	相关回复和无关回复按 ID 匹配，释放后才允许空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-17	若租约到达 `deadline` 仍未释放	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
+4.3-20	每次事件唤醒后全量 rescan	在替换的 new 目录中一次发现两个预置文件并按序推理	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
+4.3-21	默认 `60s`	安静的替换队列无需下一封新邮件也能在安全扫描期限内恢复消费	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls

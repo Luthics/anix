@@ -48,20 +48,24 @@ class Lifecycle(OfflineApp):
         self.addCleanup(stop)
         self.wait_for_idle(1)
 
-    def until(self, description, probe):
-        deadline = time.monotonic() + 8
+    def until(self, description, probe, timeout=8):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = probe()
             if result:
                 return result
             if self.child.poll() is not None:
                 break
-            time.sleep(0.01)
+            time.sleep(0.05)
         self.fail(f"waiting for {description}, rc={self.child.poll()}, stderr={self.stderr.read_bytes()!r}")
 
     def events(self):
         # Only parse complete trace records while the child still has this file open.
         return [json.loads(line) for line in self.trace.read_bytes().split(b"\n")[:-1]]
+
+    def stopped_status(self):
+        pid, status = os.waitpid(self.child.pid, os.WUNTRACED | os.WNOHANG)
+        return status if pid and os.WIFSTOPPED(status) else None
 
     def wait_for_idle(self, count):
         self.until("idle", lambda: sum(e["type"] == "idle" for e in self.events()) >= count)
@@ -121,10 +125,7 @@ class Lifecycle(OfflineApp):
     def test_stopped_inbox_process_resumes_pending_delivery(self):
         self.start_inbox()
         self.child.send_signal(signal.SIGSTOP)
-        def stopped():
-            pid, status = os.waitpid(self.child.pid, os.WUNTRACED | os.WNOHANG)
-            return status if pid and os.WIFSTOPPED(status) else None
-        status = self.until("WIFSTOPPED", stopped)
+        status = self.until("WIFSTOPPED", self.stopped_status)
         self.send("queued-while-stopped")
         # RFC-ASSERT §5.3-04
         self.assertEqual((os.WSTOPSIG(status), len(inbox_files(self.inbox)), len(self.records(self.calls))),
@@ -256,3 +257,29 @@ class Lifecycle(OfflineApp):
         # RFC-ASSERT §6.2-04
         self.assertEqual((len(updates), all(s in updates[0] for s in ("deadline-test", "slow worker", "</runtime_update>"))
                           if updates else False), (1, True))
+
+    # RFC §4.3-20 — idle 后让两封预置邮件在同一目录切换中出现，不再向被监听的旧目录写入任何文件。
+    # RFC §4.3-21 — 接收端须在默认 60 秒安全扫描窗口内发现这批邮件；额外保留调度裕量，两个文件只触发一轮。
+    def test_quiet_inbox_rescans_after_the_watched_directory_is_replaced(self):
+        self.start_inbox()
+        incoming = self.root / "prepared-new"
+        incoming.mkdir(mode=0o700)
+        for name in ("late-b", "late-a"):
+            (incoming / name).write_text(name + "-body")
+        # A watch tied to the old inode cannot observe writes to its replacement. Prepopulate
+        # both entries before publishing the replacement so no later per-message event is required.
+        self.child.send_signal(signal.SIGSTOP)
+        self.until("WIFSTOPPED before replacing directory", self.stopped_status)
+        (self.inbox / "new").rename(self.root / "original-new")
+        incoming.rename(self.inbox / "new")
+        self.child.send_signal(signal.SIGCONT)
+        self.until("default safety scan and batch commit", lambda: (self.inbox / "done/late-b").exists()
+                   and sum(e["type"] == "idle" for e in self.events()) >= 2, timeout=76)
+        calls = self.records(self.calls)
+        messages = [m["text"] for m in calls[-1]["ir"] if m.get("role") == "user"]
+        # RFC-ASSERT §4.3-20
+        self.assertEqual((len(calls), messages[-1].count("late-a-body"), messages[-1].count("late-b-body"),
+                          messages[-1].index("late-a-body") < messages[-1].index("late-b-body")),
+                         (2, 1, 1, True))
+        # RFC-ASSERT §4.3-21
+        self.assertEqual(sorted(f.name for f in (self.inbox / "done").iterdir()), ["late-a", "late-b"])
