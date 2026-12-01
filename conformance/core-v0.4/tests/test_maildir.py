@@ -3,6 +3,8 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -50,7 +52,8 @@ def records(path):
 
 class Maildir(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        # Keep AF_UNIX addresses below the macOS sun_path limit, including on CI.
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.inbox = self.root / "inbox"
@@ -245,3 +248,59 @@ class Maildir(unittest.TestCase):
         self.assertEqual((len(calls) - len(branch_calls), user.index("earlier-fresh") < user.index("later-fresh"),
                           entries(self.inbox / "cur"), entries(self.inbox / "done")),
                          (1, True, [], ["A-duplicate", "B-fresh", "c-fresh", "other-branch", "sibling"]))
+
+    # RFC §5.2-20 — 在第二封输入已经落盘、Provider 尚未输出时真正 SIGKILL；同一 WAL 仍可 fsck 并续写，旧字节保持不变。
+    # RFC §4.3-22 — 恢复后检查已完成请求只交付一次，新信有且仅有一次匹配应答，原来的 WAL 与 inbox 均被重新使用。
+    def test_killed_receiver_reopens_same_history_and_delivers_next_message(self):
+        self.configure_receiver()
+        peer = make_maildir(self.root / "peer-crash")
+
+        def send(name):
+            publish(self.inbox, name, {"Anix-Message-Id": name, "Anix-Reply-To": peer}, name.encode())
+
+        send("before-kill")
+        self.receive()
+        self.assertEqual(len(entries(peer / "new")), 1)
+        send("in-flight")
+        barrier_path = self.root / "provider-barrier.sock"
+        with socket.socket(socket.AF_UNIX) as barrier:
+            barrier.bind(str(barrier_path))
+            barrier.listen()
+            barrier.settimeout(6)
+            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox, "case.agent"]
+            with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as receiver:
+                try:
+                    conn, _ = barrier.accept()
+                    with conn:
+                        conn.settimeout(6)
+                        self.assertEqual(conn.recv(1), b"R")
+                        before = records(self.wal)
+                        self.assertEqual(before[-1].get("message_ids"), ["in-flight"])
+                        prefix = self.wal.read_bytes()
+                        receiver.kill()
+                        self.assertEqual(receiver.wait(timeout=5), -signal.SIGKILL)
+                finally:
+                    if receiver.poll() is None:
+                        receiver.kill()
+                        receiver.wait(timeout=5)
+        barrier_path.unlink()
+        after_kill = self.command("fsck", self.wal)
+        send("after-kill")
+        self.receive()
+        after_restart = self.command("fsck", self.wal)
+        history = records(self.wal)
+        # RFC-ASSERT §5.2-20
+        self.assertEqual((after_kill.returncode, after_restart.returncode,
+                          self.wal.read_bytes().startswith(prefix), history[-1].get("role"),
+                          history[-1].get("text")), (0, 0, True, "assistant", ANSWER))
+        # Only completed cycles have an unambiguous delivery guarantee. Issue
+        # 69 tracks which state commits the *interrupted* request for recovery.
+        replies = [envelope(p) for p in (peer / "new").iterdir()]
+        completed = sorted((h["Anix-In-Reply-To"], h["Anix-Exit-Code"], body)
+                           for h, body in replies if h["Anix-In-Reply-To"] in ("before-kill", "after-kill"))
+        committed_ids = [i for r in history for i in r.get("message_ids", [])]
+        # RFC-ASSERT §4.3-22
+        self.assertEqual((completed, committed_ids.count("before-kill"), committed_ids.count("after-kill"),
+                          {"before-kill", "after-kill"}.issubset(entries(self.inbox / "done"))),
+                         ([(name, "0", ANSWER.encode()) for name in ("after-kill", "before-kill")], 1, 1, True))

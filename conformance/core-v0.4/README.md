@@ -31,3 +31,7 @@ CI 摘要同时给出条款到测试、断言的链接和正文行索引。索�
 协议问题的跟踪记录见 [回复退出码 #70](https://github.com/Luthics/anix/issues/70)、[零字节静态输入 #71](https://github.com/Luthics/anix/issues/71)、[post-tool 层级归属 #74](https://github.com/Luthics/anix/issues/74) 和 [Shell 返回 75 的处理 #77](https://github.com/Luthics/anix/issues/77)。当前 post-tool 用例按 §7.2 的可执行契约验收。
 
 WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个内部字节截断点，逐次运行 `fsck` 和续跑。另一组用例使用固定种子 17、9407，各执行 18 步选叶、续写和跨文件分叉。预期历史由测试保存的父路径推导；失败输出带种子和步骤，可直接复现。
+
+崩溃用例在本地 Provider 读完整个请求后通过独立 Unix socket 等待。此时测试强杀接收进程，再对同一 WAL 执行 `fsck` 和续跑，核对崩溃前后两个已完成请求的应答。中途请求的判重与应答边界在 [#69](https://github.com/Luthics/anix/issues/69) 跟踪。Trace 用例同时覆盖读端关闭与读端仍在线但管道已满。后者只要求推理独立结束；丢帧、重连等语义见 [#11](https://github.com/Luthics/anix/issues/11)。
+
+`journal.sock` 的测试按 v0.0.12 参考实现建立 Unix stream 监听器，再按照 §8.4 验收收到的事件。第三方发现该 socket 的规则见 [#78](https://github.com/Luthics/anix/issues/78)。

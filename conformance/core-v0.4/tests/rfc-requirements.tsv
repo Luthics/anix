@@ -64,6 +64,7 @@
 4.3-17	若租约到达 `deadline` 仍未释放	超过空闲计时的活跃租约最终只触发一轮过期推理	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
 4.3-20	每次事件唤醒后全量 rescan	在替换的 new 目录中一次发现两个预置文件并按序推理	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-21	默认 `60s`	安静的替换队列无需下一封新邮件也能在安全扫描期限内恢复消费	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
+4.3-22	投递所有 `Anix-Reply-To` 响应	在真实 SIGKILL 两侧核验已完成请求的独立应答与去重	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -88,6 +89,7 @@
 5.2-17	尾行损坏一律	枚举最后一条多字节 JSON 记录内的每个截断点，验证 fsck、恢复及字节保留	!test_every_byte_cut_in_the_final_wal_record_fails_without_mutation
 5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-19	互不阻塞、零全量拷贝	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
+5.2-20	WAL 崩溃落盘	输入落盘后强杀进程，完整旧字节、离线 fsck 与下一轮续写均可用	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -136,3 +138,6 @@
 8.4-03	公共信封含	核实公共 Trace 字段、会话路由与终止时的实际使用量	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.4-04	遇 `EPIPE` 静默关闭	Trace 读端提前关闭仍可正常输出最终回复	!test_closed_trace_reader_does_not_interrupt_or_pollute_output
 8.4-05	`fold`（含 `node_id?`	折叠 Trace 逐字段对照本次 WAL 节点与摘要使用量	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
+8.4-06	显式激活、非阻塞	管道读端在线且写缓冲耗尽时，推理须独立完成	!test_full_trace_pipe_does_not_hold_inference_open #11
+8.4-07	公共信封含	通过真实 journal.sock 核对公共字段和单次推理事件序列	!test_journal_peer_observes_fresh_and_resumed_session_events #78
+8.4-08	`fresh_session`/	核实两次 journal 连接的 fresh_session、会话标识与配置	!test_journal_peer_observes_fresh_and_resumed_session_events
