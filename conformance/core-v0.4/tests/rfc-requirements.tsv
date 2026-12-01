@@ -84,6 +84,9 @@
 5.2-13	跨 `checkpoint` 仍可通过	验证压缩后的新窗口与旧叶上的冻结提示隔离	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
 5.2-15	树节点拓扑与不可变 Prefix	核对真实参考适配器请求的冻结前缀及 WAL 对话重放	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 5.2-16	时间与首行摘要	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
+5.2-17	尾行损坏一律	枚举最后一条多字节 JSON 记录内的每个截断点，验证 fsck、恢复及字节保留	!test_every_byte_cut_in_the_final_wal_record_fails_without_mutation
+5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model
+5.2-19	互不阻塞、零全量拷贝	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock

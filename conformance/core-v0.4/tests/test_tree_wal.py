@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import random
 import signal
 import subprocess
 import tempfile
@@ -239,3 +240,60 @@ class TreeWal(unittest.TestCase):
                 self.assertTrue(all(b"unique-summary" in out for out in outputs))
                 # RFC-ASSERT §5.2-16
                 self.assertNotEqual(outputs[0], outputs[1], "changing all node timestamps must change the summary")
+
+    # RFC §5.2-17 — 保留有效前缀，在最后一个真实 JSON 节点的每个内部字节位置截断，逐次检查恢复和 fsck。
+    def test_every_byte_cut_in_the_final_wal_record_fails_without_mutation(self):
+        self.turn(self.wal, '尾行 λ "quoted"\\path\nnext')
+        lines = self.wal.read_bytes().splitlines(keepends=True)
+        prefix = b"".join(lines[:-1])
+        payload = lines[-1].removesuffix(b"\n")
+        self.assertEqual(json.loads(payload)["role"], "assistant")
+        self.assertIn("尾行".encode(), payload)
+        self.request.unlink()
+        # Exclude the complete JSON record, its line terminator and the intact preceding prefix.
+        for offset in range(1, len(payload)):
+            with self.subTest(cut=offset, record_bytes=len(payload)):
+                damaged = prefix + payload[:offset]
+                self.wal.write_bytes(damaged)
+                verify = self.cli("fsck", self.wal)
+                resume = self.cli("-q", "-c", self.wal, "case.agent", "--", "recover")
+                # RFC-ASSERT §5.2-17
+                self.assertEqual((verify.returncode != 0, resume.returncode, self.request.exists(),
+                                  self.wal.read_bytes() == damaged), (True, 1, False, True))
+
+    # RFC §5.2-18 — 两条固定种子的操作序列交错选叶、默认续写和跨文件 fork，每轮 Provider 历史与独立模型比对。
+    # RFC §5.2-19 — 每次操作均检查非活动 WAL 的字节保持不变；对所有生成的文件执行真实 fsck。
+    def test_generated_fork_histories_match_independent_parent_path_model(self):
+        for seed in (17, 9407):
+            rng = random.Random(seed)
+            start = self.root / f"root-{seed}.wal"
+            self.assertEqual(self.turn(start, "root-answer"), [])
+            # Only ids come from disk. Expected histories derive solely from the operations issued by the test.
+            model = {start: {self.records(start)[-1]["id"]: ["root-answer"]}}
+            for step in range(1, 19):
+                with self.subTest(seed=seed, step=step):
+                    src = rng.choice(list(model))
+                    latest = next(reversed(model[src]))
+                    parent = rng.choice(list(model[src])) if step % 4 else latest
+                    expected = model[src][parent]
+                    previous = {path: path.read_bytes() for path in model}
+                    if step in (3, 7, 12, 16):
+                        dest = self.root / f"fork-{seed}-{step}.wal"
+                        self.success("fork", src, "--leaf", str(parent), "-o", dest)
+                        model[dest] = {}
+                        selector = None
+                    else:
+                        dest = src
+                        selector = None if step % 4 == 0 else parent
+                    answer = f"seed-{seed}-step-{step}"
+                    history = self.turn(dest, answer, selector)
+                    # RFC-ASSERT §5.2-18
+                    self.assertEqual(history, expected)
+                    leaf = self.records(dest)[-1]["id"]
+                    model[dest][leaf] = [*expected, answer]
+                    # RFC-ASSERT §5.2-19
+                    self.assertEqual({path: path.read_bytes() for path in previous if path != dest},
+                                     {path: data for path, data in previous.items() if path != dest})
+            for path in model:
+                # RFC-ASSERT §5.2-19
+                self.assertEqual(self.cli("fsck", path).returncode, 0, path.name)
