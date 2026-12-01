@@ -1,6 +1,10 @@
+3.1-09	`--sandbox[=best-effort|strict]`	Linux 实际系统调用证实 Shell 施加 Landlock，工作目录以外的未授权写入由内核拒绝	!test_linux_landlock_restricts_only_shell_writes #90
+3.1-10	`--sandbox[=best-effort|strict]`	仅在受测进程模拟 ENOSYS，检查 best-effort 诊断与 strict 启动中止	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable #90
 4.3-18	执行 `fsync`（`sync_data()`）关闭文件后	Linux 系统调用记录证明暂存文件写入后同步、关闭再发布	!test_send_syncs_and_closes_the_staged_file_before_publication
 4.3-19	执行推理并提交 WAL	Linux 核对入队认领、两次 WAL 同步与最终归档的顺序	!test_inbox_orders_both_wal_syncs_before_archiving #69
 4.3-24	投递所有 `Anix-Reply-To` 响应	捕获输出同步、归档与两次写入暂存、同步、关闭及发布应答的顺序	!test_inbox_orders_both_wal_syncs_before_archiving
 4.3-25	默认 `100ms`	Linux 单调时间测量默认和显式去抖，独立记录从扫描到认领的间隔	!test_default_and_explicit_debounce_delay_claim_after_discovery
 5.2-14	每轮或每批 Maildir 消息写入后执行	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
+7.1-04	[sandbox]	配置默认 strict 禁止在无 Landlock 时运行，CLI best-effort 覆盖后才能写入与调用 Provider	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable
 8.4-09	`cycle_end`（严格提交屏障	观察两次应答的原子发布后才写入 cycle_end，并与 WAL 叶子和批次 ID 交叉核对	!test_inbox_orders_both_wal_syncs_before_archiving
+R8-07	Linux Landlock 只读/读写隔离	真实文件对照 cwd、XDG 运行路径、/tmp 和其他路径的读写差异	!test_linux_landlock_restricts_only_shell_writes

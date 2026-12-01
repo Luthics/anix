@@ -55,3 +55,12 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 跨文件 WAL 用例覆盖路径中含 `#` 的真实分叉、同名目标争用、多文件与软链环、从旧叶续跑以及分支上的配置变化。工具配对用例对照同一份合成 WAL 的显式选叶与全量检查，跟踪旧分支工具 ID 错配漏报。[#87](https://github.com/Luthics/anix/issues/87)
 
 Maildir 用例通过独立对端检查取消等待后的目录清理、三种 stdout 契约下的同步答复，以及发送者、关联 ID 和退出值是否进入各自分段。媒体头用例将两张本地 PNG 和一封纯文本信合并成一个用户轮，在 WAL 和实际 Canonical IR 中比较路径引用。[#88](https://github.com/Luthics/anix/issues/88)
+
+Linux 系统调用套件还核对实际工具进程加载 Landlock 后的文件访问。测试用私有目录分别验证 cwd、XDG 运行目录和 `/tmp` 可写，以及普通路径的只读行为。另用 `strace` 仅在受测实例模拟内核返回 `ENOSYS`，覆盖 best-effort 降级和 strict 中止。
+
+静态发行用例在原生 x86_64 与 aarch64 Linux 构建同一应用提交。每个发行 ELF 都检查机器类型、可加载段和可执行位，排除解释器与动态依赖，并实际启动静态 `anix --version`。本机复测需要对应的 Rust musl target、`musl-gcc` 与 `readelf`。
+
+```sh
+CC_x86_64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py /path/to/anix --musl-target x86_64-unknown-linux-musl
+CC_aarch64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py /path/to/anix --musl-target aarch64-unknown-linux-musl
+```

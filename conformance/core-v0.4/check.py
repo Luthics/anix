@@ -13,22 +13,32 @@ SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
 index = runner["index"]
 CLOSED_TABLES = {"3.3": "字段", "4.1": "FD", "4.2": "环境变量", "5.3": "信号", "5.4": "退出码"}
+MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("application", type=Path, help="application checkout containing docs/RFC.md")
     parser.add_argument("--inventory", action="store_true", help="show RFC line coverage and unresolved lines without a build")
-    parser.add_argument("--linux-syscalls", action="store_true", help="run the Linux strace witnesses")
+    platform = parser.add_mutually_exclusive_group()
+    platform.add_argument("--linux-syscalls", action="store_true", help="run the Linux strace witnesses")
+    platform.add_argument("--musl-target", choices=MUSL_TARGETS, help="build and test a native musl release")
     args = parser.parse_args()
-    if args.linux_syscalls and not args.inventory and sys.platform != "linux":
-        parser.error("--linux-syscalls requires a native Linux environment with strace")
+    if not args.inventory:
+        if args.linux_syscalls and sys.platform != "linux":
+            parser.error("--linux-syscalls requires a native Linux environment with strace")
+        if args.musl_target and (sys.platform != "linux" or os.uname().machine != args.musl_target.split("-")[0]):
+            parser.error("--musl-target requires a native Linux environment with the selected architecture")
     app = args.application.resolve()
     spec = app / index["RFC"]
     runtime = app / index["RUNTIME"]
-    suite = SUITE / "linux" if args.linux_syscalls else SUITE
+    suite = SUITE
+    if args.linux_syscalls:
+        suite = SUITE / "linux"
+    if args.musl_target:
+        suite = SUITE / "linux-static"
     all_requirements = {}
-    for root, tables in [(SUITE, CLOSED_TABLES), (SUITE / "linux", {})]:
+    for root, tables in [(SUITE, CLOSED_TABLES), (SUITE / "linux", {}), (SUITE / "linux-static", {})]:
         version, catalog = index["read_requirements"](
             root, checked_tables=tables, spec_path=spec, runtime_path=runtime,
             runtime_tables={"R2": "组件"} if root == SUITE else {})
@@ -72,8 +82,11 @@ def main():
             print(file=out)
             for document in (index["RFC"], index["RUNTIME"]):
                 report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document}?plain=1")
-    artifacts = subprocess.check_output(["cargo", "build", "--locked", "--workspace", "--bins",
-                                         "--message-format=json-render-diagnostics"], cwd=app, text=True)
+    build = ["cargo", "build", "--locked", "--workspace", "--bins", "--message-format=json-render-diagnostics"]
+    if args.musl_target:
+        build.extend(("--release", "--target", args.musl_target))
+        os.environ["ANIX_RFC_MUSL_TARGET"] = args.musl_target
+    artifacts = subprocess.check_output(build, cwd=app, text=True)
     binaries = {msg["target"]["name"]: msg["executable"] for msg in map(json.loads, artifacts.splitlines())
                 if msg.get("reason") == "compiler-artifact" and msg.get("executable")}
     os.environ["ANIX_RFC_APPLICATION"] = str(app)

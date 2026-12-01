@@ -73,7 +73,7 @@ jobs:
       - name: Verify current RFC links and run every linked assertion
         if: ${{ !cancelled() }}
         run: python3 -B harness/conformance/core-v0.4/check.py application
-      - name: Observe Maildir and WAL sync order on Linux
+      - name: Verify Linux Maildir, WAL and Landlock syscalls
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           if ! command -v strace >/dev/null; then
@@ -81,3 +81,43 @@ jobs:
             sudo apt-get install --yes strace
           fi
           python3 -B harness/conformance/core-v0.4/check.py application --linux-syscalls
+
+  static:
+    name: Static musl (${{ matrix.target }})
+    needs: revision
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          path: application
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: application
+          key: static-${{ matrix.target }}
+      - name: Install native musl and ELF tools
+        shell: bash
+        run: |
+          if ! command -v musl-gcc || ! command -v readelf; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools binutils
+          fi
+      - name: Verify native static release
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: python3 -B harness/conformance/core-v0.4/check.py application --musl-target ${{ matrix.target }}

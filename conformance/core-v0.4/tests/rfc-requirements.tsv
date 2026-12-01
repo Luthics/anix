@@ -12,6 +12,8 @@
 3.1-04	以 `-` 开头的裸参数	直接执行 agent 文件时仍可使用参数分隔符	!test_executable_agent_by_path_and_name_with_live_tty
 3.1-05	anix --version	从两个真实安装入口运行已安装二进制的版本命令	!test_source_and_release_installers_publish_the_fhs_layout !test_both_installers_supply_a_parseable_initial_config
 3.1-06	anix --doctor	用公开自检入口进入配置、系统环境及默认 Provider 检查	!test_doctor_checks_valid_configuration_pipe_and_local_locking !test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path !test_doctor_reports_when_configured_loopback_provider_is_unreachable !test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid
+3.1-07	`--sandbox[=best-effort|strict]`	未知模式与非法配置类型均在进入运行时之前拒绝	!test_sandbox_rejects_invalid_cli_and_config_before_starting
+3.1-08	`--sandbox[=best-effort|strict]`	顺序运行三种公开写法，核对与平台能力相符的启动、关闭及退出状态	!test_sandbox_modes_follow_the_reported_platform_capability #90
 3.2-01	同时兼容	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	首行以 `#!` 开头时忽略该行	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	无 `---` 块时全文作为	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -133,7 +135,7 @@
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
-5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching
+5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting
 5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
 6.1-01	独立进程组	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock
@@ -245,3 +247,4 @@ R8-02	检查内核环境、配置文件	自检验证真实管道环境和私有�
 R8-03	权限位、`shell`	对损坏的运行目录、Shell 路径和可执行文件权限分别给出失败	!test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path
 R8-04	默认 Provider 连通性	用可达和拒绝连接的环回端点验收自检	!test_doctor_reports_when_configured_loopback_provider_is_unreachable #31
 R8-05	检查内核环境、配置文件	自检失败时保留占用目录路径的普通文件权限和内容	!test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid #81
+R8-06	Linux Landlock 只读/读写隔离	通过自检查到的能力与实际 Shell 调用判定参考平台的支持与降级	!test_sandbox_modes_follow_the_reported_platform_capability
