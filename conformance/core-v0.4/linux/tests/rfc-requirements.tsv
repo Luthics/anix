@@ -4,7 +4,8 @@
 4.3-19	5. **严格提交屏障**：`new → cur` → 追加 WAL（记录 `message_ids`）并 **`fsync`** → 执行推理并提交 WAL `fsync` → 移入 `done/` → 投递所有 `Anix-Reply-To` 响应 → 发出 `cycle_end` Trace 事件。	Linux 核对入队认领、两次 WAL 同步与最终归档的顺序	!test_inbox_orders_both_wal_syncs_before_archiving #69
 4.3-24	投递所有 `Anix-Reply-To` 响应	捕获输出同步、归档与两次写入暂存、同步、关闭及发布应答的顺序	!test_inbox_orders_both_wal_syncs_before_archiving
 4.3-25	默认 `100ms`	Linux 单调时间测量默认和显式去抖，独立记录从扫描到认领的间隔	!test_default_and_explicit_debounce_delay_claim_after_discovery
-5.2-14	每轮或每批 Maildir 消息写入后执行	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
+5.2-14	* **WAL 崩溃落盘**：每轮或每批 Maildir 消息写入后执行 `flush` + `sync_data()`（`fsync`）；消费自 `--inbox` 的 `message` 事件携带可选 `message_ids: string[]` 供崩溃重启去重。	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
+5.2-35	沿 `want_id -> parent_id` 单遍逆读	Linux 实际读取区间从 EOF 倒序行进且不重叠；大量兄弟记录不进入所选叶摘要	!test_old_leaf_reads_wal_in_one_reverse_pass_without_rereading_siblings
 7.1-04	[sandbox]	配置默认 strict 禁止在无 Landlock 时运行，CLI best-effort 覆盖后才能写入与调用 Provider	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable
 7.2-12	文件与目录属主（`st_uid`）	三个阶段分别改变文件和目录的真实 UID，允许当前用户及 root，拒绝其他属主	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
 7.2-13	违规时立即向 `fd 2` 报错	独立核对外来 UID 的诊断、75 和对应的钩子未执行	!test_all_hook_stages_check_the_owners_of_scripts_and_directories

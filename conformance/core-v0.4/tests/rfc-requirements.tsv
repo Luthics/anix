@@ -74,6 +74,7 @@
 3.4-27	* **通用调用参数注入**：如工具入参提供 `timeout_sec` / `kill_on_timeout`，按配置裁剪后注入 `ANIX_EXEC_TIMEOUT_SEC` 与 `ANIX_EXEC_KILL_ON_TIMEOUT`（并注入完整工具入参 JSON 至 `ANIX_TOOL_ARGS`）；	工具选项的省略和 false 与父环境的旧值隔离，完整嵌套 JSON 可逐项读回	!test_tool_execution_options_preserve_false_absence_and_complete_arguments #97
 3.4-28	* 非 `ANIX_` 前缀变量（如 `OPENAI_API_KEY`）保持常规继承。	普通标识及合成 OPENAI_API_KEY 按常规环境继承规则保留	!test_shell_environment_and_generic_tool_args
 3.4-29	配置合并严格遵循以下 **4 层显式优先级**（高覆盖低；严禁向上级目录隐式搜寻项目 `.anix/config.toml`）：	在多个上级路径和脚本旁放不同配置，观察缺省和显式路径各自选中的模型	!test_core_config_ignores_project_ancestors_until_explicitly_selected
+3.4-30	或目标 WAL 为空	显式选叶失败不创建原本不存在的 WAL，已有空文件保持 0 字节	!test_invalid_leaf_does_not_create_missing_wal_or_change_an_empty_one #98
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -126,42 +127,43 @@
 4.3-44	6. **`hold` 租约与 `--idle-timeout` 精确语义**：	两个租约分别按 ID 释放，持续活跃的租约阻止空闲退出	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-45	* 工具通过 `$ANIX_CTL` 发送 `{"op":"hold","id":"<id>","deadline_sec":<N>,"label":"..."}` 登记租约（可选 `{"op":"release","id":"<id>"}` 主动释放）；	从工具控制管道登记两个租约并主动释放其中一个，Trace 按 ID 核对	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
-5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
+5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
 5.1-03	全量压缩，写入	通过 SIGUSR1 触发的压缩在 WAL 留下 checkpoint	!test_usr1_compacts_before_next_inference
-5.1-04	工具对闭合对齐后	折叠实际工具结果时保留冻结提示并正确对齐工具调用	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
-5.1-05	优先 `[compact].bin`	外部摘要器优先并向下一请求提供真实摘要	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
+5.1-04	* `{"op":"fold","from_turn":N,"summary":"..."}` / 省略 `summary` 自动摘要：边界校验 + 工具对闭合对齐后，写入一条 `parent_id` 指向 `aligned_from` 之前保留节点的 `fold` 节点（含可选 `fold_usage` 与 `pruned_usage`），不修改头部冻结前缀。	折叠实际工具结果时保留冻结提示并正确对齐工具调用	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
+5.1-05	4. **可覆写压缩策略（`[compact]`）**：优先 `[compact].bin`（外部自定义压缩器，受 §7.2 `StrictModes` 校验），否则使用内置 Provider 压缩器（`tools: []`）。	外部摘要器优先并向下一请求提供真实摘要	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
 5.1-06	最后一条带 `usage` 的存活	最后一条未计量回复不能抹掉更早存活回复的 usage	!test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record
 5.1-07	无存活 `assistant` 时对整个活跃窗口	使用较新的计量基准，或以足够小的未计量窗口续跑	!test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record
-5.1-08	全量压缩，写入	通过真实 aclr 调用生成 checkpoint 和对应 Trace，续推理看到摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
+5.1-08	* `{"op":"compact"}`（以及 `SIGUSR1` 或 `Anix-Control: compact`）：全量压缩，写入 `checkpoint` 分节并重新执行 `pre-context.d/` 刷新冻结 `system_context`。	通过真实 aclr 调用生成 checkpoint 和对应 Trace，续推理看到摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 5.1-09	刷新冻结 `system_context`	Maildir 控制信重跑钩子，后续输入采用变化后的系统前缀	!test_maildir_compact_command_refreshes_context_before_later_input
-5.1-10	活跃分支维护单调递增	真实工具回喂的输出分别绑定各自递增的 turn_id	!test_trace_brackets_two_real_tools_between_provider_requests
+5.1-10	1. **Turn ID 锚点规则**：活跃分支维护单调递增 `turn_id`（从 `1` 开始）；工具输出由内核统一拼接 `[t<turn_id>] exit=<code>\n` 锚点。	真实工具回喂的输出分别绑定各自递增的 turn_id	!test_trace_brackets_two_real_tools_between_provider_requests
 5.1-11	含可选 `fold_usage	两次对同一范围折叠时摘要用量和已剪除窗口各记录一次	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
 5.1-12	优先 `[compact].bin	外部摘要程序优先于配置的第二 Provider，传入纯尾部及其闭合工具对	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary #42
 5.1-13	边界校验	跨 checkpoint 或超出当前工具轮的真实 -t 请求不折叠，工具反馈显示校验失败	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint #3
 5.1-14	活跃分支维护单调递增	缺少正整数 turn ID 的参考 CLI 拒绝写入控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
+5.1-15	3. **显式压缩与尾部折叠控制帧语义（通过 `$ANIX_CTL`）**：	实际 Shell 分别发送全量压缩与尾部折叠帧，观察真实 checkpoint 和 fold	!test_aclr_control_frame_commits_checkpoint_before_next_inference !test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
-5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
-5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
+5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
 5.2-04	全量校验 UTF-8	只含损坏记录的非空 WAL 必须报错	!test_fsck_rejects_a_file_containing_only_invalid_records #68
 5.2-05	拓扑序 `parent_id < id`	有效前缀后的文本或拓扑损坏必须报错	!test_fsck_rejects_corruption_after_a_valid_prefix
-5.2-06	尾行损坏一律	损坏尾行的两种恢复入口均保留原 WAL 并拒绝推理	!test_corrupt_tail_stops_resume_before_provider_dispatch
+5.2-06	* 尾行损坏一律 Fail-Closed 退出 `1`；	损坏尾行的两种恢复入口均保留原 WAL 并拒绝推理	!test_corrupt_tail_stops_resume_before_provider_dispatch
 5.2-07	未闭合 `tool_calls` 严格退出	显式恢复部分工具批次须拒绝，恢复闭合祖先后请求历史完整	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.2-08	`branch_base` 可达性	逐层检验祖先可达性与恢复后的重放	!test_fsck_follows_branch_base_references_beyond_the_immediate_parent
 5.2-09	旧线性格式/分节头	显式选取无效叶子时返回 2 并保留现有文件	!test_explicit_leaf_rejects_section_headers_missing_nodes_and_linear_wals
-5.2-10	本地文件系统与 `flock` 边界	持锁失败不写 WAL，释放后追加唯一的新输入	!test_wal_lock_conflict_timeout_then_success !test_unbounded_wal_lock_wait_remains_interruptible
+5.2-10	1. **本地文件系统与 `flock` 边界**：打开 `<file>` 时必须调用 `flock(LOCK_EX | LOCK_NB)`（或 `--lock-wait[=SEC]` 阻塞等锁）。**规范明确声明**：`flock` 并发保护与 WAL 原子性**仅承诺在本地 POSIX 文件系统上成立**（不承诺 NFS、SMB 或容器跨宿主机共享卷）。	持锁失败不写 WAL，释放后追加唯一的新输入	!test_wal_lock_conflict_timeout_then_success !test_unbounded_wal_lock_wait_remains_interruptible
 5.2-11	未知主版本必须 Fail-Closed	同主版本的新字段向前兼容，未知主版本保留输入并退出 2	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
 5.2-12	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠和原始两支均可完整重放，连接到保留的真实祖先	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.2-13	跨 `checkpoint` 仍可通过	验证压缩后的新窗口与旧叶上的冻结提示隔离	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
-5.2-15	树节点拓扑与不可变 Prefix	核对真实参考适配器请求的冻结前缀及 WAL 对话重放	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
-5.2-16	时间与首行摘要	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
+5.2-15	2. **树节点拓扑与不可变 Prefix**：	核对真实参考适配器请求的冻结前缀及 WAL 对话重放	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions !test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-16	* `anix log <WAL> [--leaf <ID>]`：输出树拓扑或指定分支链路摘要（`id`、`parent_id`、`type`/`role`、`turn_id`、时间与首行摘要）。	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
 5.2-17	尾行损坏一律	枚举最后一条多字节 JSON 记录内的每个截断点，验证 fsck、恢复及字节保留	!test_every_byte_cut_in_the_final_wal_record_fails_without_mutation
 5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model
-5.2-19	互不阻塞、零全量拷贝	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
+5.2-19	* 每个分支拥有独立文件与独立 `flock`，互不阻塞、零全量拷贝。	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-20	WAL 崩溃落盘	输入落盘后强杀进程，完整旧字节、离线 fsck 与下一轮续写均可用	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 5.2-21	首行写入 `branch_base` 节点	从相对软链分叉，选叶绑定到含空格、UTF-8 与 # 的绝对源路径，源文件保持不变	!test_fork_persists_an_absolute_reference_to_the_selected_leaf
 5.2-22	内置环检测防死循环	自引用、双文件环、软链回指及非法引用在验证、选叶、续跑和另建分叉时均被拒绝	!test_branch_base_cycles_and_broken_targets_fail_without_mutation
-5.2-23	支持真正的多进程并行分支探索	争用同一路径只生成一份完整 WAL，并发的不同目标各自通过验证与回放	!test_concurrent_forks_create_one_complete_file_per_destination
+5.2-23	3. **跨文件并行分叉（`anix fork`）**：	争用同一路径只生成一份完整 WAL，并发的不同目标各自通过验证与回放	!test_concurrent_forks_create_one_complete_file_per_destination
 5.2-24	工具对闭合性	正常与错配 ID 两份 WAL 的 EOF 均在健康兄弟分支，比较全量 fsck 与显式 log	!test_fsck_checks_tool_call_pairing_outside_the_active_leaf #87
 5.2-25	Config Drift 在当前分支尾部追加 `runtime_update`	改变实际输出与 Shell 契约后只追加一次，新旧分支保持各自的系统消息	!test_config_drift_appends_once_to_the_selected_wal_lineage
 5.2-26	首行写入 `branch_base` 节点	父 WAL 仍持锁时参考工具 fork 到独立文件，观测引用的最新闭合节点及未改写旧字节	!test_asub_forks_the_latest_closed_leaf_without_reading_sibling_history #91 #92
@@ -171,6 +173,12 @@
 5.2-30	checkpoint` 作为分支上的压缩屏障	检查点之后首个合法 turn 可折叠，保留冻结前缀和旧文件字节	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint
 5.2-31	* 为在不引入细粒度锁的前提下支持真正的多进程并行分支探索，`anix fork <SRC_WAL> [--leaf <ID>] -o <DST_WAL>` 创建新 WAL 文件，首行写入 `branch_base` 节点：	真实 fork 写出指向选定父叶的 branch_base，子进程恢复保持父 WAL 字节	!test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage
 5.2-32	供崩溃重启去重	沿 checkpoint 的实际父链检查 message_ids，并要求恢复后原记录与文件保持不变	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #96
+5.2-33	6. **单遍逆读回放与尾行 Fail-Closed**：	逐个恢复点验证显式选叶接受完整工具对并拒绝尚未闭合的工具批次	!test_default_resume_rewinds_only_incomplete_tool_groups
+5.2-34	* `anix fsck <WAL>`：全量校验 UTF-8、JSON 语法、`ir_version`、单调 `id`、拓扑序 `parent_id < id`、工具对闭合性、`branch_base` 可达性，异常返回非零退出码；	全量 fsck 检出不在活跃父链上的节点编号、父指针错误，并保留磁盘字节	!test_fsck_checks_id_and_parent_constraints_outside_the_active_leaf
+5.2-36	* Tree Mode 沿 `want_id -> parent_id` 单遍逆读，O(1) 跳过兄弟分支；显式 `--leaf <ID>` 对缺失/旧线性格式/分节头/未闭合 `tool_calls` 严格退出 `2`；默认续跑对未闭合 `tool_calls` 执行崩溃自愈并将 `head_id` 回退至最后存活节点；缺失 `id` 的历史线性 WAL 自动回退旧版线性回放。	默认回退只丢弃未闭合工具组，核对真实 IR、下一节点父 ID 与历史前缀	!test_default_resume_rewinds_only_incomplete_tool_groups
+5.2-37	5. **`ir_version` 迁移契约**：同一 `ir_version = 1` 内的新增字段必须保持可选前向兼容；若未来升级至 `ir_version = 2`，内核遇到未知主版本必须 Fail-Closed 退出 `2`，并由独立离线迁移工具转换，严禁运行时隐式原地改写旧 WAL。	只修改真实 branch_base 或 checkpoint 的协议版号，fsck 与默认续跑均拒绝	!test_unknown_versions_in_branch_bases_and_checkpoints_fail_closed
+5.2-38	* 首轮写入 `session_init`（`id: 1`）与冻结 `role: "system"`（`id: 2, parent_id: 1`）；Config Drift 在当前分支尾部追加 `runtime_update`；`fold` 通过 `parent_id` 直接回挂祖先节点；`checkpoint` 作为分支上的压缩屏障，跨 `checkpoint` 仍可通过 `--leaf` 回到旧分支。	首条初始化事件和冻结系统消息分别为 id 1 和 2，冻结内容进入实际 Provider	!test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-39	4. **WAL 检查与检视工具链（`anix fsck` / `anix log`）**：	fsck 验证实际多分支 WAL，两次 log 各显示选中叶而排除兄弟分支	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock

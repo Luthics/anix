@@ -53,10 +53,18 @@ class TreeWal(unittest.TestCase):
 
     # RFC §5.2-01 — 在同一文件从旧叶分叉再交替恢复；Provider 只收到所选祖先，追加时旧文件字节保持原样。
     # RFC §5.2-02 — 对照真实消息节点，逐个验证全文件 id 递增和分叉首个子节点的 parent_id。
+    # RFC §5.2-15 — 最先落盘的两个节点是初始化和冻结系统提示，根节点省略父指针，系统节点回挂根。
+    # RFC §5.2-38 — 首轮冻结节点的文本等于真实 Provider 看到的系统提示，节点 id 刚好为 2。
+    # RFC §5.2-39 — fsck 接受真实多分支 WAL；两次显式 log 分别显示所选叶而排除其兄弟。
     def test_interleaved_siblings_replay_only_the_selected_lineage(self):
         self.turn(self.wal, "ROOT")
         initial = self.records(self.wal)
-        self.assertEqual((initial[0]["id"], initial[1]["id"], initial[1]["parent_id"]), (1, 2, 1))
+        root, system = initial[:2]
+        frozen, = [row["text"] for row in self.records(self.request) if row.get("role") == "system"]
+        # RFC-ASSERT §5.2-15, §5.2-38
+        self.assertEqual((root["type"], root["id"], "parent_id" in root,
+                          system["type"], system["id"], system["parent_id"], system["role"], system["text"]),
+                         ("session_init", 1, False, "message", 2, 1, "system", frozen))
         root_id = initial[-1]["id"]
         leaves = {}
         for marker, parent, expected in [("A", root_id, ["ROOT"]), ("B", root_id, ["ROOT"]),
@@ -74,11 +82,13 @@ class TreeWal(unittest.TestCase):
                 self.assertEqual((ids, added[0]["parent_id"], added[-1]["parent_id"]),
                                  (sorted(set(ids)), leaf, added[-2]["id"]))
                 leaves[marker] = added[-1]["id"]
-        self.success("fsck", self.wal)
+        checked = self.cli("fsck", self.wal)
         for marker, excluded in [("A2", "B2"), ("B2", "A2")]:
-            log = self.success("log", self.wal, "--leaf", str(leaves[marker]))
-            self.assertIn(marker.encode(), log)
-            self.assertNotIn(excluded.encode(), log)
+            inspected = self.cli("log", self.wal, "--leaf", str(leaves[marker]))
+            # RFC-ASSERT §5.2-39
+            self.assertEqual((checked.returncode, inspected.returncode,
+                              marker.encode() in inspected.stdout, excluded.encode() in inspected.stdout),
+                             (0, 0, True, False), (checked.stderr, inspected.stderr))
 
     # RFC §5.2-03 — 两级 fork 各只写一个 branch_base，父文件独占锁保持期间孙分支仍可读取固定祖先并独立追加。
     def test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks(self):
@@ -131,6 +141,35 @@ class TreeWal(unittest.TestCase):
                 # RFC-ASSERT §5.2-05
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(self.wal.read_bytes(), raw)
+
+    # RFC §5.2-34 — 健康的文件尾点保持不变，逐次只破坏旧兄弟节点的一项拓扑约束。
+    def test_fsck_checks_id_and_parent_constraints_outside_the_active_leaf(self):
+        self.turn(self.wal, "ROOT")
+        base = self.records(self.wal)[-1]
+        prefix = self.wal.read_bytes()
+        sibling = {"type": "message", "role": "user", "text": "archived sibling", "ts": base["ts"],
+                   "turn_id": base["turn_id"] + 1, "id": base["id"] + 2, "parent_id": base["id"]}
+        active = dict(sibling, id=sibling["id"] + 1, text="good active leaf")
+        for label, fields, valid in [
+            ("valid gap", {}, True),
+            ("zero id", {"id": 0}, False),
+            ("duplicate id", {"id": base["id"]}, False),
+            ("zero parent", {"parent_id": 0}, False),
+            ("unknown earlier parent", {"parent_id": base["id"] + 1}, False),
+            ("self parent", {"parent_id": sibling["id"]}, False),
+            ("forward parent", {"parent_id": active["id"]}, False),
+            ("missing parent", {"parent_id": None}, False),
+        ]:
+            with self.subTest(mutation=label):
+                altered = dict(sibling, **fields)
+                if altered["parent_id"] is None:
+                    del altered["parent_id"]
+                raw = prefix + b"".join(json.dumps(row).encode() + b"\n" for row in (altered, active))
+                self.wal.write_bytes(raw)
+                checked = self.cli("fsck", self.wal)
+                # RFC-ASSERT §5.2-34
+                self.assertEqual((checked.returncode == 0, self.wal.read_bytes()), (valid, raw),
+                                 (checked.stdout, checked.stderr))
 
     # RFC §5.2-06 — 损坏尾行时默认续跑和显式选择较早叶子都应退出 1，Provider 没有收到请求且 WAL 字节不变。
     def test_corrupt_tail_stops_resume_before_provider_dispatch(self):
@@ -345,6 +384,17 @@ class TreeWal(unittest.TestCase):
                 # RFC-ASSERT §5.2-09
                 self.assertEqual((result.returncode, self.request.exists(), self.wal.read_bytes()),
                                  (2, False, original))
+
+    # RFC §3.4-30 — 对不存在和存在但为空的上下文分别选叶；两者都退出 2，并保留路径原始状态。
+    def test_invalid_leaf_does_not_create_missing_wal_or_change_an_empty_one(self):
+        missing, empty = self.root / "missing.wal", self.root / "empty.wal"
+        empty.touch(mode=0o600)
+        for path, expected in ((empty, b""), (missing, None)):
+            with self.subTest(path=path.name):
+                result = self.cli("-q", "-c", path, "--leaf", "1", "case.agent", "--", "resume")
+                disk = path.read_bytes() if path.exists() else None
+                # RFC-ASSERT §3.4-30
+                self.assertEqual((result.returncode, self.request.exists(), disk), (2, False, expected), result.stderr)
 
     # RFC §5.2-16 — 对同一路径、同一棵树只改节点时间，比较全树及指定叶子两种 log 输出，兼容不同时间格式。
     def test_log_summaries_expose_node_timestamps_in_both_views(self):

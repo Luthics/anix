@@ -2,6 +2,7 @@
 import json
 import os
 import shlex
+import subprocess
 import sys
 
 from offline_app import OfflineApp
@@ -68,7 +69,93 @@ class History(OfflineApp):
                     self.assertEqual(([e["text"] for e in ir if e.get("role") in ("user", "assistant")],
                                       self.wal.read_bytes()[:len(before)]), (["historic", "answer", "new"], before))
 
+    # RFC §5.2-33 — 对真实三工具轮枚举 0、1、2、3 个完整工具结果已落盘的恢复点。
+    # RFC §5.2-36 — 未完成工具组必须整组丢弃，下一轮接到最后闭合祖先；已闭合组完整保留。
+    def test_default_resume_rewinds_only_incomplete_tool_groups(self):
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, args=("clean history",))
+        ids = ["batch-one", "batch-two", "batch-three"]
+        frames = [tool_frames(f"printf tool-{i}", name)[0] for i, name in enumerate(ids)]
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([
+            [*frames, {"type": "done", "finish_reason": "tool_calls"}], text_frames("seed answer"),
+        ]))
+        self.success("-q", "-c", self.wal, args=("start the tool batch",))
+        responses.unlink()
+
+        lines = self.wal.read_bytes().splitlines(keepends=True)
+        seed = [json.loads(line) for line in lines]
+        call_index, = [i for i, row in enumerate(seed) if row.get("tool_calls")]
+        calls = seed[call_index]
+        results = seed[call_index + 1:call_index + 4]
+        self.assertEqual([row.get("tool_call_id") for row in results], ids)
+        closed_parent = calls["parent_id"]
+        for count in range(len(ids) + 1):
+            with self.subTest(persisted_tool_results=count):
+                cutoff = call_index + 1 + count
+                raw = b"".join(lines[:cutoff])
+                latest = seed[cutoff - 1]["id"]
+                complete = count == len(ids)
+                self.wal.write_bytes(raw)
+                selector = self.invoke("-q", "-c", self.wal, "--leaf", str(latest), args=("try strict",))
+                # RFC-ASSERT §5.2-33
+                self.assertEqual((selector.returncode, self.calls.exists()),
+                                 ((0, True) if complete else (2, False)), selector.stderr)
+
+                self.wal.write_bytes(raw)
+                self.success("-q", "-c", self.wal, args=("resume now",))
+                request = self.records(self.calls)[0]["ir"]
+                replayed_calls = [tc["id"] for row in request for tc in row.get("tool_calls", [])]
+                replayed_results = [row["tool_call_id"] for row in request if row.get("role") == "tool"]
+                first_new = self.records(self.wal)[cutoff]
+                # RFC-ASSERT §5.2-36
+                self.assertEqual((replayed_calls, replayed_results, first_new["parent_id"], first_new.get("text"),
+                                  first_new["id"] > latest, self.wal.read_bytes().startswith(raw)),
+                                 (ids if complete else [], ids if complete else [],
+                                  latest if complete else closed_parent, "resume now", True, True))
+
+    # RFC §5.2-37 — 从真实 fork 和压缩写出两种分节头。只改 ir_version，fsck 和正常续跑均拒绝未来版本。
+    def test_unknown_versions_in_branch_bases_and_checkpoints_fail_closed(self):
+        def wal_command(*args):
+            return subprocess.run([self.binary, *args], cwd=self.root, env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, args=("ancestor",))
+        child = self.root / "child.wal"
+        fork = wal_command("fork", self.wal, "-o", child)
+        self.assertEqual(fork.returncode, 0, fork.stderr)
+        parent = self.wal.read_bytes()
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([
+            tool_frames(aclr_command("-s"), "compact-version"),
+            text_frames("checkpoint version summary"),
+            text_frames("checkpoint answer"),
+        ]))
+        comp_wal = self.root / "compact.wal"
+        comp_wal.write_bytes(parent)
+        self.success("-q", "-c", comp_wal, "--no-compact", args=("compact me",))
+        responses.unlink()
+
+        for path, kind in ((child, "branch_base"), (comp_wal, "checkpoint")):
+            with self.subTest(section_type=kind):
+                events = self.records(path)
+                target, = [row for row in events if row["type"] == kind]
+                self.assertEqual(target["ir_version"], 1)
+                verified = wal_command("fsck", path)
+                self.assertEqual(verified.returncode, 0, verified.stderr)
+                target["ir_version"] = 2
+                future = b"".join(json.dumps(row).encode() + b"\n" for row in events)
+                path.write_bytes(future)
+                verified = wal_command("fsck", path)
+                resumed = self.invoke("-q", "-c", path, args=("future version",))
+                # RFC-ASSERT §5.2-37
+                self.assertEqual((verified.returncode != 0, resumed.returncode, self.calls.exists(),
+                                  path.read_bytes(), self.wal.read_bytes()),
+                                 (True, 2, False, future, parent), (verified.stderr, resumed.stderr))
+
     # RFC §5.1-04 — 从一个真实 tool 结果开始折叠，向前对齐至配对 assistant，并保留冻结系统提示。
+    # RFC §5.1-15 — aclr -t 从真实 Shell 的控制侧信道触发折叠，验证手工与自动摘要均可持久化。
     # RFC §5.2-12 — fold.parent_id 指向保留的祖先；从新叶恢复看到摘要，显式恢复旧叶仍可重放原工具对。
     # RFC §8.4-05 — 对照本次追加的 WAL 节点，核实 fold Trace 的 node_id、parent_id 及自动摘要的使用量。
     # RFC §6.2-11 — 真实 aclr 分别传非空摘要或省略摘要。只有第二种会调用无工具摘要 Provider。
@@ -103,7 +190,7 @@ class History(OfflineApp):
                 self.assertEqual((tool_names(calls), fold["summary"], result.stdout),
                                  ([["shell"], [], ["shell"]] if auto else [["shell"], ["shell"]],
                                   summary, b"after-fold"))
-                # RFC-ASSERT §5.1-04
+                # RFC-ASSERT §5.1-04, §5.1-15
                 self.assertEqual((fold["from_turn"], fold["summary"], [r["text"] for r in end_ir if r.get("role") == "system"],
                                   [r for r in end_ir if r.get("role") == "tool"]),
                                  (old_call["turn_id"], summary, [frozen], []))
@@ -341,6 +428,7 @@ for line in sys.stdin.buffer:
 
     # RFC §6.2-07 — 模型调用实际 aclr -s，通过 ANIX_CTL 请求压缩；下一轮先请求 tools=[] 摘要，再恢复带工具推理。
     # RFC §5.1-08 — ACLR 触发的压缩写真实 checkpoint，之后的 Provider 请求看到新摘要。
+    # RFC §5.1-15 — aclr -s 由真实 Shell 发送全量压缩帧，内核提交 checkpoint 后才开始下一轮推理。
     # RFC §R5-08 — 核对参考 aclr -s 触发的分节 ID 和真正进入 Provider 的摘要。
     def test_aclr_control_frame_commits_checkpoint_before_next_inference(self):
         self.script({"shell": "/bin/sh"})
@@ -357,6 +445,6 @@ for line in sys.stdin.buffer:
         checkpoint, = [row for row in self.records(self.wal) if row["type"] == "checkpoint"]
         compact, = [row for row in self.records(self.trace) if row["type"] == "compact"]
         text = [row.get("text", "") for row in calls[-1]["ir"][1:]]
-        # RFC-ASSERT §5.1-08, §R5-08
+        # RFC-ASSERT §5.1-08, §5.1-15, §R5-08
         self.assertEqual(("compact summary" in "\n".join(text), compact.get("checkpoint_node_id")),
                          (True, checkpoint["id"]))
