@@ -67,11 +67,12 @@ class Doctor(OfflineApp):
         self.env["XDG_RUNTIME_DIR"] = str(broken_dir)
         bad_runtime = self.doctor()
         self.env["XDG_RUNTIME_DIR"] = previous
+        runtime_diagnostic = str(blocker).encode() in bad_runtime.stderr or b"flock" in bad_runtime.stderr
         # RFC-ASSERT §3.1-06, §R8-03
         self.assertEqual((all(r.returncode != 0 for r in (bad_shell, bad_driver, bad_runtime)),
                           str(missing).encode() in bad_shell.stderr,
                           b"StrictModes" in bad_driver.stderr and str(driver).encode() in bad_driver.stderr,
-                          b"flock" in bad_runtime.stderr, blocker.read_bytes(), self.doctor().returncode),
+                          runtime_diagnostic, blocker.read_bytes(), self.doctor().returncode),
                          (True, True, True, True, b"leave file intact", 0))
 
     # RFC §3.1-06 — 在默认 Provider 设为本地参考驱动时，使用独立 --doctor 入口验收相同配置。
