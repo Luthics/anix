@@ -33,6 +33,7 @@
 3.4-06	永不作为自身配置读取	伪造的父 ANIX_INBOX 不启用队列也不继续传给工具	!test_shell_environment_and_generic_tool_args
 3.4-07	启动期静态校验	错误 shell、输出和 leaf 组合均在 Provider 调度与写入 WAL 前被拒绝	!test_static_combinations_fail_before_wal_or_driver_use
 3.4-08	非阻断警告	观察两项静态告警仍允许推理且仅在适用时出现	!test_static_warnings_do_not_abort_dispatch
+3.4-09	按 `CLI --param	逐进程更换 instructions，实际 HTTP 请求与持久化历史保持清晰边界	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors
@@ -79,6 +80,8 @@
 5.2-11	未知主版本必须 Fail-Closed	同主版本的新字段向前兼容，未知主版本保留输入并退出 2	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
 5.2-12	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠和原始两支均可完整重放，连接到保留的真实祖先	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.2-13	跨 `checkpoint` 仍可通过	验证压缩后的新窗口与旧叶上的冻结提示隔离	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
+5.2-15	树节点拓扑与不可变 Prefix	核对真实参考适配器请求的冻结前缀及 WAL 对话重放	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
+5.2-16	时间与首行摘要	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -99,6 +102,7 @@
 6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
 6.2-05	校验 MIME 白名单后原样附加	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
+6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
@@ -107,6 +111,10 @@
 7.2-04	退出 `126` 软拒绝并回喂模型	分别检查前置钩子的软拒绝、非零中止及超时	!test_tool_hook_status_and_timeout_boundaries
 7.2-05	非零或超时 Fail-Open	后置钩子的失败与超时均产生警告并保留工具交付	!test_tool_hook_status_and_timeout_boundaries
 7.2-06	全量 `compact` 重建系统前缀前执行	在冻结提示中记录首次加载与重建时的独立 hook 输出	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
+7.2-07	严禁存在 group/world 写权限	文件与钩子目录分别触发权限拒绝，修正权限后执行	!test_hook_file_and_directory_write_permissions_control_admission
+7.2-08	违规时立即向 `fd 2` 报错	当前用户的正常资源可运行，权限拒绝使用 stderr 和 75	!test_hook_file_and_directory_write_permissions_control_admission
+7.2-09	外部 `[compact].bin` 或自定义	核对 Provider 和摘要器的权限门禁均阻止执行	!test_custom_provider_and_compactor_require_private_write_permissions
+7.2-10	截断至 32 KiB	字节上限前后与多字节字符不会破坏 post-tool 输入 JSON	!test_post_tool_output_limit_is_measured_in_utf8_bytes
 8.1-01	第 1 行 `header`	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
 8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.1-03	仅传 `{mime, path}` 延迟读盘	核对 Provider 端真实附件结构及延迟读取	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
@@ -114,6 +122,7 @@
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-04	上游不支持多模态输入时	直接消费 RFC 原文的不可重试错误帧，验证真实重试次数	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives #73
+8.2-05	保持 `coprocess`（默认）	发行包 Responses 驱动通过协进程与 Core 工作，使用离线服务验证 Runtime §6	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf

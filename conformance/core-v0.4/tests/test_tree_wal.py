@@ -225,3 +225,17 @@ class TreeWal(unittest.TestCase):
                 # RFC-ASSERT §5.2-09
                 self.assertEqual((result.returncode, self.request.exists(), self.wal.read_bytes()),
                                  (2, False, original))
+
+    # RFC §5.2-16 — 对同一路径、同一棵树只改节点时间，比较全树及指定叶子两种 log 输出，兼容不同时间格式。
+    def test_log_summaries_expose_node_timestamps_in_both_views(self):
+        self.turn(self.wal, "unique-summary")
+        nodes = self.records(self.wal)
+        for options in ([], ["--leaf", str(nodes[-1]["id"])]):
+            with self.subTest(options=options):
+                outputs = []
+                for ts in ("2001-01-03T04:05:06Z", "2031-09-21T12:14:16Z"):
+                    self.wal.write_text("".join(json.dumps(dict(n, ts=ts)) + "\n" for n in nodes))
+                    outputs.append(self.success("log", self.wal, *options))
+                self.assertTrue(all(b"unique-summary" in out for out in outputs))
+                # RFC-ASSERT §5.2-16
+                self.assertNotEqual(outputs[0], outputs[1], "changing all node timestamps must change the summary")

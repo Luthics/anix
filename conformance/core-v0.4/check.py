@@ -64,12 +64,13 @@ def main():
                     print(f"| [§{req.id}]({anchor}) | [{case.name}]({file}#L{case.line}) | {links} |", file=out)
             print(file=out)
             report_inventory(spec, all_requirements, out, f"{repo}/blob/{revision}/docs/RFC.md?plain=1")
-    artifacts = subprocess.check_output(["cargo", "build", "--locked", "-p", "anix-core", "-p", "anix-tools",
+    artifacts = subprocess.check_output(["cargo", "build", "--locked", "-p", "anix-core", "-p", "anix-tools", "-p", "anix-providers",
                                          "--bins", "--message-format=json-render-diagnostics"], cwd=app, text=True)
     binaries = {msg["target"]["name"]: msg["executable"] for msg in map(json.loads, artifacts.splitlines())
                 if msg.get("reason") == "compiler-artifact" and msg.get("executable")}
     os.environ["ANIX_RFC_APPLICATION"] = str(app)
     os.environ["ANIX_RFC_BINARY"] = binaries["anix"]
+    os.environ["ANIX_RFC_PROVIDER"] = binaries["anix-provider"]
     os.environ["ANIX_RFC_ACLR"] = binaries["aclr"]
     runner["run_witnesses"](suite, cases)
 

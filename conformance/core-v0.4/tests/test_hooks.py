@@ -199,3 +199,52 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
                                          (0, True, True, True))
                 finally:
                     hook.unlink()
+
+    # RFC §7.2-07 — 逐一设置普通文件或钩子目录的 group/write、other/write；已拒绝的钩子不得获得执行机会。
+    # RFC §7.2-08 — 受检资源由当前用户拥有时，去掉共享写权限即可恢复；拒绝时应向 stderr 诊断并退出 75。
+    def test_hook_file_and_directory_write_permissions_control_admission(self):
+        hook = self.install("pre-context.d", "10-observe", ": > hook-ran\ncat\n", shell=True)
+        marker = self.root / "hook-ran"
+        for fm, dm in ((0o700, 0o700), (0o720, 0o700), (0o702, 0o700), (0o700, 0o720), (0o700, 0o702),
+                       (0o755, 0o755)):
+            with self.subTest(file=oct(fm), directory=oct(dm)):
+                marker.unlink(missing_ok=True)
+                hook.chmod(fm)
+                hook.parent.chmod(dm)
+                r = self.invoke("-q")
+                denied = bool((fm | dm) & 0o022)
+                # RFC-ASSERT §7.2-07, §7.2-08
+                self.assertEqual((r.returncode, bool(r.stderr), marker.exists(), self.calls.exists()),
+                                 (75, True, False, False) if denied else (0, False, True, True))
+
+    # RFC §7.2-09 — 对自定义 Provider 和外部摘要器使用相同权限门禁，拒绝后不执行受检外部程序。
+    def test_custom_provider_and_compactor_require_private_write_permissions(self):
+        driver = self.root / "first"
+        driver.chmod(0o722)
+        r = self.invoke("-q")
+        # RFC-ASSERT §7.2-09
+        self.assertEqual((r.returncode, bool(r.stderr), self.calls.exists()), (75, True, False))
+        driver.chmod(0o700)
+        compact = self.root / "summary-helper"
+        compact.write_text("#!/bin/sh\ncat > summary-input\nprintf summary\n")
+        compact.chmod(0o722)
+        self.configure(extra=f'[compact]\nbin="{compact}"')
+        r = self.invoke("-q", "--compact-threshold", "1")
+        # RFC-ASSERT §7.2-09
+        self.assertEqual((r.returncode, bool(r.stderr), (self.root / "summary-input").exists(), self.calls.exists()),
+                         (75, True, False, False))
+
+    # RFC §7.2-10 — 用 32 KiB 前后各一字节及跨 UTF-8 边界的工具输出，验证 post-tool JSON 中的字节上限。
+    def test_post_tool_output_limit_is_measured_in_utf8_bytes(self):
+        hook_input = self.root / "hook-payload"
+        self.install("post-tool.d", "10-capture", "cat > hook-payload\n", shell=True)
+        self.prepare_tool("cat tool-text")
+        cap = 32 * 1024
+        for text in ("x" * (cap - 1), "x" * cap, "x" * (cap + 1), "字" * (cap // 3 + 1)):
+            with self.subTest(size=len(text.encode()), unit=text[0]):
+                (self.root / "tool-text").write_text(text)
+                self.success()
+                observed = json.loads(hook_input.read_bytes())["output"].encode()
+                wanted = text.encode()[:cap].decode(errors="ignore").encode()
+                # RFC-ASSERT §7.2-10
+                self.assertEqual(observed, wanted)

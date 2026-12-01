@@ -113,3 +113,28 @@ class ProviderWire(OfflineApp):
             os.close(write)
         # RFC-ASSERT §8.4-04
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"answer", b""))
+
+    # RFC §6.2-06 — 生成含 LF 共 63999 与 65538 字节的 UTF-8 帧，分别观察低于/高于两种 KB 口径的附件。
+    def test_control_frame_size_accepts_small_and_never_delivers_oversize(self):
+        self.configure_mode("oneshot")
+        frames = self.root / "responses.json"
+        cmd = 'cat control-frame > "$ANIX_CTL"'
+        tool = {"type": "tool_call", "id": "size", "name": "shell", "arguments": {"cmd": cmd}}
+        frames.write_text(json.dumps([[tool, {"type": "done", "finish_reason": "tool_calls"}],
+                                      [{"type": "text_delta", "text": "ok"}, {"type": "done", "finish_reason": "stop"}]]))
+        for size in (63999, 65538):
+            with self.subTest(bytes_including_lf=size):
+                media = {"op": "media", "mime": "image/png", "path": str(self.root / "frame-image"), "source": ""}
+                def encode():
+                    return (json.dumps(media, separators=(",", ":")) + "\n").encode()
+                media["source"] = "x" * (size - len(encode()))
+                wire = encode()
+                self.assertEqual(len(wire), size)
+                (self.root / "control-frame").write_bytes(wire)
+                r = self.invoke()
+                calls = self.records(self.calls)
+                attachments = [m for c in calls[1:] for msg in c["ir"] for m in msg.get("media", [])]
+                # RFC-ASSERT §6.2-06
+                self.assertEqual(attachments, [{"mime": "image/png", "path": media["path"]}] if size == 63999 else [])
+                if size == 63999:
+                    self.assertEqual(r.returncode, 0, r.stderr)
