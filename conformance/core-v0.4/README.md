@@ -62,6 +62,8 @@ Maildir 用例通过独立对端检查取消等待后的目录清理、三种 st
 
 Linux 系统调用套件还核对实际工具进程加载 Landlock 后的文件访问。测试用私有目录分别验证 cwd、XDG 运行目录和 `/tmp` 可写，以及普通路径的只读行为。另用 `strace` 仅在受测实例模拟内核返回 `ENOSYS`，覆盖 best-effort 降级和 strict 中止。
 
+同一 Linux 套件用临时文件变换实际 `st_uid`，对照当前用户、root 与外来 UID，检查三个钩子阶段、Provider 和外部压缩器的 `StrictModes`。用例保持文件模式不变，运行结束后恢复夹具属主。以普通用户运行时，夹具创建使用 `sudo -n chown`。
+
 静态发行用例在原生 x86_64 与 aarch64 Linux 构建同一应用提交。每个发行 ELF 都检查机器类型、可加载段和可执行位，排除解释器与动态依赖，并实际启动静态 `anix --version`。本机复测需要对应的 Rust musl target、`musl-gcc` 与 `readelf`。
 
 ```sh

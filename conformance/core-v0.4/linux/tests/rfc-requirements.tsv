@@ -6,5 +6,9 @@
 4.3-25	默认 `100ms`	Linux 单调时间测量默认和显式去抖，独立记录从扫描到认领的间隔	!test_default_and_explicit_debounce_delay_claim_after_discovery
 5.2-14	每轮或每批 Maildir 消息写入后执行	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
 7.1-04	[sandbox]	配置默认 strict 禁止在无 Landlock 时运行，CLI best-effort 覆盖后才能写入与调用 Provider	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable
+7.2-12	文件与目录属主（`st_uid`）	三个阶段分别改变文件和目录的真实 UID，允许当前用户及 root，拒绝其他属主	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
+7.2-13	违规时立即向 `fd 2` 报错	独立核对外来 UID 的诊断、75 和对应的钩子未执行	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
+7.2-14	外部 `[compact].bin` 或自定义	对真正 Provider 与压缩器改变可执行文件属主而保持相同权限位	!test_the_provider_and_external_compactor_check_executable_ownership
+7.2-15	违规时立即向 `fd 2` 报错	可执行文件因外来 UID 被阻止时诊断准确，子进程及其最终交付均未发生	!test_the_provider_and_external_compactor_check_executable_ownership
 8.4-09	`cycle_end`（严格提交屏障	观察两次应答的原子发布后才写入 cycle_end，并与 WAL 叶子和批次 ID 交叉核对	!test_inbox_orders_both_wal_syncs_before_archiving
 R8-07	Linux Landlock 只读/读写隔离	真实文件对照 cwd、XDG 运行路径、/tmp 和其他路径的读写差异	!test_linux_landlock_restricts_only_shell_writes
