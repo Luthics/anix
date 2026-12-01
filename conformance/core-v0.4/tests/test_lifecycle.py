@@ -261,6 +261,7 @@ class Lifecycle(OfflineApp):
     # RFC §6.2-03 — 同一个外部工具提交两个 hold 帧并显式 release 其中一个，Trace 可逐个核对 ID。
     # RFC §4.3-16 — 无关的 In-Reply-To 不得释放剩余租约；匹配的回信释放它，随后允许 idle 正常退出。
     # RFC §8.4-02 — 每次进入 idle 的 Trace active_holds 必须反映当时剩余租约数。
+    # RFC §6.2-13 — 实际工具发送 hold 和 release，Core 根据每条帧的 ID 独立管理租约。
     def test_explicit_and_correlated_releases_only_remove_the_matching_lease(self):
         controls = [{"op": "hold", "id": "A", "deadline_sec": 30}, {"op": "hold", "id": "B", "deadline_sec": 30},
                     {"op": "release", "id": "B"}]
@@ -274,7 +275,7 @@ class Lifecycle(OfflineApp):
             self.wait_for_idle(count)
         rc = self.child.wait(timeout=6)
         events = self.events()
-        # RFC-ASSERT §6.2-03
+        # RFC-ASSERT §6.2-03, §6.2-13
         self.assertEqual([e["id"] for e in events if e["type"] == "hold_started"], ["A", "B"])
         # RFC-ASSERT §4.3-16
         self.assertEqual(([e["id"] for e in events if e["type"] == "hold_released"], rc), (["B", "A"], 0))

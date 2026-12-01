@@ -14,6 +14,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 §3.1 的核心 CLI 选项也按完整原文逐条检查。新增选项、只留下 issue 引用、改用能匹配旧文本片段的短锚点，都会让检查失败。覆盖从实际参数入口验证，并按场景连到同组的 Provider 请求、Trace、WAL 或 Maildir 断言。
 
+Core §6.2 的控制帧列表和 Runtime §5 的辅助工具列表采用相同的全文锚点检查。两个文档分别要求真实断言。即使新增帧或工具同时漏写了测试和清单，CI 也会定位到对应原文。
+
 Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。Linux 的附加用例用 `strace` 直接观察同一批次的暂存文件同步、关闭、改名和 WAL 两次同步。运行命令如下。
 
 ```sh
@@ -68,3 +70,5 @@ CC_aarch64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py
 ```
 
 `asub` 用例从真实 Core 工具调用分别启动同步、跨 WAL 分叉和后台子进程。父子使用独立的本地 Provider 请求记录。后台子 Provider 通过套接字暂停，直到父进程已带活跃租约跨过空闲期限才放行，再核对 Maildir 通知、Trace、WAL 和实际日志。生命周期扩展及父会话变量的对外契约分别在 [#91](https://github.com/Luthics/anix/issues/91) 和 [#92](https://github.com/Luthics/anix/issues/92) 跟踪。
+
+尾部折叠由真实 `aclr -t` 经 Core 控制管道发起，并对照手工和自动摘要、工具对齐、检查点范围以及外部压缩器的实际输入与失败反馈。嵌套折叠用已知五字段用量逐项核对累计账目，同一 WAL 重启三次比较原始叶与两次折叠后的历史。会话范围错误的状态，以及同一个工具提交多帧时的顺序，在 [#3](https://github.com/Luthics/anix/issues/3) 和 [#40](https://github.com/Luthics/anix/issues/40) 跟踪。

@@ -7,15 +7,36 @@ import sys
 from offline_app import OfflineApp
 
 
-def tool_frames(cmd, name):
+def tool_frames(cmd, name, *, usage=None):
+    measured = {"input_tokens": 23, "output_tokens": 5} if usage is None else usage
     return [{"type": "tool_call", "name": "shell", "id": name, "arguments": {"cmd": cmd}},
-            {"type": "usage", "input_tokens": 23, "output_tokens": 5},
+            {"type": "usage", **measured},
             {"type": "done", "finish_reason": "tool_calls"}]
 
 
-def text_frames(text):
-    return [{"type": "text_delta", "text": text}, {"type": "usage", "input_tokens": 7, "output_tokens": 3},
+def text_frames(text, *, usage=None):
+    measured = {"input_tokens": 7, "output_tokens": 3} if usage is None else usage
+    return [{"type": "text_delta", "text": text}, {"type": "usage", **measured},
             {"type": "done", "finish_reason": "stop"}]
+
+
+def aclr_command(*args):
+    return shlex.join([os.environ["ANIX_RFC_ACLR"], *args])
+
+
+def tool_names(requests):
+    return [[tool["name"] for tool in request["ir"][0]["tools"]] for request in requests]
+
+
+USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+
+
+def metered(*amounts):
+    return dict(zip(USAGE_FIELDS, amounts, strict=True))
+
+
+def sum_usage(*reports):
+    return {field: sum(report[field] for report in reports) for field in USAGE_FIELDS}
 
 
 class History(OfflineApp):
@@ -50,6 +71,8 @@ class History(OfflineApp):
     # RFC §5.1-04 — 从一个真实 tool 结果开始折叠，向前对齐至配对 assistant，并保留冻结系统提示。
     # RFC §5.2-12 — fold.parent_id 指向保留的祖先；从新叶恢复看到摘要，显式恢复旧叶仍可重放原工具对。
     # RFC §8.4-05 — 对照本次追加的 WAL 节点，核实 fold Trace 的 node_id、parent_id 及自动摘要的使用量。
+    # RFC §6.2-11 — 真实 aclr 分别传非空摘要或省略摘要。只有第二种会调用无工具摘要 Provider。
+    # RFC §R5-09 — -t 实际触发 Core 写入摘要；手工摘要的 UTF-8 和内嵌空白保持原样。
     def test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf(self):
         self.script({"shell": "/bin/sh"})
         replies = self.root / "responses.json"
@@ -58,30 +81,35 @@ class History(OfflineApp):
                 self.wal.unlink(missing_ok=True)
                 replies.write_text(json.dumps([tool_frames("printf ORIGINAL_TOOL", "original"), text_frames("OLD")]))
                 self.success("-c", self.wal, args=("historic",))
+                prefix = self.wal.read_bytes()
                 old = self.records(self.wal)
                 old_leaf = old[-1]["id"]
                 old_tool, = [r for r in old if r.get("role") == "tool"]
                 old_call, = [r for r in old if r.get("tool_calls")]
                 frozen, = [r["text"] for r in old if r.get("role") == "system"]
-                frame = {"op": "fold", "from_turn": old_tool["turn_id"]}
-                summary = "auto摘要" if auto else "manual摘要"
-                if not auto:
-                    frame["summary"] = summary
-                cmd = "cat > \"$ANIX_CTL\" <<'FRAME'\n" + json.dumps(frame) + "\nFRAME"
+                summary = "auto摘要" if auto else '手工摘要 "原始"\n\t下一行'
+                arguments = [] if auto else [summary]
+                cmd = aclr_command("-t", str(old_tool["turn_id"]), *arguments)
                 responses = [tool_frames(cmd, "fold-request")]
                 if auto:
                     responses.append(text_frames(summary))
                 responses.append(text_frames("after-fold"))
                 replies.write_text(json.dumps(responses))
-                self.success("-c", self.wal, args=("fold-now",))
+                result = self.success("-c", self.wal, "--no-compact", args=("fold-now",))
                 fold, = [r for r in self.records(self.wal) if r["type"] == "fold"]
-                end_ir = self.records(self.calls)[-1]["ir"]
+                calls = self.records(self.calls)
+                end_ir = calls[-1]["ir"]
+                # RFC-ASSERT §6.2-11, §R5-09
+                self.assertEqual((tool_names(calls), fold["summary"], result.stdout),
+                                 ([["shell"], [], ["shell"]] if auto else [["shell"], ["shell"]],
+                                  summary, b"after-fold"))
                 # RFC-ASSERT §5.1-04
                 self.assertEqual((fold["from_turn"], fold["summary"], [r["text"] for r in end_ir if r.get("role") == "system"],
                                   [r for r in end_ir if r.get("role") == "tool"]),
                                  (old_call["turn_id"], summary, [frozen], []))
                 # RFC-ASSERT §5.2-12
-                self.assertEqual(fold["parent_id"], old_call["parent_id"])
+                self.assertEqual((fold["parent_id"], self.wal.read_bytes().startswith(prefix)),
+                                 (old_call["parent_id"], True))
                 event, = [e for e in self.records(self.trace) if e["type"] == "fold"]
                 # RFC-ASSERT §8.4-05
                 self.assertEqual((event["node_id"], event["parent_id"], event.get("fold_usage")),
@@ -98,6 +126,154 @@ class History(OfflineApp):
                 self.assertEqual(([r["tool_call_id"] for r in ancestor if r.get("role") == "tool"],
                                   any(summary in r.get("text", "") for r in current),
                                   any(summary in r.get("text", "") for r in ancestor)), (["original"], True, False))
+
+    # RFC §5.1-11 — 第二次折叠包含第一次摘要及其已折叠用量。五个字段按独立账目相加且不会重复累计。
+    # RFC §5.2-28 — 同一 WAL 选择最新、第一次折叠或原始叶子后，各自恢复正确摘要与分支用量。
+    # RFC §8.2-13 — 真实嵌套自动/手工折叠前后的 Provider 用量按包含式五字段原样聚合。
+    def test_nested_aclr_folds_preserve_usage_once_per_selected_branch(self):
+        self.script({"shell": "/bin/sh"})
+        responses = self.root / "responses.json"
+        keep = metered(22, 5, 3, 1, 2)
+        tail = metered(38, 9, 6, 3, 4)
+        tool_one = metered(51, 11, 8, 7, 2)
+        summary_usage = metered(66, 13, 12, 2, 7)
+        after_one = metered(70, 8, 10, 4, 5)
+        tool_two = metered(88, 17, 9, 8, 2)
+        after_two = metered(90, 18, 11, 6, 6)
+        for text, usage in [("kept origin", keep), ("unfolded tail", tail)]:
+            responses.write_text(json.dumps([text_frames(text, usage=usage)]))
+            self.success("-q", "-c", self.wal, "--no-compact", args=(text,))
+        original = self.records(self.wal)
+        ancestor = original[-1]["id"]
+        turn = next(row["turn_id"] for row in original if row.get("role") == "user" and row["text"] == "unfolded tail")
+        cmd = aclr_command("-t", str(turn))
+        responses.write_text(json.dumps([
+            tool_frames(cmd, "fold-one", usage=tool_one), text_frames("摘要一", usage=summary_usage),
+            text_frames("after one", usage=after_one),
+        ]))
+        self.success("-q", "-c", self.wal, "--no-compact", args=("first fold",))
+        first = self.records(self.wal)
+        first_leaf = first[-1]["id"]
+        expected_first = sum_usage(keep, tail, tool_one, summary_usage, after_one)
+        first_end, = [e for e in self.records(self.trace) if e["type"] == "run_end"]
+        cmd = aclr_command("-t", str(turn), "手工摘要二")
+        responses.write_text(json.dumps([tool_frames(cmd, "fold-two", usage=tool_two),
+                                         text_frames("after two", usage=after_two)]))
+        self.success("-q", "-c", self.wal, "--no-compact", args=("second fold",))
+        one, two = [row for row in self.records(self.wal) if row["type"] == "fold"]
+        expected_last = sum_usage(expected_first, tool_two, after_two)
+        second_end, = [e for e in self.records(self.trace) if e["type"] == "run_end"]
+        # RFC-ASSERT §5.1-11, §8.2-13
+        self.assertEqual((one["fold_usage"], one["pruned_usage"], two.get("fold_usage"), two["pruned_usage"],
+                          first_end["session_usage"], second_end["session_usage"]),
+                         (summary_usage, sum_usage(tail, tool_one), None,
+                          sum_usage(tail, tool_one, summary_usage, after_one, tool_two), expected_first, expected_last))
+        responses.unlink()
+        for leaf, expected, summary_marker in [(None, expected_last, "手工摘要二"),
+                                               (first_leaf, expected_first, "摘要一"),
+                                               (ancestor, sum_usage(keep, tail), "unfolded tail")]:
+            with self.subTest(leaf=leaf):
+                options = [] if leaf is None else ["--leaf", str(leaf)]
+                self.success("-q", "-c", self.wal, "--no-compact", *options, args=("replay",))
+                start, = [e for e in self.records(self.trace) if e["type"] == "run_start"]
+                users = [row["text"] for row in self.records(self.calls)[0]["ir"] if row.get("role") == "user"]
+                markers = ("手工摘要二", "摘要一", "unfolded tail")
+                # RFC-ASSERT §5.2-28
+                self.assertEqual((start["session_usage"], users[0], users[-1],
+                                  [marker for marker in markers if any(marker in text for text in users)]),
+                                 (expected, "kept origin", "replay", [summary_marker]))
+
+    # RFC §5.1-12 — 自动折叠优先调用真正的外部压缩器，传入对齐后的完整工具对与无工具能力的 IR。
+    # RFC §5.2-29 — 若外部压缩器没有产生可用摘要，历史保持可重放，不追加虚假 fold 节点。
+    def test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary(self):
+        self.script({"shell": "/bin/sh"}, prompt="distinct frozen prefix")
+        compact = self.root / "summarize"
+        self.configure(extra=f'[compact]\nbin="{compact}"\nprovider="second"')
+        input_log = self.root / "compact-input"
+        cases = [("success", "printf '  外部结果  \\n'"), ("empty", "printf ' \\t\\n'"),
+                 ("error", "printf 'fixture failed' >&2; exit 7"), ("invalid-utf8", "printf '\\377'")]
+        responses = self.root / "responses.json"
+        for name, body in cases:
+            with self.subTest(compactor=name):
+                compact.write_text(f"#!/bin/sh\ncat > compact-input\n{body}\n")
+                compact.chmod(0o700)
+                self.wal.unlink(missing_ok=True)
+                responses.write_text(json.dumps([
+                    tool_frames("printf preserved-tool-output", "selected"), text_frames("original tail"),
+                ]))
+                self.success("-q", "-c", self.wal, "--no-compact", args=("kept user",))
+                prefix = self.wal.read_bytes()
+                old = self.records(self.wal)
+                original_tool, = [r for r in old if r.get("role") == "tool"]
+                aligned_start, = [r["turn_id"] for r in old if r.get("tool_calls")]
+                command = aclr_command("-t", str(original_tool["turn_id"]))
+                responses.write_text(json.dumps([tool_frames(command, "aclr-tail"), text_frames("continued")]))
+                input_log.unlink(missing_ok=True)
+                run = self.success("-q", "-c", self.wal, "--no-compact", args=("fold request",))
+                calls = self.records(self.calls)
+                nodes = self.records(self.wal)
+                captured = self.records(input_log)
+                candidate, = [r for r in nodes if r.get("tool_call_id") == "aclr-tail"]
+                expected_messages = [(r["role"], r["turn_id"]) for r in nodes if r.get("role")
+                                     and aligned_start <= r["turn_id"] <= candidate["turn_id"]]
+                observed_messages = [(row["role"], row["turn_id"]) for row in captured[1:] if row["role"] != "system"]
+                # RFC-ASSERT §5.1-12
+                self.assertEqual((captured[0]["tools"], observed_messages,
+                                  [row["tool_call_id"] for row in captured[1:] if row["role"] == "tool"],
+                                  any("distinct frozen prefix" in row.get("text", "") for row in captured),
+                                  [call["provider_bin"] for call in calls]),
+                                 ([], expected_messages, ["selected", "aclr-tail"], False, ["first", "first"]))
+                folded = [r["summary"] for r in nodes if r["type"] == "fold"]
+                provider_sees_original = any("preserved-tool-output" in r.get("text", "")
+                                             for r in calls[-1]["ir"] if r.get("role") == "tool")
+                # RFC-ASSERT §5.2-29
+                self.assertEqual((folded, provider_sees_original, bool(candidate.get("is_error")), run.stdout,
+                                  self.wal.read_bytes().startswith(prefix)),
+                                 (["外部结果"], False, False, b"continued", True) if name == "success"
+                                 else ([], True, True, b"continued", True))
+
+    # RFC §5.1-13 — 真实 aclr 请求落在 checkpoint 以前或当前工具 turn 之后时，Core 拒绝产生 fold。
+    # RFC §5.2-30 — 同一检查点后的首个合法 turn 可折叠；已冻结前缀和旧 WAL 字节保持原样。
+    def test_aclr_fold_rejects_ranges_outside_the_current_checkpoint(self):
+        self.script({"shell": "/bin/sh"}, prompt="frozen through checkpoint")
+        responses = self.root / "responses.json"
+        self.success("-q", "-c", self.wal, "--no-compact", args=("old history",))
+        responses.write_text(json.dumps([
+            tool_frames(aclr_command("-s"), "checkpoint"), text_frames("full summary"), text_frames("settled"),
+        ]))
+        self.success("-q", "-c", self.wal, "--no-compact", args=("request checkpoint",))
+        checkpoint, = [row for row in self.records(self.wal) if row["type"] == "checkpoint"]
+        prefix = self.wal.read_bytes()
+        checkpoint_turn = checkpoint["turn_id"]
+        frozen, = [r["text"] for r in self.records(self.calls)[-1]["ir"] if r.get("role") == "system"]
+        for invalid in (checkpoint_turn, 2**64 - 1):
+            with self.subTest(boundary=invalid):
+                responses.write_text(json.dumps([
+                    tool_frames(aclr_command("-t", str(invalid), "disallowed"), "invalid-range"),
+                    text_frames("original branch still live"),
+                ]))
+                self.success("-q", "-c", self.wal, "--no-compact", args=("invalid range",))
+                nodes = self.records(self.wal)
+                calls = self.records(self.calls)
+                tool = [r for r in calls[-1]["ir"] if r.get("tool_call_id") == "invalid-range"][-1]
+                # RFC-ASSERT §5.1-13
+                self.assertEqual((len(calls), bool(tool.get("is_error")), f"invalid aclr -t turn_id {invalid}" in tool["text"],
+                                  any(r["type"] == "fold" for r in nodes),
+                                  [r["text"] for r in calls[-1]["ir"] if r.get("role") == "system"],
+                                  self.wal.read_bytes().startswith(prefix)),
+                                 (2, True, True, False, [frozen], True))
+        before_valid = self.wal.read_bytes()
+        legal = checkpoint_turn + 1
+        responses.write_text(json.dumps([
+            tool_frames(aclr_command("-t", str(legal), "first legal"), "in-range"), text_frames("resumed"),
+        ]))
+        result = self.success("-q", "-c", self.wal, "--no-compact", args=("valid range",))
+        fold, = [row for row in self.records(self.wal) if row["type"] == "fold"]
+        final = self.records(self.calls)[-1]["ir"]
+        # RFC-ASSERT §5.2-30
+        self.assertEqual((fold["from_turn"], fold["summary"], self.wal.read_bytes().startswith(before_valid),
+                          [r["text"] for r in final if r.get("role") == "system"], result.stdout),
+                         (legal, "first legal", True, [frozen], b"resumed"))
 
     # RFC §5.1-05 — 指定外部摘要器后，首次自动压缩调用该程序一次；普通 Provider 只收到压缩后的窗口。
     # RFC §7.2-06 — 初次冻结与 checkpoint 重建均实际执行 pre-context.d，外部 hook 的两次输出可以区分。
@@ -165,11 +341,11 @@ for line in sys.stdin.buffer:
 
     # RFC §6.2-07 — 模型调用实际 aclr -s，通过 ANIX_CTL 请求压缩；下一轮先请求 tools=[] 摘要，再恢复带工具推理。
     # RFC §5.1-08 — ACLR 触发的压缩写真实 checkpoint，之后的 Provider 请求看到新摘要。
+    # RFC §R5-08 — 核对参考 aclr -s 触发的分节 ID 和真正进入 Provider 的摘要。
     def test_aclr_control_frame_commits_checkpoint_before_next_inference(self):
         self.script({"shell": "/bin/sh"})
-        executable = shlex.quote(os.environ["ANIX_RFC_ACLR"])
         (self.root / "responses.json").write_text(json.dumps([
-            tool_frames(f"{executable} -s", "request-compact"),
+            tool_frames(aclr_command("-s"), "request-compact"),
             text_frames("compact summary"),
             text_frames("normal answer"),
         ]))
@@ -181,6 +357,6 @@ for line in sys.stdin.buffer:
         checkpoint, = [row for row in self.records(self.wal) if row["type"] == "checkpoint"]
         compact, = [row for row in self.records(self.trace) if row["type"] == "compact"]
         text = [row.get("text", "") for row in calls[-1]["ir"][1:]]
-        # RFC-ASSERT §5.1-08
+        # RFC-ASSERT §5.1-08, §R5-08
         self.assertEqual(("compact summary" in "\n".join(text), compact.get("checkpoint_node_id")),
                          (True, checkpoint["id"]))

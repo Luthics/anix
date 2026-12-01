@@ -115,6 +115,10 @@
 5.1-08	全量压缩，写入	通过真实 aclr 调用生成 checkpoint 和对应 Trace，续推理看到摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 5.1-09	刷新冻结 `system_context`	Maildir 控制信重跑钩子，后续输入采用变化后的系统前缀	!test_maildir_compact_command_refreshes_context_before_later_input
 5.1-10	活跃分支维护单调递增	真实工具回喂的输出分别绑定各自递增的 turn_id	!test_trace_brackets_two_real_tools_between_provider_requests
+5.1-11	含可选 `fold_usage	两次对同一范围折叠时摘要用量和已剪除窗口各记录一次	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
+5.1-12	优先 `[compact].bin	外部摘要程序优先于配置的第二 Provider，传入纯尾部及其闭合工具对	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary #42
+5.1-13	边界校验	跨 checkpoint 或超出当前工具轮的真实 -t 请求不折叠，工具反馈显示校验失败	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint #3
+5.1-14	活跃分支维护单调递增	缺少正整数 turn ID 的参考 CLI 拒绝写入控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -141,6 +145,9 @@
 5.2-25	Config Drift 在当前分支尾部追加 `runtime_update`	改变实际输出与 Shell 契约后只追加一次，新旧分支保持各自的系统消息	!test_config_drift_appends_once_to_the_selected_wal_lineage
 5.2-26	首行写入 `branch_base` 节点	父 WAL 仍持锁时参考工具 fork 到独立文件，观测引用的最新闭合节点及未改写旧字节	!test_asub_forks_the_latest_closed_leaf_without_reading_sibling_history #91 #92
 5.2-27	沿 `parent_id` 逆读父链	真实子 Provider 得到所选祖先与当前用户输入，子 WAL 保持分支隔离和工具对闭合	!test_asub_forks_the_latest_closed_leaf_without_reading_sibling_history
+5.2-28	不可变 Prefix	复用同一 WAL 打开三种叶子，每种只还原所选分支的历史和五项用量	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
+5.2-29	Append-Only 树状 JSONL	外部摘要失败是普通工具结果，真实历史仍可重放且无新增折叠节点	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary
+5.2-30	checkpoint` 作为分支上的压缩屏障	检查点之后首个合法 turn 可折叠，保留冻结前缀和旧文件字节	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -166,10 +173,13 @@
 6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
 6.2-05	校验 MIME 白名单后原样附加	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
 6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
-6.2-07	全量压缩帧	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
+6.2-07	* **全量压缩帧（`compact`）**：`{"op":"compact"}`	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 6.2-08	收到对应 `Anix-In-Reply-To: <id>`	超过 36 KB 的实际命令登记租约，完成回信释放相同 ID	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 6.2-09	单帧上限 64 KB	大体积 Unicode Markdown 经 aplan 仅产出合规单行帧	!test_aplan_bounds_a_large_unicode_checklist_to_one_control_frame #14
 6.2-10	校验 MIME 白名单后原样附加	同批有效 aview 图片和无效 MIME，只有有效项保留为工具附件	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter #16
+6.2-11	* **尾部折叠帧（`fold`）**：`{"op":"fold","from_turn":3,"summary":"..."}`（可省略 `summary` 触发自动摘要）	实际 -t 通过控制管道区分手工摘要与自动摘要	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf #41
+6.2-12	* **多模态附加帧（`media`）**：	实际工具发送媒体控制帧，IR 与 WAL 留下被许可的 PNG	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
+6.2-13	* **通用租约帧（`hold` / `release`，`v0.4.0` 取代 `bg_job`）**：	真实 hold 和 release 帧按 ID 分别应用并由 Trace 观察	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
@@ -202,6 +212,7 @@
 8.2-10	包含式 5 字段	三种真实 SSE 用量经适配进入 WAL 和 Trace，校验大整数与包含式汇总	!test_normalizes_real_upstream_usage_into_inclusive_wal_and_trace_fields
 8.2-11	`opaque` 状态透传	实际 Responses 的加密 reasoning 与响应头在 WAL 保存并按分支回放	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage
 8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
+8.2-13	包含式 5 字段	手工和自动多层折叠的五项用量按已知离线响应相加	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
 8.3-01	输出修改后的 Canonical IR	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
@@ -242,13 +253,16 @@ R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并�
 R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-03	ask` 先查白名单	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal
 R4-04	打开 `/dev/tty` 提供	裁决器退出 2 后用真终端按 y、n、e 验证原命令、拒绝及编辑后的命令	!test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
-R5-01	aview [--max-dim 1568]	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
+R5-01	* **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
 R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
 R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
-R5-04	支持标准输入 Markdown 清单	从 Markdown 与五个 CLI 状态选项发出同一计划，clear 发空列表	!test_aplan_markdown_flags_and_clear_publish_exact_steps
+R5-04	* **`aplan`**：向 `$ANIX_CTL` 写入瞬态 `{"op":"plan","steps":[...]}` 帧，实时刷新 Layer 3 前端任务进度条而不写入 WAL、不破坏前缀缓存；支持标准输入 Markdown 清单（`- [x]` / `- [~]` / `- [ ]` / `- [-]` / `- [!]`）、标志参数（`-d`/`-i`/`-p`/`-s`/`-f`）及 `aplan clear`。	从 Markdown 与五个 CLI 状态选项发出同一计划，clear 发空列表	!test_aplan_markdown_flags_and_clear_publish_exact_steps
 R5-05	支持标准输入 Markdown 清单	大型多字节计划输出仍为有效 JSONL 且保留开头的条目顺序	!test_aplan_bounds_a_large_unicode_checklist_to_one_control_frame
 R5-06	而不写入 WAL	私人计划标题只进 Trace，Provider 历史与 WAL 没有标题或计划事件	!test_live_plan_updates_are_ephemeral_across_tool_execution_and_wal_resume
 R5-07	向 `$ANIX_CTL` 写入 `media` 帧	aview 生成的实际 0600 PNG 经工具绑定，再由真实三个方言发送	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
+R5-08	* **`aclr -s`**：向 `$ANIX_CTL` 写入 `{"op":"compact"}`，触发全量压缩。	运行真实 aclr -s 经控制管道生成 checkpoint 并交付摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
+R5-09	* **`aclr -t <turn_id> ["<summary>"]`**：向 `$ANIX_CTL` 写入 `fold` 帧，执行手工或自动摘要尾部折叠（保留冻结前缀缓存）。	手工摘要逐字落盘，自动摘要由无工具请求返回，冻结提示保持一致	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
+R5-10	-t <turn_id>	无效 turn 参数不发布控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 R6-01	免鉴权本地端点自动省略	核对真实 Chat 请求路径及按配置出现或省略的 Authorization	!test_chat_alias_and_optional_loopback_authorization_in_both_modes
 R6-02	单二进制通过 `argv[0]`	三种软链分别命中真实方言路径并返回工具结果	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
 R6-03	合并相邻同角色消息	合并相邻用户输入，验收默认 ephemeral 缓存和显式关闭	!test_anthropic_merges_neighboring_users_and_replays_signed_thinking

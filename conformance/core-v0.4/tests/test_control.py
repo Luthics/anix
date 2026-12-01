@@ -28,3 +28,17 @@ class ControlFrames(unittest.TestCase):
                     self.assertEqual((wire.count(b"\n"), wire[-1:]), (1, b"\n"))
                     # RFC-ASSERT §6.2-01, §6.2-02
                     self.assertEqual(json.loads(wire.decode("utf-8")), expected)
+
+    # RFC §5.1-14 — 参考工具拒绝没有正整数 turn ID 的 -t，turn 0 不会发出折叠请求。
+    # RFC §R5-10 — 缺少 turn ID、负数、非数字和 u64 溢出均在写入控制通道前退出。
+    def test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame(self):
+        with tempfile.TemporaryDirectory() as area:
+            ctl = Path(area) / "control"
+            ctl.touch()
+            for args in [("-t",), ("-t", "0"), ("-t", "-1"), ("-t", "not-a-turn"), ("-t", str(2**64))]:
+                with self.subTest(args=args):
+                    result = subprocess.run([os.environ["ANIX_RFC_ACLR"], *args], capture_output=True,
+                                            stdin=subprocess.DEVNULL, timeout=5, env={"ANIX_CTL": str(ctl)})
+                    # RFC-ASSERT §5.1-14, §R5-10
+                    self.assertEqual((result.returncode, ctl.read_bytes(), result.stdout, b"turn_id" in result.stderr),
+                                     (2, b"", b"", True), result.stderr)

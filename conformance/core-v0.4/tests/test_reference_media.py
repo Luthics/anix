@@ -33,6 +33,7 @@ class ReferenceMedia(ReferenceHTTPApp):
     # RFC §6.2-10 — 真实 aview PNG 和不在白名单的 MIME 同批写 ANIX_CTL；只保留有效附件。
     # RFC §8.1-05 — 三种真实适配器发送 PNG 原始字节，WAL 仅记录 mime/path 并且工具 ID 保持闭合。
     # RFC §R5-07 — 实际 aview 缩小图片并生成私有 PNG，从真实 Provider 请求核对同一份文件。
+    # RFC §6.2-12 — 实际媒体附件控制帧进入工具 IR，只有许可 MIME 会随结果保存与转发。
     def test_real_aview_output_reaches_all_three_adapters_and_mime_filter(self):
         for dialect in ("openai-responses", "openai-compat", "anthropic"):
             with self.subTest(dialect=dialect):
@@ -45,7 +46,7 @@ class ReferenceMedia(ReferenceHTTPApp):
                 row, _, image = self.saved_tool_image()
                 wire = self.http.requests[before:]
                 bytes_ = image.read_bytes()
-                # RFC-ASSERT §6.2-10
+                # RFC-ASSERT §6.2-10, §6.2-12
                 self.assertEqual((row["media"], row["tool_call_id"]), ([{"mime": "image/png", "path": str(image)}], CALL_ID))
                 # RFC-ASSERT §8.1-05
                 self.assertEqual((len(wire), list(pictures(wire[0])), list(pictures(wire[-1])),

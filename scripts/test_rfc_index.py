@@ -88,10 +88,31 @@ class IndexChecks(unittest.TestCase):
             read()
         self.spec.write_text(baseline)
         self.catalog.write_text(original + entry.replace(option, "--known"))
-        with self.assertRaisesRegex(ValueError, "option needs a full-line executable witness"):
+        with self.assertRaisesRegex(ValueError, "list item needs a full-line executable witness"):
             read()
         self.catalog.write_text(original + entry.replace("!test_default", "#12 TODO"))
-        with self.assertRaisesRegex(ValueError, "option needs a full-line executable witness"):
+        with self.assertRaisesRegex(ValueError, "list item needs a full-line executable witness"):
+            read()
+
+    def test_control_frames_and_runtime_tools_use_independent_exact_witnesses(self):
+        frame = "* Normative frame"
+        tool = "* Reference tool"
+        self.spec.write_text(self.spec.read_text() + f"### 6.2 Control\n{frame}\n")
+        runtime = self.root / "docs/RUNTIME.md"
+        runtime.write_text(f"## 5. Tools\n{tool}\n")
+        original = self.catalog.read_text()
+        self.catalog.write_text(original + f"6.2-01\t{frame}\t验证帧\t!test_default\n"
+                                f"R5-01\t{tool}\t验证工具\t!test_default\n")
+        index = runpy.run_path(str(Path(__file__).with_name("rfc-test-index.py")))
+        read = partial(index["read_requirements"], self.root, checked_tables={}, checked_bullets={"6.2": None},
+                       runtime_path=runtime, runtime_bullets={"R5": None})
+        read()
+        runtime.write_text(runtime.read_text() + "\n* Additional tool\n")
+        with self.assertRaisesRegex(ValueError, r"docs/RUNTIME.md:4 §R5:.*Additional tool"):
+            read()
+        runtime.write_text(f"## 5. Tools\n{tool}\n")
+        self.spec.write_text(self.spec.read_text() + "\n* Additional frame\n")
+        with self.assertRaisesRegex(ValueError, r"docs/RFC.md:\d+ §6.2:.*Additional frame"):
             read()
 
     def test_rejects_missing_stale_duplicate_or_ambiguous_anchors(self):
