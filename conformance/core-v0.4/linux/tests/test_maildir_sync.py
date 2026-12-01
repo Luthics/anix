@@ -92,6 +92,9 @@ class MaildirSync(unittest.TestCase):
         # Publish in reverse of ASCII order so a coincidental directory iteration order is not required.
         for name in reversed(messages):
             message_id, peer = messages[name]
+            # A live synchronous sender creates its private reply Maildir before publication.
+            for queue in ("tmp", "new", "cur", "done"):
+                (peer / queue).mkdir(mode=0o700, parents=True)
             (self.box / "new" / name).write_bytes(
                 f"Anix-Message-Id: {message_id}\nAnix-Reply-To: {peer}\n\n{name}\n".encode())
         wal = self.root / "history.wal"
