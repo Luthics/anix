@@ -2,6 +2,7 @@
 from pathlib import Path
 import runpy
 import sys
+from types import CodeType
 import unittest
 
 
@@ -14,6 +15,13 @@ def unpack(suite):
             yield from unpack(item)
         else:
             yield item
+
+
+def code_objects(code):
+    yield code
+    for value in code.co_consts:
+        if isinstance(value, CodeType):
+            yield from code_objects(value)
 
 
 def run_witnesses(root, cases):
@@ -35,7 +43,8 @@ def run_witnesses(root, cases):
             if Path(method.__code__.co_filename).resolve() != file.resolve() or key in selected:
                 raise ValueError(f"{key}: ambiguous runtime test identity")
             selected.add(key)
-            locations[method.__code__] = strict[key]
+            for code in code_objects(method.__code__):
+                locations[id(code)] = (method.__code__, strict[key])
             suite.addTest(test)
     if selected != strict.keys():
         raise ValueError(f"strict tests absent from unittest discovery: {sorted(strict.keys() - selected)}")
@@ -43,13 +52,23 @@ def run_witnesses(root, cases):
     visited = set()
 
     def trace(frame, event, arg):
-        if event == "call" and frame.f_code in locations:
-            def visit(current, kind, _):
-                if kind == "line":
-                    visited.add((locations[current.f_code].key, current.f_lineno))
-                return visit
+        if event != "call" or id(frame.f_code) not in locations:
+            return None
+        method, case = locations[id(frame.f_code)]
+        # Local helpers have separate Python frames. Credit their assertions
+        # only when the test that owns the helper is on the current stack.
+        caller = frame
+        while caller is not None and caller.f_code is not method:
+            caller = caller.f_back
+        if caller is None:
+            return None
+
+        def visit(current, kind, _):
+            if kind == "line":
+                visited.add((case.key, current.f_lineno))
             return visit
-        return None
+
+        return visit
 
     previous = sys.gettrace()
     try:

@@ -203,6 +203,12 @@ class IndexChecks(unittest.TestCase):
                 self.mutate(self.source, 'self.assertEqual(observed, "test_default")', expression,
                             "immediately precede an assertion")
 
+    def test_inline_assertions_cannot_borrow_line_events_from_other_statements(self):
+        for prefix in ("if False: ", "def verify(): ", "observed = 'test_default'; "):
+            with self.subTest(prefix=prefix):
+                assertion = 'self.assertEqual(observed, "test_default")'
+                self.mutate(self.source, assertion, prefix + assertion, "assertion on its own line")
+
     def test_unreached_comparison_fails_even_when_the_test_itself_passes(self):
         # An early return leaves both static links intact and unittest reports OK.
         text = self.source.read_text().replace("        # RFC-ASSERT", "        return\n        # RFC-ASSERT")
@@ -212,6 +218,43 @@ class IndexChecks(unittest.TestCase):
         cases = runner["index"]["read_cases"](self.root)
         with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "§3.3-01.*assertion did not execute"):
             runner["run_witnesses"](self.root, cases)
+
+    def test_local_helper_links_only_count_when_the_owning_test_executes_them(self):
+        template = self.source.read_text().replace(
+            '        # RFC-ASSERT §3.3-01\n'
+            '        self.assertEqual(observed, "test_default")',
+            '        def verify():\n'
+            '            # RFC-ASSERT §3.3-01\n'
+            '            self.assertEqual(observed, "test_default")\n'
+            '        {invoke}',
+        ).replace(
+            '        self.assertTrue(True)',
+            '        saved = getattr(type(self), "saved", None)\n'
+            '        if saved is not None:\n'
+            '            saved()\n'
+            '        # RFC-ASSERT §3.3-02\n'
+            '        self.assertTrue(self.id().endswith("test_invalid"))',
+        )
+        self.catalog.write_text(self.catalog.read_text().replace("\ttest_invalid", "\t!test_invalid"))
+        self.source.unlink()
+        runner = runpy.run_path(str(Path(__file__).with_name("check-rfc-assertions.py")))
+        for name, invoke in (("local", "verify()"), ("escaped", "type(self).saved = verify")):
+            with self.subTest(invoke=invoke):
+                # Discovery caches modules by name, so each variant needs its own file name.
+                source = self.root / "tests" / f"test_helper_{name}.py"
+                source.write_text(template.replace("{invoke}", invoke))
+                try:
+                    build_index(self.root)
+                    cases = runner["index"]["read_cases"](self.root)
+                    with redirect_stderr(StringIO()) as output:
+                        if name == "local":
+                            runner["run_witnesses"](self.root, cases)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "§3.3-01.*assertion did not execute"):
+                                runner["run_witnesses"](self.root, cases)
+                    self.assertIn("OK", output.getvalue())
+                finally:
+                    source.unlink()
 
     def test_runtime_table_anchors_are_source_scoped_and_cannot_disappear(self):
         runtime = self.root / "docs/RUNTIME.md"

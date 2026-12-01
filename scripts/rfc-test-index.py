@@ -79,7 +79,8 @@ def python_tests(source):
 
 
 def assertion_lines(source):
-    """A marked comparison must read at least one operand beyond literal values."""
+    """A marked comparison starts its own line and reads a nonliteral operand."""
+    lines = source.split("\n")
     for node in ast.walk(ast.parse(source)):
         operands = []
         if isinstance(node, ast.Assert):
@@ -93,7 +94,8 @@ def assertion_lines(source):
                 # comparison itself only checks constants. Exclude both forms of msg.
                 arity = 1 if func.attr in {"assertTrue", "assertFalse", "assertIsNone", "assertIsNotNone"} else 2
                 operands = call.args[:arity] + [kw.value for kw in call.keywords if kw.arg != "msg"]
-        if any(isinstance(part, (ast.Name, ast.Call)) for operand in operands for part in ast.walk(operand)):
+        if (any(isinstance(part, (ast.Name, ast.Call)) for operand in operands for part in ast.walk(operand))
+                and not lines[node.lineno - 1][:node.col_offset].strip()):
             yield node.lineno
 
 
@@ -144,7 +146,7 @@ def read_cases(root):
                 marker = MARKER.fullmatch(lines[i].strip())
                 if not marker or i + 2 not in valid_assertions:
                     raise ValueError(f"{rel}:{i+1} {name}: RFC-ASSERT must immediately precede an assertion "
-                                     "with a nonliteral operand in its condition")
+                                     "on its own line with a nonliteral operand in its condition")
                 for token in marker[1].split(", "):
                     id_ = token[1:]
                     if i + 2 in assertions[id_]:
