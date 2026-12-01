@@ -3,10 +3,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import re
 import signal
 import stat
 import subprocess
+import sys
 import time
 
 from offline_app import OfflineApp
@@ -27,7 +29,7 @@ class Lifecycle(OfflineApp):
         self.notify = self.root / "notify"
         self.stderr = self.root / "stderr"
         with self.trace.open("wb") as trace, self.stderr.open("wb") as err:
-            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", str(idle),
+            argv = [self.binary, "-q", "-c", self.wal, "--inbox", self.inbox.name, "--idle-timeout", str(idle),
                     "--inbox-debounce-ms", "0", "--notify", self.notify, "--notify-id", "lifecycle",
                     f"--trace-fd={trace.fileno()}", *options, self.agent, "--", *args]
             self.child = subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
@@ -283,3 +285,73 @@ class Lifecycle(OfflineApp):
                          (2, 1, 1, True))
         # RFC-ASSERT §4.3-21
         self.assertEqual(sorted(f.name for f in (self.inbox / "done").iterdir()), ["late-a", "late-b"])
+
+    # RFC §4.3-23 — 用公共 anix send --control 写入真实 Maildir。无正文的控制输入只运行摘要器，随后一封普通信才推理。
+    # RFC §5.1-09 — 压缩必须先重建被冻结的系统前缀，再在 checkpoint 与后续模型请求中采用新内容。
+    def test_maildir_compact_command_refreshes_context_before_later_input(self):
+        self.script({"shell": "/bin/sh"})
+        # Change the hook's input after the first run to prove that compact
+        # reruns it, rather than just reusing the original frozen context.
+        stage = self.root / "hooks/pre-context.d"
+        stage.mkdir(parents=True)
+        (stage / "00-posix-runtime").touch()
+        marker = self.root / "hook-marker"
+        marker.write_text("before-checkpoint")
+        hook = stage / "10-marker"
+        hook.write_text(f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+for line in sys.stdin:
+    record = json.loads(line)
+    if record.get("role") == "system":
+        record["text"] += " " + Path({str(marker)!r}).read_text()
+    print(json.dumps(record))
+""")
+        hook.chmod(0o700)
+        self.start_inbox()
+        marker.write_text("after-checkpoint")
+        result = subprocess.run([self.binary, "send", self.inbox, "--control", "compact"],
+                                cwd=self.root, env=self.env, input=b"", capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for_idle(2)
+        self.send("ordinary mail")
+        self.wait_for_idle(3)
+        calls = self.records(self.calls)
+        # RFC-ASSERT §4.3-23
+        self.assertEqual([[tool["name"] for tool in call["ir"][0]["tools"]] for call in calls],
+                         [["shell"], [], ["shell"]])
+        systems = [[r["text"] for r in calls[i]["ir"] if r.get("role") == "system"] for i in (0, 2)]
+        rows = self.records(self.wal)
+        # RFC-ASSERT §5.1-09
+        self.assertEqual(([["before-checkpoint" in " ".join(system), "after-checkpoint" in " ".join(system)]
+                           for system in systems], sum(r["type"] == "checkpoint" for r in rows)),
+                         ([[True, False], [False, True]], 1))
+
+    # RFC §3.4-19 — 已设置错误的父 ANIX_INBOX，工具仍收到实际 --inbox 的绝对路径并能用它回投。
+    def test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli(self):
+        self.env["ANIX_INBOX"] = str(self.root / "not-the-inbox")
+        self.script({"shell": "/bin/sh"})
+        command = 'printf "%s" "$ANIX_INBOX" > child-inbox; exec ' + shlex.quote(self.binary)
+        command += ' send "$ANIX_INBOX" "from the shell peer"'
+        frames = [
+            [{"type": "tool_call", "name": "shell", "id": "send-back", "arguments": {"cmd": command}},
+             {"type": "done", "finish_reason": "tool_calls"}],
+            [{"type": "text_delta", "text": "accepted"}, {"type": "done", "finish_reason": "stop"}],
+            [{"type": "text_delta", "text": "later"}, {"type": "done", "finish_reason": "stop"}],
+        ]
+        (self.root / "responses.json").write_text(json.dumps(frames))
+        self.start_inbox()
+        def delivered_input():
+            # An inbox message can be picked up at a tool boundary or in a new
+            # cycle. In either case only inspect fully written requests.
+            for line in self.calls.read_bytes().split(b"\n")[:-1]:
+                users = [row["text"] for row in json.loads(line)["ir"] if row.get("role") == "user"]
+                if any("from the shell peer" in user for user in users):
+                    return users
+
+        users = self.until("child's message in a Provider request", delivered_input)
+        count = sum(user.splitlines().count("from the shell peer") for user in users)
+        # RFC-ASSERT §3.4-19
+        self.assertEqual(((self.root / "child-inbox").read_text(), count, (self.root / "not-the-inbox").exists()),
+                         (str(self.inbox), 1, False))

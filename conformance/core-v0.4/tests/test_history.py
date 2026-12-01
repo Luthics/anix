@@ -1,5 +1,7 @@
 """Exercise WAL evolution, real tail folds and checkpoints across independent process lifetimes."""
 import json
+import os
+import shlex
 import sys
 
 from offline_app import OfflineApp
@@ -137,3 +139,48 @@ for line in sys.stdin.buffer:
         # RFC-ASSERT §5.2-13
         self.assertEqual(([r["text"].endswith("|hook-1") for r in old_ir if r.get("role") == "system"],
                           any("external-summary" in r.get("text", "") for r in old_ir)), ([True], False))
+
+    # RFC §5.1-06 — 上次有 usage 的存活 assistant 决定预算；较新的无计量回复不能清掉该基准。
+    # RFC §5.1-07 — 在当前有较新 usage 或全无 usage 时重新计算。同一短输入只在有效水位超限时拒绝调度。
+    def test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record(self):
+        self.mask_contract_hook()
+        responses = self.root / "responses.json"
+        for first, second, allowed in [(1400, None, False), (1400, 20, True),
+                                        (20, 1400, False), (None, None, True)]:
+            with self.subTest(first=first, second=second):
+                self.wal.unlink(missing_ok=True)
+                for label, usage in [("first", first), ("second", second)]:
+                    frames = text_frames(label)
+                    frames[1:2] = ([{"type": "usage", "input_tokens": usage - 5, "output_tokens": 5}]
+                                   if usage is not None else [])
+                    responses.write_text(json.dumps([frames]))
+                    self.success("-c", self.wal, "--max-tokens", "3000", "--no-compact", args=(label,))
+                assistants = [row for row in self.records(self.wal) if row.get("role") == "assistant"]
+                self.assertEqual([row["text"] for row in assistants], ["first", "second"])
+                responses.write_text(json.dumps([text_frames("budget accepted")]))
+                result = self.invoke("-c", self.wal, "--max-tokens", "1024", "--no-compact", args=("third",))
+                # RFC-ASSERT §5.1-06, §5.1-07
+                self.assertEqual((result.returncode, self.calls.exists(), result.stdout),
+                                 (0, True, b"budget accepted") if allowed else (124, False, b""), result.stderr)
+
+    # RFC §6.2-07 — 模型调用实际 aclr -s，通过 ANIX_CTL 请求压缩；下一轮先请求 tools=[] 摘要，再恢复带工具推理。
+    # RFC §5.1-08 — ACLR 触发的压缩写真实 checkpoint，之后的 Provider 请求看到新摘要。
+    def test_aclr_control_frame_commits_checkpoint_before_next_inference(self):
+        self.script({"shell": "/bin/sh"})
+        executable = shlex.quote(os.environ["ANIX_RFC_ACLR"])
+        (self.root / "responses.json").write_text(json.dumps([
+            tool_frames(f"{executable} -s", "request-compact"),
+            text_frames("compact summary"),
+            text_frames("normal answer"),
+        ]))
+        result = self.success("-c", self.wal, "--no-compact")
+        calls = self.records(self.calls)
+        # RFC-ASSERT §6.2-07
+        self.assertEqual(([[tool["name"] for tool in call["ir"][0]["tools"]] for call in calls], result.stdout),
+                         ([["shell"], [], ["shell"]], b"normal answer"))
+        checkpoint, = [row for row in self.records(self.wal) if row["type"] == "checkpoint"]
+        compact, = [row for row in self.records(self.trace) if row["type"] == "compact"]
+        text = [row.get("text", "") for row in calls[-1]["ir"][1:]]
+        # RFC-ASSERT §5.1-08
+        self.assertEqual(("compact summary" in "\n".join(text), compact.get("checkpoint_node_id")),
+                         (True, checkpoint["id"]))

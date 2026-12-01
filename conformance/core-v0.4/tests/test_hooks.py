@@ -36,6 +36,35 @@ class Hooks(OfflineApp):
                 # RFC-ASSERT §7.1-01, §3.1-03
                 self.assertEqual(self.records(self.calls)[0]["model"], expected)
 
+    # RFC §7.2-11 — 默认用所选 config.toml 的同级 hooks；ANIX_HOOKS_DIR 覆盖该目录，两个钩子只执行其一。
+    # RFC §3.4-18 — cwd、所选显式配置与环境显式目录三处各放一份钩子，根据 Provider 所见系统提示确定来源。
+    def test_hook_root_follows_selected_config_until_environment_overrides(self):
+        other_config = self.root / "selected/config.toml"
+        default_dir = other_config.parent / "hooks"
+        explicit_dir = self.root / "override-hooks"
+        for directory, mark in ((self.root / "hooks", "cwd"), (default_dir, "selected"), (explicit_dir, "override")):
+            stage = directory / "pre-context.d"
+            stage.mkdir(parents=True)
+            (stage / "00-posix-runtime").touch()
+            hook = stage / "10-label"
+            hook.write_text("#!" + sys.executable + "\n" +
+                            "import json, sys\n"
+                            "for line in sys.stdin:\n"
+                            "    row = json.loads(line)\n"
+                            f"    if row.get('role') == 'system': row['text'] += '|{mark}'\n"
+                            "    print(json.dumps(row))\n")
+            hook.chmod(0o700)
+        other_config.write_text(self.config.read_text())
+        other_config.chmod(0o600)
+        for env_path, expected in [(None, "selected"), (explicit_dir, "override")]:
+            with self.subTest(path=env_path):
+                if env_path is not None:
+                    self.env["ANIX_HOOKS_DIR"] = str(env_path)
+                self.success("--config", other_config)
+                ir = self.records(self.calls)[0]["ir"]
+                # RFC-ASSERT §7.2-11, §3.4-18
+                self.assertEqual([row["text"] for row in ir if row.get("role") == "system"], [f"prompt|{expected}"])
+
     # RFC §7.1-02 — 分别在根、defaults、providers、compact、sandbox 插入一个未定义键，每次要求退出 2。
     def test_config_unknown_keys_are_rejected_at_each_schema_level(self):
         base = self.config.read_text()

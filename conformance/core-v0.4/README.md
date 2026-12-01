@@ -35,3 +35,5 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 崩溃用例在本地 Provider 读完整个请求后通过独立 Unix socket 等待。此时测试强杀接收进程，再对同一 WAL 执行 `fsck` 和续跑，核对崩溃前后两个已完成请求的应答。中途请求的判重与应答边界在 [#69](https://github.com/Luthics/anix/issues/69) 跟踪。Trace 用例同时覆盖读端关闭与读端仍在线但管道已满。后者只要求推理独立结束；丢帧、重连等语义见 [#11](https://github.com/Luthics/anix/issues/11)。
 
 `journal.sock` 的测试按 v0.0.12 参考实现建立 Unix stream 监听器，再按照 §8.4 验收收到的事件。第三方发现该 socket 的规则见 [#78](https://github.com/Luthics/anix/issues/78)。
+
+配置用例用实际 Provider header、Trace 与输出区分四种配置来源；另测环境中的 Trace FD、钩子目录、闲置期限和叶子选择。环境叶子的实现与规范差异见 [#80](https://github.com/Luthics/anix/issues/80)。压缩用例经真实 `aclr -s` 和 `anix send --control compact` 触发，检查摘要请求、WAL checkpoint 和刷新后的系统前缀。

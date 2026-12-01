@@ -35,9 +35,19 @@
 3.4-07	启动期静态校验	错误 shell、输出和 leaf 组合均在 Provider 调度与写入 WAL 前被拒绝	!test_static_combinations_fail_before_wal_or_driver_use
 3.4-08	非阻断警告	观察两项静态告警仍允许推理且仅在适用时出现	!test_static_warnings_do_not_abort_dispatch
 3.4-09	按 `CLI --param	逐进程更换 instructions，实际 HTTP 请求与持久化历史保持清晰边界	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
+3.4-10	`ANIX_SHELL`、`ANIX_OUTPUT`	观察六项环境配置在四层冲突下的实际运行参数及交付	!test_engine_environment_sits_between_cli_and_frontmatter
+3.4-11	`ANIX_COMPACT_THRESHOLD`	独立观察环境阈值、CLI 阈值以及禁用标记造成的请求次数差异	!test_compact_threshold_environment_can_be_overridden_at_cli
+3.4-12	打开/写入 WAL 之前	非法环境枚举、路径和数值在打开 WAL 及调度 Provider 前失败	!test_selected_environment_errors_stop_before_any_persistent_work
+3.4-13	`ANIX_CONTEXT`、`ANIX_LEAF`	环境有效节点决定 Provider 重放路径和新 WAL 节点的父节点	!test_leaf_environment_selects_a_lineage_and_yields_to_cli #80
+3.4-14	CLI 参数 > 环境变量	冲突的两个叶子参数按 CLI 优先	!test_leaf_environment_selects_a_lineage_and_yields_to_cli
+3.4-15	或 `<ID> == 0` / 非法整数	环境叶子参数缺 WAL、非法或不可达时都拒绝续写和推理	!test_invalid_environment_leaf_is_rejected_before_dispatch #80
+3.4-16	`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`	环境闲置期限作用于空队列，显式 CLI 可覆盖非法环境值	!test_idle_timeout_environment_closes_empty_inbox_unless_cli_overrides
+3.4-17	`ANIX_LOG`、`ANIX_TRACE_FD`	Trace 环境变量选择写端，CLI 换用另一个真实 FD	!test_trace_descriptor_environment_and_cli_use_separate_streams
+3.4-18	`ANIX_CONFIG`、`ANIX_HOOKS_DIR`	Provider 只能看到有效配置同级或显式环境目录中的钩子	!test_hook_root_follows_selected_config_until_environment_overrides
+3.4-19	只写回流地址主动注入	子工具从实际信箱绝对路径用公共 anix send 回投，父错误路径没有被使用	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
-4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors
+4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
 4.1-04	| **`fd 1`** | W | 纯净 Payload（stdout） | 遵循静态单写者 **`output`** 契约：<br>• **`output = reply`（默认）**：仅输出本轮周期成功结束（无 `tool_calls` 正常 `done`）时最终轮的 assistant 正文（不再重复写入 `fd 2`）。`shell = none` 时实时流式直出 `fd 1`；`shell != none` 时按轮缓冲，确认无 `tool_calls` 后整块写出 `fd 1`（否则按 `stderr` 模式刷至 `fd 2`，`fd 1` 保持 0 字节）。仅当 `isatty(1)` 为真、内容非空且末尾非 `\n` 时补 1 个 `\n`；非 TTY 字节级原样输出。<br>• **`output = explicit`**：仅转发子进程写入 `$ANIX_OUT` 的原始字节流，严禁写入模型文本、日志或自动补换行。<br>• **`output = none`**：严禁向 `fd 1` 写入任何字节（严格 0 字节）。 |	核对 PTY 补换行、管道字节与三模式单写者	!test_reply_newline_depends_on_output_tty_and_last_byte !test_shell_channels_and_turn_result_for_all_output_modes
 4.1-05	| **`fd 2`** | W | 人类诊断流（stderr） | `auto` 模式：接收中间文本、思考摘要、工具执行状态、`$ANIX_ERR` 内容、致命错误及静态 ANSI Dim `[usage]` 汇总行（阶段边界与退出前强制 `\n` 收尾，ANSI 重置必须在 `\n` 之前）。`explicit` 模式（`-q`）：仅输出 `$ANIX_ERR` 与致命错误，不输出 `[usage]`。 |	安静模式仅转发 ANIX_ERR 诊断	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -65,12 +75,17 @@
 4.3-20	每次事件唤醒后全量 rescan	在替换的 new 目录中一次发现两个预置文件并按序推理	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-21	默认 `60s`	安静的替换队列无需下一封新邮件也能在安全扫描期限内恢复消费	!test_quiet_inbox_rescans_after_the_watched_directory_is_replaced
 4.3-22	投递所有 `Anix-Reply-To` 响应	在真实 SIGKILL 两侧核验已完成请求的独立应答与去重	!test_killed_receiver_reopens_same_history_and_delivers_next_message
+4.3-23	Anix-Control: <op>	无正文的控制信调用摘要器，普通信才触发常规推理	!test_maildir_compact_command_refreshes_context_before_later_input
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
 5.1-03	全量压缩，写入	通过 SIGUSR1 触发的压缩在 WAL 留下 checkpoint	!test_usr1_compacts_before_next_inference
 5.1-04	工具对闭合对齐后	折叠实际工具结果时保留冻结提示并正确对齐工具调用	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.1-05	优先 `[compact].bin`	外部摘要器优先并向下一请求提供真实摘要	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
+5.1-06	最后一条带 `usage` 的存活	最后一条未计量回复不能抹掉更早存活回复的 usage	!test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record
+5.1-07	无存活 `assistant` 时对整个活跃窗口	使用较新的计量基准，或以足够小的未计量窗口续跑	!test_resumed_budget_uses_latest_metered_assistant_instead_of_last_record
+5.1-08	全量压缩，写入	通过真实 aclr 调用生成 checkpoint 和对应 Trace，续推理看到摘要	!test_aclr_control_frame_commits_checkpoint_before_next_inference
+5.1-09	刷新冻结 `system_context`	Maildir 控制信重跑钩子，后续输入采用变化后的系统前缀	!test_maildir_compact_command_refreshes_context_before_later_input
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -111,6 +126,7 @@
 6.2-04	超时自动合成	到期租约在下一轮 Provider 请求中以 runtime_update 出现	!test_lease_deadline_outlives_idle_timeout_and_wakes_model_once
 6.2-05	校验 MIME 白名单后原样附加	实际 CTL 帧传给 tool 消息的 MIME 与路径须保持一致	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
 6.2-06	单帧上限 64 KB	低于两种 KB 口径的帧可交付，高于两种上限的帧不得附加	!test_control_frame_size_accepts_small_and_never_delivers_oversize #14
+6.2-07	全量压缩帧	参考 aclr -s 通过真实 ANIX_CTL 触发一次摘要请求	!test_aclr_control_frame_commits_checkpoint_before_next_inference
 7.1-01	默认路径	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.2-01	按 ASCII 字典序合并	检查两个外部上下文钩子的顺序及非可执行文件跳过	!test_pre_context_order_and_builtin_override_or_masks
@@ -123,6 +139,7 @@
 7.2-08	违规时立即向 `fd 2` 报错	当前用户的正常资源可运行，权限拒绝使用 stderr 和 75	!test_hook_file_and_directory_write_permissions_control_admission
 7.2-09	外部 `[compact].bin` 或自定义	核对 Provider 和摘要器的权限门禁均阻止执行	!test_custom_provider_and_compactor_require_private_write_permissions
 7.2-10	截断至 32 KiB	字节上限前后与多字节字符不会破坏 post-tool 输入 JSON	!test_post_tool_output_limit_is_measured_in_utf8_bytes
+7.2-11	未设时取生效配置文件同级	显式钩子目录覆盖当前有效配置的同级路径	!test_hook_root_follows_selected_config_until_environment_overrides
 8.1-01	第 1 行 `header`	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
 8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.1-03	仅传 `{mime, path}` 延迟读盘	核对 Provider 端真实附件结构及延迟读取	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
