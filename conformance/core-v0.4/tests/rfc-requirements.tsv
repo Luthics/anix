@@ -1,3 +1,15 @@
+4.3-01	不存在时以权限 `0700` 自动创建	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
+4.3-02	每行 `Key: Value`	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
+4.3-03	发送方创建私有临时回复目录	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order
+4.3-04	收到回复后将正文原样写入自身	按独立消息 ID 倒序回复，逐一核对正文、状态、清理	!test_waiters_receive_independent_replies_in_reverse_order
+4.3-05	超时以退出码 `124` 退出	收件端离线时等待期限生效，等待目录清理	!test_wait_timeout_cleans_reply_directory_and_preserves_request
+4.3-06	多条按序分段	初始位置参数先推理并提交，下一轮按 ASCII 序收完整批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-07	整个文件内容直接视作纯文本正文	缺省 ID 回退文件名，保留纯文本里的类头部行	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-08	本轮 `fd 1` 交付内容及退出码	每个同步收件人均收到完整的本轮交付与关联 ID	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
+4.3-09	执行推理并提交 WAL	Provider 响应前 WAL 中已经有输入且文件仍在 cur，done 与回复为空	!test_claimed_message_stays_in_cur_until_inference_commits #69
+4.3-10	已存在于当前 WAL 活跃分支	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch
+4.3-11	先按 ASCII 序扫描	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
+4.3-12	先将其作为首轮推理执行并提交 WAL	先处理位置参数并落盘回复，再处理预置的收件批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 5.2-01	Append-Only 树状 JSONL	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	文件级严格单调递增	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	只读无写锁	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks

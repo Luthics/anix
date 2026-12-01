@@ -1,0 +1,247 @@
+"""Exercise the public send/receive protocol using real processes and private Maildirs."""
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+QUEUES = ("tmp", "new", "cur", "done")
+ANSWER = "收到\n\n第二段\n"
+
+
+def make_maildir(path):
+    path.mkdir(mode=0o700)
+    for name in QUEUES:
+        (path / name).mkdir(mode=0o700)
+    return path
+
+
+def publish(maildir, name, headers, body):
+    # The fixture plays an independent POSIX peer. It never calls Anix's envelope codec.
+    prefix = "".join(f"{key}: {value}\n" for key, value in headers.items())
+    raw = (prefix + "\n" if prefix else "").encode() + body
+    tmp = maildir / "tmp" / name
+    with tmp.open("wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.rename(maildir / "new" / name)
+
+
+def envelope(path):
+    header, body = path.read_bytes().split(b"\n\n", 1)
+    fields = dict(line.decode().split(": ", 1) for line in header.split(b"\n"))
+    return fields, body
+
+
+def entries(path):
+    return sorted(item.name for item in path.iterdir())
+
+
+def records(path):
+    return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+class Maildir(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.inbox = self.root / "inbox"
+        self.wal = self.root / "tree.wal"
+        self.calls = self.root / "calls.jsonl"
+        self.env = {"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root / "run"),
+                    "PATH": "/usr/bin:/bin"}
+        self.binary = os.environ["ANIX_RFC_BINARY"]
+
+    def command(self, *args, data=b""):
+        return subprocess.run([self.binary, *args], cwd=self.root, env=self.env, input=data,
+                              capture_output=True, timeout=12)
+
+    def waiter(self, body, timeout=8):
+        child = subprocess.Popen([self.binary, "send", self.inbox, "--wait", "--timeout", str(timeout), body],
+                                 cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def reap():
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=5)
+
+        self.addCleanup(reap)
+        return child
+
+    def wait_for_messages(self, count):
+        new = self.inbox / "new"
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            messages = list(new.iterdir()) if new.is_dir() else []
+            if len(messages) == count:
+                sent = {}
+                for file in messages:
+                    headers, body = envelope(file)
+                    headers.setdefault("Anix-Message-Id", file.name)
+                    sent[body] = headers
+                return sent
+            time.sleep(0.01)
+        self.fail(f"expected {count} published messages in {new}")
+
+    def configure_receiver(self):
+        provider = self.root / "provider"
+        # Snapshot the WAL and queues *inside* the Provider before it writes its first
+        # response. This point cannot move past inference completion on a loaded runner.
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/maildir_provider.py"
+        provider.write_text(f"#!{sys.executable}\n" + fixture.read_text())
+        (self.root / "answer").write_text(ANSWER)
+        provider.chmod(0o700)
+        config = self.root / "config.toml"
+        config.write_text(f'[defaults]\nprovider="mock"\nmodel="offline"\nshell="none"\n'
+                          f'[providers.mock]\nbin="{provider}"\nmode="oneshot"\n')
+        config.chmod(0o600)
+        self.env["ANIX_CONFIG"] = str(config)
+        (self.root / "case.agent").write_text("---\nname: mail-peer\n---\nTest fixture.")
+        make_maildir(self.inbox)
+
+    def receive(self, *options, initial=()):
+        result = self.command("-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", "1",
+                              "--inbox-debounce-ms", "0", *options, "case.agent", "--", *initial)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    # RFC §4.3-01 — 空目录启动八个独立发送进程；所有子目录均为 0700，退出后完整消息只在 new 可见。
+    # RFC §4.3-02 — 逐字节核对每份正文、头部分隔、可选来源与独立消息 ID，含空行、中文及尾换行。
+    def test_concurrent_senders_publish_complete_distinct_envelopes(self):
+        bodies = [f"信件 {i}\n\nAnix-From: part of body\n".encode() for i in range(8)]
+
+        def send(body):
+            return self.command("send", self.inbox, "--from", "peer", data=body)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(bodies)) as pool:
+            results = list(pool.map(send, bodies))
+        self.assertEqual([r.returncode for r in results], [0] * len(bodies), [r.stderr for r in results])
+        modes = {q: stat.S_IMODE((self.inbox / q).stat().st_mode) for q in QUEUES}
+        # RFC-ASSERT §4.3-01
+        self.assertEqual((modes, [entries(self.inbox / q) for q in ("tmp", "cur", "done")]),
+                         (dict.fromkeys(QUEUES, 0o700), [[], [], []]))
+        files = list((self.inbox / "new").iterdir())
+        messages = [envelope(file) for file in files]
+        ids = [h.get("Anix-Message-Id", f.name) for f, (h, _) in zip(files, messages)]
+        # RFC-ASSERT §4.3-02
+        self.assertEqual((sorted(body for _, body in messages), {h.get("Anix-From") for h, _ in messages},
+                          len(set(ids)), all(ids)), (sorted(bodies), {"peer"}, len(bodies), True))
+
+    # RFC §4.3-03 — 两个并发 --wait 请求必须各自声明独立的 0700 回复目录。
+    # RFC §4.3-04 — 先答第二个请求，检查两个调用各自的完整 stdout、远端退出码和目录清理。
+    def test_waiters_receive_independent_replies_in_reverse_order(self):
+        first = self.waiter("first")
+        self.wait_for_messages(1)
+        second = self.waiter("second")
+        sent = self.wait_for_messages(2)
+        first_dir, second_dir = [Path(sent[body]["Anix-Reply-To"]) for body in (b"first", b"second")]
+        # RFC-ASSERT §4.3-03
+        self.assertEqual((first_dir != second_dir, stat.S_IMODE(first_dir.stat().st_mode),
+                          stat.S_IMODE(second_dir.stat().st_mode)), (True, 0o700, 0o700))
+        for name, path, child, code in [(b"second", second_dir, second, 75), (b"first", first_dir, first, 0)]:
+            body = name + b"\n\n" + "回答\n".encode()
+            publish(path, "independent-peer", {"Anix-In-Reply-To": sent[name]["Anix-Message-Id"],
+                                               "Anix-Exit-Code": str(code)}, body)
+            stdout, stderr = child.communicate(timeout=6)
+            # RFC-ASSERT §4.3-04
+            self.assertEqual((stdout, child.returncode, path.exists()), (body, code, False), stderr)
+
+    # RFC §4.3-05 — 无接收端时，发送方在等待期限后退出 124、清理私有回复目录，原始投递仍在 new。
+    def test_wait_timeout_cleans_reply_directory_and_preserves_request(self):
+        before = time.monotonic()
+        child = self.waiter("unanswered", timeout=1)
+        sent = self.wait_for_messages(1)
+        reply_dir = Path(sent[b"unanswered"]["Anix-Reply-To"])
+        stdout, stderr = child.communicate(timeout=6)
+        # RFC-ASSERT §4.3-05
+        self.assertEqual((child.returncode, stdout, reply_dir.exists(), time.monotonic() - before >= 1,
+                          len(entries(self.inbox / "new"))), (124, b"", False, True, 1), stderr)
+
+    # RFC §4.3-06 — 故意逆序投递，首轮先提交 CLI 输入；下一轮只出现一条按 ASCII 顺序拼合的用户消息。
+    # RFC §4.3-07 — 纯文本与缺失 Message-Id 的头部使用文件名；正文里的 Anix-* 行不应当作头部丢弃。
+    # RFC §4.3-08 — 同一批的两个应答都要携带原 ID、该轮 fd 1 的完整内容和状态；初始轮输出不得混入。
+    # RFC §4.3-12 — 首轮 Provider 仍可看到预置的三封 new/ 信件，批次 Provider 已可看到提交的首轮助手节点。
+    def test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer(self):
+        self.configure_receiver()
+        peers = [make_maildir(self.root / f"peer-{n}") for n in range(2)]
+        plain = "plain-middle\nAnix-From: body\n\n继续"
+        publish(self.inbox, "c", {"Anix-Reply-To": peers[1]}, b"last-piece")
+        publish(self.inbox, "B", {}, plain.encode())
+        publish(self.inbox, "A", {"Anix-Message-Id": "peer-id", "Anix-Reply-To": peers[0]}, b"first-piece")
+        output = self.receive(initial=["initial-only"])
+        calls = records(self.calls)
+        turns = [[r["text"] for r in c["request"] if r.get("role") == "user"] for c in calls]
+        first, batch = turns
+        initial_replies = [r["text"] for r in calls[1]["wal"] if r.get("role") == "assistant"]
+        # RFC-ASSERT §4.3-12
+        self.assertEqual((calls[0]["queues"]["new"], initial_replies), (["A", "B", "c"], [ANSWER]))
+        self.assertEqual(len(batch), 2)
+        text = batch[-1]
+        # RFC-ASSERT §4.3-06
+        self.assertEqual((first, batch[:-1], [text.count(s) for s in ("first-piece", plain, "last-piece")],
+                          sorted(("first-piece", plain, "last-piece"), key=text.index)),
+                         (["initial-only"], ["initial-only"], [1, 1, 1], ["first-piece", plain, "last-piece"]))
+        users = [r for r in records(self.wal) if r.get("role") == "user"]
+        # RFC-ASSERT §4.3-07
+        self.assertEqual((sorted(users[-1]["message_ids"]), plain in users[-1]["text"]),
+                         (["B", "c", "peer-id"], True))
+        replies = [envelope(next_file) for peer in peers for next_file in (peer / "new").iterdir()]
+        # RFC-ASSERT §4.3-08
+        self.assertEqual((output, [(h["Anix-In-Reply-To"], h["Anix-Exit-Code"], b) for h, b in replies]),
+                         (ANSWER.encode() * 2, [(i, "0", ANSWER.encode()) for i in ("peer-id", "c")]))
+        self.assertEqual(entries(self.inbox / "done"), ["A", "B", "c"])
+
+    # RFC §4.3-09 — 在 Mock Provider 读完请求、尚未响应时直接观察 WAL、cur、done 和回复目录。
+    def test_claimed_message_stays_in_cur_until_inference_commits(self):
+        self.configure_receiver()
+        peer = make_maildir(self.root / "peer-one")
+        publish(self.inbox, "claimed", {"Anix-Message-Id": "in-flight", "Anix-Reply-To": peer}, b"work")
+        self.receive()
+        call, = records(self.calls)
+        users = [r for r in call["wal"] if r.get("role") == "user"]
+        # RFC-ASSERT §4.3-09
+        self.assertEqual((users[-1]["message_ids"], call["queues"], call["replies"]),
+                         (["in-flight"], {"new": [], "cur": ["claimed"], "done": []}, []))
+
+    # RFC §4.3-10 — 在真实 WAL 上从同一祖先分两支；兄弟分支出现过的 ID 要执行，本分支重启时同 ID 要跳过。
+    # RFC §4.3-11 — cur 中另两份未提交的信件按 ASCII 顺序恢复，且一次推理就全部完成。
+    def test_recovery_deduplicates_only_ids_on_the_selected_branch(self):
+        self.configure_receiver()
+        self.receive(initial=["root"])
+        leaf = records(self.wal)[-1]["id"]
+        publish(self.inbox, "sibling", {"Anix-Message-Id": "shared"}, b"sibling-only")
+        self.receive()
+
+        def interrupted(name, message_id, body):
+            publish(self.inbox, name, {"Anix-Message-Id": message_id}, body)
+            (self.inbox / "new" / name).rename(self.inbox / "cur" / name)
+
+        interrupted("other-branch", "shared", b"branch-recovery")
+        self.receive("--leaf", str(leaf))
+        branch_calls = records(self.calls)
+        branch_text = "\n".join(r["text"] for r in branch_calls[-1]["request"] if r.get("role") == "user")
+        # RFC-ASSERT §4.3-10
+        self.assertEqual((len(branch_calls), "branch-recovery" in branch_text, "sibling-only" in branch_text),
+                         (3, True, False))
+        interrupted("A-duplicate", "shared", b"must-skip")
+        interrupted("c-fresh", "id-c", b"later-fresh")
+        interrupted("B-fresh", "id-b", b"earlier-fresh")
+        self.receive()
+        calls = records(self.calls)
+        user = [r["text"] for r in calls[-1]["request"] if r.get("role") == "user"][-1]
+        # RFC-ASSERT §4.3-10
+        self.assertEqual(("must-skip" in user, "A-duplicate" in entries(self.inbox / "done")),
+                         (False, True))
+        # RFC-ASSERT §4.3-11
+        self.assertEqual((len(calls) - len(branch_calls), user.index("earlier-fresh") < user.index("later-fresh"),
+                          entries(self.inbox / "cur"), entries(self.inbox / "done")),
+                         (1, True, [], ["A-duplicate", "B-fresh", "c-fresh", "other-branch", "sibling"]))
