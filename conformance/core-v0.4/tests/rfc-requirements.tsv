@@ -15,16 +15,17 @@
 3.3-01	| `name` | string | 文件名（去后缀） | 仅允许 `[a-zA-Z0-9._-]`；用于 Trace 与日志标识。 |	从真实 Trace 读取名称，拒绝非法字符	!test_agent_name_is_visible_in_trace
 3.3-02	| `provider` | string | 全局 `defaults.provider` | 必须匹配配置文件中已定义的 `[providers.<name>]`。 |	核实两个可配置 Provider 和未配置名称的结果	!test_provider_and_model_precedence_through_driver
 3.3-03	| `model` | string | 全局 `defaults.model` | 非空字符串，传给 Provider 驱动。 |	驱动环境中的 model 符合选择且拒绝空值	!test_provider_and_model_precedence_through_driver
-3.3-04	| `shell` | string | `"msh"` | 能力轴：可执行命令（可含包装器参数链，如 `"anix-approve -- msh"`），或字面量 `"none"`（禁用工具，`tools: []`）。 |	禁用与启用能力由实际 IR 工具列表见证	!test_shell_capability_changes_canonical_header
+3.3-04	| `shell` | string | `"msh"` | 能力轴：可执行命令（可含包装器参数链，如 `"anix-approve -- msh"`），或字面量 `"none"`（禁用工具，`tools: []`）。 |	禁用与启用能力由实际 IR 工具列表见证	!test_shell_capability_changes_canonical_header !test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
 3.3-05	| `tool_name` | string | `"shell"` | 暴露给模型的 Shell 工具名称（仅允许 `[a-zA-Z0-9_-]`；不得在内核硬编码具体发行版外壳名）。 |	允许字符、缺省值和非法字符在请求边界的行为	!test_shell_capability_changes_canonical_header
-3.3-06	| `output` | enum | `"reply"` | 契约轴：仅允许 `reply` \| `explicit` \| `none`，静态声明 `fd 1`（`stdout`）唯一写者（见 §4.1）。 |	三种合法输出与非法枚举的 CLI 结果	!test_output_and_stderr_enums_control_observable_streams
+3.3-06	| `output` | enum | `"reply"` | 契约轴：仅允许 `reply` \| `explicit` \| `none`，静态声明 `fd 1`（`stdout`）唯一写者（见 §4.1）。 |	三种合法输出与非法枚举的 CLI 结果	!test_output_and_stderr_enums_control_observable_streams !test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
 3.3-07	| `max_turns` | uint32 | `20` | 必须 `>= 1`；达到上限且任务未完成时以退出码 `124` 退出。 |	默认轮数与整数上下界	!test_turn_budget_bounds
 3.3-08	| `max_tokens` | uint32 | `128000` | 必须 `>= 1024`；上下文硬上限，超出且无法压缩时以退出码 `124` 退出。 |	上下文最小值与硬上限熔断	!test_context_minimum_and_hard_limit_before_dispatch
 3.3-09	| `max_output_tokens` | uint32 | `0`（由上游决定） | 为 `0` 或省略时不写入 IR；若 `>= 1` 则必须 `< max_tokens` 并透传至 IR `header.max_output_tokens`。 |	IR 可选字段的省略、有效范围和上界拒绝	!test_output_token_limit_omission_and_boundaries
 3.3-10	| `compact_threshold` | float \| uint32 | `0.8` | `(0.0, 1.0)` 表示 `floor(max_tokens * val)`；`>= 1` 表示绝对 Token 数；`0` 或 `>= max_tokens` 或 `--no-compact` 禁用自动压缩。 |	分辨比例、绝对数、禁用值及 CLI 覆盖	!test_compaction_threshold_controls_distinct_provider_calls
-3.3-11	| `stderr` | enum | `"auto"` | 仅允许 `auto` \| `explicit`。 |	诊断模式与 -q 控制 usage 并拒绝未知值	!test_output_and_stderr_enums_control_observable_streams
+3.3-11	| `stderr` | enum | `"auto"` | 仅允许 `auto` \| `explicit`。 |	诊断模式与 -q 控制 usage 并拒绝未知值	!test_output_and_stderr_enums_control_observable_streams !test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
 3.3-12	| `context` | string | `""`（无状态） | 相对路径按当前工作目录（`cwd`）解析；为空时严格无状态。 |	脚本子目录与 cwd 分离时 WAL 路径的基准	!test_relative_context_and_explicit_stateless_overrides
 3.3-13	| `params` | object | `{}` | 开放键值对透传字典，浅合并后原样透传至 IR `header.params` 交由 Provider 处理。 |	透传未知参数键与各种 JSON 值	!test_params_shallow_merge_with_typed_cli_values
+3.3-14	| `max_tokens` | uint32 | `128000` | 必须 `>= 1024`；上下文硬上限，超出且无法压缩时以退出码 `124` 退出。 |	省略所有来源时的默认水位和真实熔断阈值均为 128000	!test_builtin_context_cap_matches_reported_and_enforced_default #76
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	强制本次运行无状态	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides

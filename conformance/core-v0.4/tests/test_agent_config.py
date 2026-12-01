@@ -194,3 +194,31 @@ class AgentConfig(OfflineApp):
         self.assertEqual(self.header()["params"], {"from_config": 42, "obj": {"cli": 3}, "ui": {"script": 8},
                                                    "list": [1, "two"], "enable": False, "empty": None,
                                                    "label": "plain text"})
+
+    # RFC §3.3-14 — 省略所有来源的 max_tokens，短请求读实际水位上限；超过 128000 的输入应在禁用压缩时退出 124。
+    def test_builtin_context_cap_matches_reported_and_enforced_default(self):
+        with self.subTest(observation="reported"):
+            self.success("--no-compact")
+            end, = [e for e in self.records(self.trace) if e["type"] == "run_end"]
+            # RFC-ASSERT §3.3-14
+            self.assertEqual(end["context"]["max_tokens"], 128000)
+        with self.subTest(observation="enforced"):
+            r = self.invoke("--no-compact", args=(), stdin=b"x" * 390000)
+            # RFC-ASSERT §3.3-14
+            self.assertEqual((r.returncode, self.calls.exists()), (124, False))
+
+    # RFC §3.3-04 — 所有来源省略 shell 时，安装态 PATH 可找到默认 msh，IR 公布 shell 工具。
+    # RFC §3.3-06 — 省略 output 的请求声明 reply，并将最终回答交付至 stdout。
+    # RFC §3.3-11 — 省略 stderr 时在 Provider 实际收到的 IR 中声明 auto。
+    def test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider(self):
+        msh = self.root / "msh"
+        msh.write_text("#!/bin/sh\nexit 0\n")
+        msh.chmod(0o700)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        self.config.write_text(self.config.read_text().replace('shell="none"\n', ''))
+        result = self.success()
+        header = self.header()
+        start, = [e for e in self.records(self.trace) if e["type"] == "run_start"]
+        # RFC-ASSERT §3.3-04, §3.3-06, §3.3-11
+        self.assertEqual((start["shell"], [tool["name"] for tool in header["tools"]], header["meta"]["output_mode"],
+                          header["meta"]["stderr_mode"], result.stdout), ("msh", ["shell"], "reply", "auto", b"answer"))
