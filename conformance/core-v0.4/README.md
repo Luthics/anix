@@ -13,3 +13,13 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 §3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码五张表以每一行的完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
 
 Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。该观察点只验证可见顺序；验证掉电持久性需要独立的故障注入。
+
+查看各小节还有哪些原文行需要核对：
+
+```sh
+python3 -B conformance/core-v0.4/check.py /path/to/anix --inventory
+```
+
+CI 摘要同时给出条款到测试、断言的链接和正文行索引。索引扫描编号章节中的段落、列表项与表格数据行，跳过标题、示例代码块和附录。行内含有多项义务时，需要逐项查看实际断言。适配器测试使用临时目录内的进程和合成凭据。
+
+协议问题的跟踪记录见 [回复退出码 #70](https://github.com/Luthics/anix/issues/70)、[零字节静态输入 #71](https://github.com/Luthics/anix/issues/71) 和 [post-tool 层级归属 #74](https://github.com/Luthics/anix/issues/74)。当前 post-tool 用例按 §7.2 的可执行契约验收。

@@ -1,0 +1,139 @@
+"""Exercise WAL evolution, real tail folds and checkpoints across independent process lifetimes."""
+import json
+import sys
+
+from offline_app import OfflineApp
+
+
+def tool_frames(cmd, name):
+    return [{"type": "tool_call", "name": "shell", "id": name, "arguments": {"cmd": cmd}},
+            {"type": "usage", "input_tokens": 23, "output_tokens": 5},
+            {"type": "done", "finish_reason": "tool_calls"}]
+
+
+def text_frames(text):
+    return [{"type": "text_delta", "text": text}, {"type": "usage", "input_tokens": 7, "output_tokens": 3},
+            {"type": "done", "finish_reason": "stop"}]
+
+
+class History(OfflineApp):
+    # RFC §1.4-01 — 去掉树节点编号并注入旧 config 扩展字段；默认续跑仍重放线性历史，新消息写入末尾。
+    # RFC §5.2-11 — v1 中的新增可选字段不妨碍重放，未知主版本则在调度前退出 2，保留原始文件字节。
+    def test_linear_history_and_optional_fields_survive_but_future_major_is_rejected(self):
+        self.success("-c", self.wal, args=("historic",))
+        seed = self.records(self.wal)
+        for kind in ("tree", "linear", "future"):
+            with self.subTest(kind=kind):
+                rows = [dict(row, optional_future_field={"kept": True}) for row in seed]
+                rows[0]["config"] = dict(rows[0]["config"], legacy_setting=1)
+                if kind == "linear":
+                    for row in rows:
+                        row.pop("id", None)
+                        row.pop("parent_id", None)
+                if kind == "future":
+                    rows[0]["ir_version"] = 2
+                before = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+                self.wal.write_bytes(before)
+                r = self.invoke("-c", self.wal, args=("new",))
+                if kind == "future":
+                    # RFC-ASSERT §5.2-11
+                    self.assertEqual((r.returncode, self.calls.exists(), self.wal.read_bytes()), (2, False, before))
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    ir = self.records(self.calls)[0]["ir"]
+                    # RFC-ASSERT §1.4-01, §5.2-11
+                    self.assertEqual(([e["text"] for e in ir if e.get("role") in ("user", "assistant")],
+                                      self.wal.read_bytes()[:len(before)]), (["historic", "answer", "new"], before))
+
+    # RFC §5.1-04 — 从一个真实 tool 结果开始折叠，向前对齐至配对 assistant，并保留冻结系统提示。
+    # RFC §5.2-12 — fold.parent_id 指向保留的祖先；从新叶恢复看到摘要，显式恢复旧叶仍可重放原工具对。
+    # RFC §8.4-05 — 对照本次追加的 WAL 节点，核实 fold Trace 的 node_id、parent_id 及自动摘要的使用量。
+    def test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf(self):
+        self.script({"shell": "/bin/sh"})
+        replies = self.root / "responses.json"
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                self.wal.unlink(missing_ok=True)
+                replies.write_text(json.dumps([tool_frames("printf ORIGINAL_TOOL", "original"), text_frames("OLD")]))
+                self.success("-c", self.wal, args=("historic",))
+                old = self.records(self.wal)
+                old_leaf = old[-1]["id"]
+                old_tool, = [r for r in old if r.get("role") == "tool"]
+                old_call, = [r for r in old if r.get("tool_calls")]
+                frozen, = [r["text"] for r in old if r.get("role") == "system"]
+                frame = {"op": "fold", "from_turn": old_tool["turn_id"]}
+                summary = "auto摘要" if auto else "manual摘要"
+                if not auto:
+                    frame["summary"] = summary
+                cmd = "cat > \"$ANIX_CTL\" <<'FRAME'\n" + json.dumps(frame) + "\nFRAME"
+                responses = [tool_frames(cmd, "fold-request")]
+                if auto:
+                    responses.append(text_frames(summary))
+                responses.append(text_frames("after-fold"))
+                replies.write_text(json.dumps(responses))
+                self.success("-c", self.wal, args=("fold-now",))
+                fold, = [r for r in self.records(self.wal) if r["type"] == "fold"]
+                end_ir = self.records(self.calls)[-1]["ir"]
+                # RFC-ASSERT §5.1-04
+                self.assertEqual((fold["from_turn"], fold["summary"], [r["text"] for r in end_ir if r.get("role") == "system"],
+                                  [r for r in end_ir if r.get("role") == "tool"]),
+                                 (old_call["turn_id"], summary, [frozen], []))
+                # RFC-ASSERT §5.2-12
+                self.assertEqual(fold["parent_id"], old_call["parent_id"])
+                event, = [e for e in self.records(self.trace) if e["type"] == "fold"]
+                # RFC-ASSERT §8.4-05
+                self.assertEqual((event["node_id"], event["parent_id"], event.get("fold_usage")),
+                                 (fold["id"], fold["parent_id"], fold.get("fold_usage")))
+                if auto:
+                    # RFC-ASSERT §5.1-04
+                    self.assertEqual([fold["fold_usage"][k] for k in ("input_tokens", "output_tokens")], [7, 3])
+                replies.unlink()
+                self.success("-c", self.wal, args=("replay-fold",))
+                current = self.records(self.calls)[0]["ir"]
+                self.success("-c", self.wal, "--leaf", str(old_leaf), args=("replay-old",))
+                ancestor = self.records(self.calls)[0]["ir"]
+                # RFC-ASSERT §5.2-12
+                self.assertEqual(([r["tool_call_id"] for r in ancestor if r.get("role") == "tool"],
+                                  any(summary in r.get("text", "") for r in current),
+                                  any(summary in r.get("text", "") for r in ancestor)), (["original"], True, False))
+
+    # RFC §5.1-05 — 指定外部摘要器后，首次自动压缩调用该程序一次；普通 Provider 只收到压缩后的窗口。
+    # RFC §7.2-06 — 初次冻结与 checkpoint 重建均实际执行 pre-context.d，外部 hook 的两次输出可以区分。
+    # RFC §5.2-13 — checkpoint 后仍可显式选择旧叶，在同一 WAL 中恢复压缩前的冻结提示。
+    def test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable(self):
+        compact = self.root / "summarize"
+        compact.write_text("#!/bin/sh\ncat > compact-input\nprintf 'external-summary'\n")
+        compact.chmod(0o700)
+        self.configure(extra=f'[compact]\nbin="{compact}"')
+        hook = self.root / "hooks/pre-context.d/20-counter"
+        hook.parent.mkdir(parents=True)
+        hook.write_text(f"#!{sys.executable}\n" + '''
+import json, sys
+from pathlib import Path
+counter = Path("counter")
+n = 1 + (int(counter.read_text()) if counter.exists() else 0)
+counter.write_text(str(n))
+for line in sys.stdin.buffer:
+    r = json.loads(line)
+    if r.get("role") == "system":
+        r["text"] += "|hook-" + str(n)
+    print(json.dumps(r))
+''')
+        hook.chmod(0o700)
+        self.success("-c", self.wal, "--no-compact", args=("historic",))
+        old_leaf = self.records(self.wal)[-1]["id"]
+        self.success("-c", self.wal, "--compact-threshold", "1", args=("new-input",))
+        calls = self.records(self.calls)
+        compact_input = self.records(self.root / "compact-input")
+        end_ir = calls[-1]["ir"]
+        # RFC-ASSERT §5.1-05
+        self.assertEqual((len(calls), any(r.get("text") == "new-input" for r in compact_input),
+                          any("external-summary" in r.get("text", "") for r in end_ir)), (1, True, True))
+        # RFC-ASSERT §7.2-06
+        self.assertEqual(([r["text"].endswith("|hook-2") for r in end_ir if r.get("role") == "system"],
+                          (self.root / "counter").read_text()), ([True], "2"))
+        self.success("-c", self.wal, "--leaf", str(old_leaf), "--no-compact", args=("old-branch",))
+        old_ir = self.records(self.calls)[0]["ir"]
+        # RFC-ASSERT §5.2-13
+        self.assertEqual(([r["text"].endswith("|hook-1") for r in old_ir if r.get("role") == "system"],
+                          any("external-summary" in r.get("text", "") for r in old_ir)), ([True], False))
