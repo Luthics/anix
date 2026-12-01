@@ -3,15 +3,31 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import runpy
 import select
 import shlex
+import signal
 import subprocess
 import sys
 import time
 import tty
 
 from offline_app import OfflineApp
+
+
+def pty_bytes(master):
+    os.set_blocking(master, False)
+    chunks = []
+    while True:
+        try:
+            block = os.read(master, 4096)
+        except BlockingIOError:
+            break
+        if not block:
+            break
+        chunks.append(block)
+    return b"".join(chunks)
 
 
 class PosixIO(OfflineApp):
@@ -146,6 +162,44 @@ Path("descriptor-observation").write_text(json.dumps([any(inherited), channels])
                          ([(None, False), (None, False)], 0, b"answer",
                           ['positional\n\n主输入和后半段\n\n<input fd="4">\n第四号和后半段\n</input>']), err)
 
+    # RFC §5.3-09 — fd 4 已被实际读取并等待 EOF 时，SIGINT 仍应经 Core 返回 130。
+    # RFC §5.3-10 — 在同一输入阶段发送 SIGTERM，应经 Core 返回 143。
+    # RFC §4.3-48 — 两种信号退出都必须发送一次已配置的退出通知，同时不提前开始推理。
+    def test_interrupt_while_draining_static_input_still_sends_notification(self):
+        fifo = self.root / "unclosed-input"
+        os.mkfifo(fifo, 0o600)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig.name):
+                notify = self.root / f"notice-{sig.name}"
+                with (os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb") as observer,
+                      os.fdopen(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as writer):
+                    launcher = 'exec "$@" 4<unclosed-input'
+                    argv = ["/bin/sh", "-c", launcher, "fixture", self.binary, "-q", "--notify", notify,
+                            self.agent, "--", "blocked input"]
+                    with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                        try:
+                            writer.write(b"fixture prefix before EOF")
+                            deadline = time.monotonic() + 5
+                            while select.select([observer], [], [], 0)[0]:
+                                self.assertIsNone(process.poll(), "Core exited before reading fd 4")
+                                self.assertLess(time.monotonic(), deadline, "waiting for Core to consume the prefix")
+                                time.sleep(0.01)
+                            self.assertIsNone(process.poll())
+                            process.send_signal(sig)
+                            out, err = process.communicate(timeout=5)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.communicate()
+                notices = [path.read_bytes().partition(b"\n\n")[0] for path in (notify / "new").glob("*")]
+                status = 128 + sig.value
+                # RFC-ASSERT §4.3-48, §5.3-09, §5.3-10
+                self.assertEqual((process.returncode, out, self.calls.exists(),
+                                  [[line for line in head.splitlines() if line.startswith(b"Anix-Exit-Code: ")]
+                                   for head in notices]),
+                                 (status, b"", False, [[f"Anix-Exit-Code: {status}".encode()]]), err)
+
     # RFC §4.1-03 — 已打开 fd 3 而未声明 Trace 时不写；读端、关闭描述符和低于 3 的编号均拒绝。
     def test_trace_is_opt_in_and_rejects_nonwriteable_descriptors(self):
         for redirect, options, code in [('3>three', [], 0), ('3>three', ['--trace-fd=3'], 0),
@@ -194,22 +248,46 @@ Path("descriptor-observation").write_text(json.dumps([any(inherited), channels])
                                            env=self.env, stdin=subprocess.DEVNULL, stdout=slave,
                                            stderr=subprocess.PIPE, timeout=6)
                         self.assertEqual(r.returncode, 0, r.stderr)
-                        # All output is short and the process has exited. Read the complete kernel buffer.
-                        os.set_blocking(master, False)
-                        chunks = []
-                        while True:
-                            try:
-                                block = os.read(master, 4096)
-                            except BlockingIOError:
-                                break
-                            if not block:
-                                break
-                            chunks.append(block)
+                        # Output is short and the process has already exited.
+                        terminal = pty_bytes(master)
                     finally:
                         os.close(slave)
                         os.close(master)
                     # RFC-ASSERT §4.1-04
-                    self.assertEqual((pipe.stdout, b"".join(chunks)), (tail.encode(), "非空\n".encode()))
+                    self.assertEqual((pipe.stdout, terminal), (tail.encode(), "非空\n".encode()))
+
+    # RFC §4.1-09 — 原始 PTY 观察 auto 的推理摘要、中间文本、工具诊断和 usage，核对 ANSI 重置在换行前。
+    def test_auto_stderr_finishes_terminal_phases_without_repeating_the_reply(self):
+        self.script({"shell": "/bin/sh"})
+        tool = {"type": "tool_call", "name": "shell", "id": "diagnostic",
+                "arguments": {"cmd": 'printf "tool diagnostic\\n" > "$ANIX_ERR"'}}
+        frames = [[{"type": "reasoning_delta", "text": "fixture reasoning"},
+                   {"type": "text_delta", "text": "buffered intermediate"}, tool,
+                   {"type": "usage", "input_tokens": 20, "output_tokens": 4},
+                   {"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "final response"},
+                   {"type": "usage", "input_tokens": 30, "output_tokens": 6},
+                   {"type": "done", "finish_reason": "stop"}]]
+        (self.root / "responses.json").write_text(json.dumps(frames))
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            auto = subprocess.run([self.binary, self.agent, "--", "input"], cwd=self.root, env=self.env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=slave, timeout=6)
+            raw = pty_bytes(master)
+        finally:
+            os.close(slave)
+            os.close(master)
+        quiet = self.success("-q")
+        usage, = [line for line in raw.splitlines(keepends=True) if b"[usage]" in line]
+        plain = re.sub(rb"\x1b\[[0-9;]*m", b"", raw)
+        # RFC-ASSERT §4.1-09
+        self.assertEqual((auto.returncode, auto.stdout, quiet.stdout, quiet.stderr,
+                          b"fixture reasoning\n" in plain, b"buffered intermediate\n" in plain,
+                          b"[shell] $ " in plain, b"tool diagnostic\n" in plain, b"final response" in plain,
+                          usage.startswith(b"\x1b[2m[usage]"), usage.endswith(b"\x1b[0m\n")),
+                         (0, b"final response", b"final response", b"tool diagnostic\n",
+                          True, True, True, True, False, True, True), raw)
 
     # RFC §4.1-08 — 同一 Provider 已发送第一段且还不能发送 done；纯文本模式可先读到字节，工具模式必须缓冲。
     def test_reply_commits_before_done_only_in_pure_text_mode(self):

@@ -105,6 +105,7 @@
 4.1-06	阻塞读取全部字节直至 EOF	stdin 保留写端直至后续字节送达，Provider 未提前启动	!test_main_and_static_input_wait_for_both_live_writers_to_close
 4.1-07	凡可读者阻塞读至 EOF	额外动态 FD 的写端保持在线，新字节须在本轮一次送给 Provider	!test_main_and_static_input_wait_for_both_live_writers_to_close
 4.1-08	实时流式直出	先观察 Core 接收首段的 Trace，确认纯文本即时输出而工具模式等待 done	!test_reply_commits_before_done_only_in_pure_text_mode
+4.1-09	ANSI 重置必须在	原始 stderr PTY 核对阶段换行、ANSI usage 重置及最终答复只走 stdout	!test_auto_stderr_finishes_terminal_phases_without_repeating_the_reply
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -154,6 +155,7 @@
 4.3-45	* 工具通过 `$ANIX_CTL` 发送 `{"op":"hold","id":"<id>","deadline_sec":<N>,"label":"..."}` 登记租约（可选 `{"op":"release","id":"<id>"}` 主动释放）；	从工具控制管道登记两个租约并主动释放其中一个，Trace 按 ID 核对	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 4.3-46	Maildir 是 `anix-core` 唯一的进程间通信与唤醒原语。	工具经公开 anix send 向自己的父 Agent 回投，父进程从 Maildir 消费	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
 4.3-47	当指定 `--inbox <DIR>` 时：	以 --inbox 指定队列后，先处理初始输入，再接收恢复批次与新信	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
+4.3-48	无论 `0`、`1`	静态输入未 EOF 前收到 SIGINT 或 SIGTERM，两种退出均应投递一次通知	!test_interrupt_while_draining_static_input_still_sends_notification #101
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -214,6 +216,8 @@
 5.3-04	| **`SIGSTOP` / `SIGCONT`** | 遵循内核默认行为。 |	观察停止状态和恢复后消费排队消息	!test_stopped_inbox_process_resumes_pending_delivery
 5.3-05	| **`SIGUSR1`** | 置位原子标志，下一轮 Provider 调用前触发全量压缩（另有等价 Maildir 控制消息 `Anix-Control: compact`）。 |	下一次普通推理前必须完成全量压缩	!test_usr1_compacts_before_next_inference
 5.3-06	| **`SIGUSR2`** | 将当前内存 Canonical IR JSONL 快照原子写入 `/tmp/anix_<pid>_<epoch_ms>.ctx.jsonl`（权限 `0600`），在 `fd 2` 打印路径。 |	快照由 stderr 宣布，校验实际文件权限、文件名和内容	!test_usr2_snapshot_is_private_parseable_and_announced_on_stderr
+5.3-09	以 **`130`** 退出	等待继承的静态输入 EOF 时 SIGINT 仍须经 Core 返回 130	!test_interrupt_while_draining_static_input_still_sends_notification #101
+5.3-10	以 **`143`** 退出	等待继承的静态输入 EOF 时 SIGTERM 仍须经 Core 返回 143	!test_interrupt_while_draining_static_input_still_sends_notification #101
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	限时等锁约束及退出 124	!test_wal_lock_conflict_timeout_then_success
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request

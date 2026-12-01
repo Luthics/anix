@@ -16,6 +16,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 输入 EOF 用例保持两个写端在线，在 Core 实际取走前缀后再发送剩余 UTF-8 字节。输出用例由本地 Provider 在首段与终止帧之间等待测试放行，通过真实 Trace 确认 Core 已收到首段，再观察两种 Shell 模式的 stdout。工具钩子用真实阻塞进程测量未覆盖的 10 秒默认值。Linux 由系统调用记录和进程内标记验证 SIGINT、SIGTERM 的进程组转发、期限与强杀，还检查退出通知和 WAL 锁。
 
+另一个用例在 Core 已实际读取 fd 4、写端仍在线时发送信号，要求进入统一退出流程。当前应用漏发通知，见 [#101](https://github.com/Luthics/anix/issues/101)。原始 PTY 单独检查 stderr 的思考摘要、中间文本、工具诊断和 ANSI `[usage]` 行；相同响应在 quiet 模式下只保留 `ANIX_ERR` 字节。
+
 §3.1 的核心 CLI 选项也按完整原文逐条检查。新增选项、只留下 issue 引用、改用能匹配旧文本片段的短锚点，都会让检查失败。覆盖从实际参数入口验证，并按场景连到同组的 Provider 请求、Trace、WAL 或 Maildir 断言。
 
 §2 的组件路径列表和 §3.2 的脚本格式列表同样采用完整原文。用例以实际执行结果区分 PATH 中多个候选、不可执行项、私有目录，以及带空格的显式路径。Frontmatter 以原始字节写入脚本，经真实解析后核对模型、YAML 1.2 参数类型及冻结正文。
