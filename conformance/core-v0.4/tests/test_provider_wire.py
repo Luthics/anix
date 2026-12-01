@@ -1,0 +1,115 @@
+"""Test Core's external adapter protocol using synthetic credentials, local processes and JSONL."""
+import json
+import os
+import subprocess
+
+from offline_app import OfflineApp
+
+
+class ProviderWire(OfflineApp):
+    def configure_mode(self, mode):
+        self.configure()
+        original = self.config.read_text()
+        fields = ('base_url="https://wire.invalid/mock"\napi_key_env="FIXTURE_KEY"\ntimeout_sec=5\n'
+                  + ('mode="oneshot"\n' if mode == "oneshot" else ''))
+        self.config.write_text(original.replace('mode="oneshot"\n', fields, 1))
+        self.env["FIXTURE_KEY"] = "offline-test-value"
+        self.script({"shell": "/bin/sh"})
+
+    # RFC §8.2-01 — 缺省 coprocess 连续处理两次推理，显式 oneshot 每次重新启动；验证六个实际驱动环境字段。
+    # RFC §8.2-02 — 含缓存及推理的 usage 写入 WAL 并按字段求和，用不对称计数检出重复累加或字段交换。
+    # RFC §8.2-03 — 第一轮的 opaque 对象须原样进入下一次请求，落盘后再次启动仍可恢复。
+    # RFC §8.4-03 — 对照父会话和两次实际调用核对 run_end 的 usage、公共信封及 run_start 的路由字段。
+    def test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume(self):
+        opaque = {"string": "保留\n", "nested": [False, None, 12]}
+        usage1 = dict(input_tokens=100, output_tokens=22, cached_tokens=43, cache_write_tokens=9, reasoning_tokens=7)
+        usage2 = dict(input_tokens=31, output_tokens=17, cached_tokens=8, cache_write_tokens=5, reasoning_tokens=3)
+        totals = {k: v + usage2[k] for k, v in usage1.items()}
+        frames = [[{"type": "tool_call", "id": "id-1", "name": "shell", "arguments": {"cmd": "printf result"}},
+                   {"type": "opaque", "data": opaque}, {"type": "usage", **usage1},
+                   {"type": "done", "finish_reason": "tool_calls"}],
+                  [{"type": "text_delta", "text": "finished"}, {"type": "usage", **usage2},
+                   {"type": "done", "finish_reason": "stop"}]]
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_mode(mode)
+                self.wal.unlink(missing_ok=True)
+                responses = self.root / "responses.json"
+                responses.write_text(json.dumps(frames))
+                r = self.success("-c", self.wal)
+                self.assertEqual(r.stdout, b"finished")
+                calls = self.records(self.calls)
+                self.assertEqual(len(calls), 2)
+                rows = self.records(self.wal)
+                session_id = rows[0]["session_id"]
+                self.assertTrue(session_id)
+                env = {"ANIX_SESSION_ID": session_id, "ANIX_MODEL": "config-model", "ANIX_PROVIDER_MODE": mode,
+                       "ANIX_PROVIDER_BASE_URL": "https://wire.invalid/mock", "ANIX_PROVIDER_TIMEOUT_SEC": "5",
+                       "ANIX_PROVIDER_API_KEY": "offline-test-value"}
+                # RFC-ASSERT §8.2-01
+                self.assertEqual(([c["env"] for c in calls], calls[0]["pid"] == calls[1]["pid"]),
+                                 ([env, env], mode == "coprocess"))
+                if mode == "coprocess":
+                    # RFC-ASSERT §8.2-01
+                    self.assertEqual([(c["wire"]["ir_version"], c["wire"]["type"], c["wire"]["session_id"])
+                                      for c in calls], [(1, "request", session_id)] * 2)
+                wal_usage = [r["usage"] for r in rows if r.get("role") == "assistant"]
+                measured = [{k: u[k] for k in totals} for u in wal_usage]
+                # RFC-ASSERT §8.2-02
+                self.assertEqual(measured, [usage1, usage2])
+                history = [m["provider_opaque"] for m in calls[1]["ir"] if m.get("role") == "assistant"]
+                # RFC-ASSERT §8.2-03
+                self.assertEqual(history, [opaque])
+                events = self.records(self.trace)
+                start, = [e for e in events if e["type"] == "run_start"]
+                end, = [e for e in events if e["type"] == "run_end"]
+                # RFC-ASSERT §8.4-03
+                self.assertEqual(([start[k] for k in ("session_id", "provider", "model", "shell", "output",
+                                                      "fresh_session", "inbox_mode")],
+                                  all({"v", "ts", "pid", "ppid", "agent", "type"} <= e.keys() for e in events)),
+                                 ([session_id, "first", "config-model", "/bin/sh", "reply", True, False], True))
+                # RFC-ASSERT §8.2-02, §8.4-03
+                self.assertEqual({k: end["usage"][k] for k in totals}, totals)
+                responses.unlink()
+                self.success("-c", self.wal, args=("resume",))
+                call, = self.records(self.calls)
+                # RFC-ASSERT §8.2-03
+                self.assertEqual(([r["provider_opaque"] for r in call["ir"] if "provider_opaque" in r],
+                                  call["env"]["ANIX_SESSION_ID"]), ([opaque], session_id))
+
+    # RFC §6.2-05 — 外部工具附加 image/png 后，内核将 mime、path 送入同一 tool 消息，保留延迟读盘语义。
+    # RFC §8.1-03 — 从最终请求核对 MediaAttachment 仅含 mime 和 path；Core 在调度前不要求图像文件存在。
+    # RFC §8.2-04 — RFC 给出的最小 unsupported_media 错误帧须保留原错误码、不可重试，并结束会话。
+    def test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives(self):
+        self.configure_mode("oneshot")
+        path = str(self.root / "lazy-image.png")
+        media = {"op": "media", "mime": "image/png", "path": path, "source": "fixture"}
+        cmd = "cat > \"$ANIX_CTL\" <<'FRAME'\n" + json.dumps(media) + "\nFRAME"
+        tool = {"type": "tool_call", "id": "m", "name": "shell", "arguments": {"cmd": cmd}}
+        error = {"type": "error", "code": "unsupported_media", "retryable": False}
+        # The RFC specifies this exact frame, without a message key. Provide extra responses so
+        # unintended retries stay fully offline and observable by counting actual requests.
+        (self.root / "responses.json").write_text(json.dumps([[tool, {"type": "done", "finish_reason": "tool_calls"}]]
+                                                            + [[error]] * 4))
+        r = self.invoke()
+        calls = self.records(self.calls)
+        item, = [m for m in calls[1]["ir"] if m.get("role") == "tool"]
+        # RFC-ASSERT §6.2-05, §8.1-03
+        self.assertEqual((item.get("media"), item["tool_call_id"]), ([{"mime": "image/png", "path": path}], "m"))
+        errors = [e for e in self.records(self.trace) if e["type"] == "provider_error"]
+        # RFC-ASSERT §8.2-04
+        self.assertEqual((r.returncode, len(calls), [(e["code"], e["retryable"]) for e in errors]),
+                         (1, 2, [("unsupported_media", False)]))
+
+    # RFC §8.4-04 — Trace 管道读端提前关闭时主进程继续完成任务，正常返回 payload，安静模式无 EPIPE 诊断。
+    def test_closed_trace_reader_does_not_interrupt_or_pollute_output(self):
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            r = subprocess.run([self.binary, "-q", f"--trace-fd={write}", self.agent, "--", "still-run"],
+                               env=self.env, cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True,
+                               pass_fds=(write,), timeout=8)
+        finally:
+            os.close(write)
+        # RFC-ASSERT §8.4-04
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"answer", b""))
