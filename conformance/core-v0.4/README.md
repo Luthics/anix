@@ -18,6 +18,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 输入 EOF 用例保持两个写端在线，在 Core 实际取走前缀后再发送剩余 UTF-8 字节。输出用例由本地 Provider 在首段与终止帧之间等待测试放行，通过真实 Trace 确认 Core 已收到首段，再观察两种 Shell 模式的 stdout。工具钩子用真实阻塞进程测量未覆盖的 10 秒默认值。Linux 由系统调用记录和进程内标记验证 SIGINT、SIGTERM 的进程组转发、期限与强杀，还检查退出通知和 WAL 锁。
 
+Provider 清理用例分别在 Core 已读取半截应答以及已观察到 stdout EOF 时中断。Linux 对照原生等待及只针对受测进程注入的 `pidfd_open` ENOSYS、EPERM，核对三秒升级上限、半成品丢弃、通知及锁释放。测试先记录期限内的结果，再清理超时的夹具进程。[#35](https://github.com/Luthics/anix/issues/35) [#48](https://github.com/Luthics/anix/issues/48)
+
 另一个用例在 Core 已实际读取 fd 4、写端仍在线时发送信号，要求进入统一退出流程。当前应用漏发通知，见 [#101](https://github.com/Luthics/anix/issues/101)。原始 PTY 单独检查 stderr 的思考摘要、中间文本、工具诊断和 ANSI `[usage]` 行；相同响应在 quiet 模式下只保留 `ANIX_ERR` 字节。
 
 SIGUSR2 用例在同一常驻进程中检查重复快照、WAL 字节和压缩后的活动 IR。Linux 用系统调用证明暂存文件完整写入并关闭后，才改名发布并在 fd 2 报告。最终 Provider 请求中收到信号的单次运行还有一条回归用例。SIGUSR1 和 Maildir 控制命令对未应答输入的压缩边界，以及单次运行漏发快照，分别见 [#102](https://github.com/Luthics/anix/issues/102) 和 [#103](https://github.com/Luthics/anix/issues/103)。

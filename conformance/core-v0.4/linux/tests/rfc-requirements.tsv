@@ -4,11 +4,16 @@
 4.3-19	5. **严格提交屏障**：`new → cur` → 追加 WAL（记录 `message_ids`）并 **`fsync`** → 执行推理并提交 WAL `fsync` → 移入 `done/` → 投递所有 `Anix-Reply-To` 响应 → 发出 `cycle_end` Trace 事件。	Linux 核对入队认领、两次 WAL 同步与最终归档的顺序	!test_inbox_orders_both_wal_syncs_before_archiving #69
 4.3-24	投递所有 `Anix-Reply-To` 响应	捕获输出同步、归档与两次写入暂存、同步、关闭及发布应答的顺序	!test_inbox_orders_both_wal_syncs_before_archiving
 4.3-25	默认 `100ms`	Linux 单调时间测量默认和显式去抖，独立记录从扫描到认领的间隔	!test_default_and_explicit_debounce_delay_claim_after_discovery
+4.3-52	可选 `Anix-In-Reply-To`（来自 `--notify-id`）	活跃 Provider 被中断后只投递一封通知，通知携带原始关联 ID 和相应退出码	!test_signals_reap_the_resistant_streaming_provider
 5.2-14	* **WAL 崩溃落盘**：每轮或每批 Maildir 消息写入后执行 `flush` + `sync_data()`（`fsync`）；消费自 `--inbox` 的 `message` 事件携带可选 `message_ids: string[]` 供崩溃重启去重。	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
 5.2-35	沿 `want_id -> parent_id` 单遍逆读	Linux 实际读取区间从 EOF 倒序行进且不重叠；大量兄弟记录不进入所选叶摘要	!test_old_leaf_reads_wal_in_one_reverse_pass_without_rereading_siblings
 5.3-07	最多等待 3 秒后 `SIGKILL`	原生 Linux 观察 SIGINT 后组长与孙进程都收到 TERM，再被同组 KILL，通知及锁随退出完成	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-08	同 `SIGINT` 优雅清理流程	SIGTERM 与 SIGINT 同样转发至隔离进程组并在期限后强杀，退出 143	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-11	快照原子写入	Linux 观察私有暂存文件写完、关闭及原子改名，最终路径随后才由 fd 2 报告	!test_usr2_publishes_the_complete_snapshot_before_reporting_its_path
+5.3-15	丢弃未提交半成品 Turn	Core 已读取 Provider 的部分文本时中断，在期限内杀死子进程且 WAL 不提交半成品	!test_signals_reap_the_resistant_streaming_provider
+5.3-16	向当前活跃子进程组发送 `SIGTERM`	Provider 已发 done 并关闭 stdout，但仍未退出；Core 仍按信号清理并保留正确退出码	!test_signals_reap_the_provider_waiting_after_stdout_eof #35
+5.3-17	最多等待 3 秒后 `SIGKILL`	从终止后的真正 pidfd_open 验证 ENOSYS、EPERM 两条异常路径仍遵守升级限期	!test_signals_reap_the_provider_when_pidfd_is_unavailable #48
+5.3-18	执行 `--notify`（如配置），释放 `flock`	无法打开 pidfd 时，SIGINT 和 SIGTERM 也必须完成通知、释放 WAL 并以对应状态结束	!test_signals_reap_the_provider_when_pidfd_is_unavailable #48
 7.1-04	[sandbox]	配置默认 strict 禁止在无 Landlock 时运行，CLI best-effort 覆盖后才能写入与调用 Provider	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable
 7.2-12	1. 文件与目录属主（`st_uid`）必须为当前有效用户（`geteuid()`）或 `root`（`0`）；	三个阶段分别改变文件和目录的真实 UID，允许当前用户及 root，拒绝其他属主	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
 7.2-13	违规时立即向 `fd 2` 报错	独立核对外来 UID 的诊断、75 和对应的钩子未执行	!test_all_hook_stages_check_the_owners_of_scripts_and_directories
