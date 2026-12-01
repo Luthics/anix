@@ -51,6 +51,8 @@
 3.4-17	`ANIX_LOG`、`ANIX_TRACE_FD`	Trace 环境变量选择写端，CLI 换用另一个真实 FD	!test_trace_descriptor_environment_and_cli_use_separate_streams
 3.4-18	`ANIX_CONFIG`、`ANIX_HOOKS_DIR`	Provider 只能看到有效配置同级或显式环境目录中的钩子	!test_hook_root_follows_selected_config_until_environment_overrides
 3.4-19	只写回流地址主动注入	子工具从实际信箱绝对路径用公共 anix send 回投，父错误路径没有被使用	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
+3.4-20	永不作为自身配置读取	伪造的父环境不能启动后台任务或让参考工具写入伪造的 WAL	!test_asub_rejects_missing_parent_wal_or_inbox #92
+3.4-21	CLI 参数 > 环境变量	参考工具默认选用父会话实际生效的 Agent、配置和 Provider，逐项检查子 IR	!test_asub_defaults_use_the_active_parent_agent_and_selected_configuration #91 #92
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -89,6 +91,8 @@
 4.3-30	`Anix-From: <label>`	独立信件的发件人和关联字段映射到实际 IR 分段，显式与缺省 ID 都落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
 4.3-31	`Anix-Exit-Code: <i32>`	有符号整数的上下界准确进入各自文本分段，正文的同名头行原样保留	!test_received_envelope_fields_reach_the_corresponding_provider_segments
 4.3-32	多条按序分段	批次中有图与无图的独立信件只合并成一条且按文件名排序，两条消息 ID 均落盘	!test_maildir_media_references_survive_the_batched_canonical_ir
+4.3-33	当前无任何未到期 `hold` 租约	子 Provider 被屏障暂停时父进程跨过空闲期限，收到匹配通知后仅释放一次	!test_asub_async_preserves_the_parent_until_the_matching_completion_mail
+4.3-34	本轮最终回复/错误摘要	真实子进程退出的关联 ID、发件人、退出码和正文逐项核对	!test_asub_async_preserves_the_parent_until_the_matching_completion_mail
 4.4-01	被 `hooks/pre-context.d/00-posix-runtime` 覆写	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	仍 `T_cur > max_tokens`	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -124,6 +128,8 @@
 5.2-23	支持真正的多进程并行分支探索	争用同一路径只生成一份完整 WAL，并发的不同目标各自通过验证与回放	!test_concurrent_forks_create_one_complete_file_per_destination
 5.2-24	工具对闭合性	正常与错配 ID 两份 WAL 的 EOF 均在健康兄弟分支，比较全量 fsck 与显式 log	!test_fsck_checks_tool_call_pairing_outside_the_active_leaf #87
 5.2-25	Config Drift 在当前分支尾部追加 `runtime_update`	改变实际输出与 Shell 契约后只追加一次，新旧分支保持各自的系统消息	!test_config_drift_appends_once_to_the_selected_wal_lineage
+5.2-26	首行写入 `branch_base` 节点	父 WAL 仍持锁时参考工具 fork 到独立文件，观测引用的最新闭合节点及未改写旧字节	!test_asub_forks_the_latest_closed_leaf_without_reading_sibling_history #91 #92
+5.2-27	沿 `parent_id` 逆读父链	真实子 Provider 得到所选祖先与当前用户输入，子 WAL 保持分支隔离和工具对闭合	!test_asub_forks_the_latest_closed_leaf_without_reading_sibling_history
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -141,6 +147,8 @@
 6.1-02	若子进程返回 `124`	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock
 6.1-03	环境与 FD 映射	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
 6.1-04	捕获输出拼接	通过实际参考执行器或审批器出具模型可见的工具状态、捕获结果与摘要	!test_msh_session_environment_and_merged_output_reach_the_model !test_nul_output_is_preserved_only_in_a_private_binary_artifact !test_high_control_character_density_is_treated_as_binary_output !test_ansi_cleanup_keeps_only_the_latest_progress_frame !test_msh_folds_only_above_default_and_configured_output_limits !test_deny_allowlist_and_fail_on_deny_control_actual_execution
+6.1-05	捕获输出拼接	实际子工具的提示、配置与输出从子 IR 经调用进入父工具反馈，父回复保持独立	!test_asub_sync_captures_position_or_pipe_input_and_reports_lifecycle !test_asub_defaults_use_the_active_parent_agent_and_selected_configuration #91
+6.1-06	捕获输出拼接	子进程静态配置错误或参考工具前置条件失败返回工具状态 2，父模型仍继续交付	!test_asub_sync_child_startup_error_reaches_parent_tool_result !test_asub_rejects_missing_parent_wal_or_inbox
 6.2-01	单行 UTF-8 JSONL 控制帧	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -202,6 +210,9 @@
 8.4-15	`provider_error`	空闲超时标记不可重试，尚未闭合的工具未执行	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
 8.4-16	公共信封含	计划出现及清空事件都在同一工具调用之内，并遵循真实 Trace 信封字段	!test_live_plan_updates_are_ephemeral_across_tool_execution_and_wal_resume #85
 8.4-17	`provider_error`	真实媒体不支持错误作为单次不可重试错误被 Trace 记录	!test_reference_http_rejection_of_a_real_image_is_never_retried
+8.4-18	公共信封含	同步启动和结束关联同一真实子 PID，位于工具起止之间，具备公共字段	!test_asub_sync_captures_position_or_pipe_input_and_reports_lifecycle #91
+8.4-19	`tool_start`、`tool_end`	子进程的真实退出码同时出现在参考结束事件与父工具结束事件	!test_asub_sync_child_startup_error_reaches_parent_tool_result #91
+8.4-20	`idle`（含 `active_holds`）	后台子进程的开始与父租约、空闲状态、后续推理和已提交 WAL 对照	!test_asub_async_preserves_the_parent_until_the_matching_completion_mail #91
 R2-01	| **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |	用户 PATH 中的公开入口运行实际版本命令并保留原有文件	!test_source_and_release_installers_publish_the_fhs_layout
 R2-02	| **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |	msh 可执行文件安装到私有组件目录	!test_source_and_release_installers_publish_the_fhs_layout
 R2-03	| **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |	审批包装器安装到同一私有目录	!test_source_and_release_installers_publish_the_fhs_layout

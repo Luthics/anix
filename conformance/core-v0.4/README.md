@@ -64,3 +64,5 @@ Linux 系统调用套件还核对实际工具进程加载 Landlock 后的文件�
 CC_x86_64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py /path/to/anix --musl-target x86_64-unknown-linux-musl
 CC_aarch64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py /path/to/anix --musl-target aarch64-unknown-linux-musl
 ```
+
+`asub` 用例从真实 Core 工具调用分别启动同步、跨 WAL 分叉和后台子进程。父子使用独立的本地 Provider 请求记录。后台子 Provider 通过套接字暂停，直到父进程已带活跃租约跨过空闲期限才放行，再核对 Maildir 通知、Trace、WAL 和实际日志。生命周期扩展及父会话变量的对外契约分别在 [#91](https://github.com/Luthics/anix/issues/91) 和 [#92](https://github.com/Luthics/anix/issues/92) 跟踪。
