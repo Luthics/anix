@@ -55,6 +55,7 @@
 3.2-04	4. **未知字段处理（Fail-Closed）**：Frontmatter 中出现未定义字段（除 `x-*` 扩展命名空间外）时，必须向 `fd 2` 报错并以退出码 `2` 退出。	损坏的脚本或未知字段在调度前失败	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.2-05	作为 YAML 1.2 解析	实际 IR 保留 YAML 1.2 布尔、空值、数值与内含分隔符的块字符串	!test_frontmatter_yaml_types_and_block_delimiter_reach_provider_ir
 3.2-06	Shebang 之后（或首行）	正文里的带字分隔符及位于后续行的标题完整保留，不改变生效模型	!test_frontmatter_delimiter_must_stand_at_the_start_of_the_script
+3.2-07	作为 YAML 1.2 解析	两种块字符串、三种尾换行策略、两种行尾与两种字段位置交叉核对	!test_frontmatter_block_chomping_is_independent_of_field_position #23
 3.3-01	| `name` | string | 文件名（去后缀） | 仅允许 `[a-zA-Z0-9._-]`；用于 Trace 与日志标识。 |	从真实 Trace 读取名称，拒绝非法字符	!test_agent_name_is_visible_in_trace
 3.3-02	| `provider` | string | 全局 `defaults.provider` | 必须匹配配置文件中已定义的 `[providers.<name>]`。 |	核实两个可配置 Provider 和未配置名称的结果	!test_provider_and_model_precedence_through_driver
 3.3-03	| `model` | string | 全局 `defaults.model` | 非空字符串，传给 Provider 驱动。 |	驱动环境中的 model 符合选择且拒绝空值	!test_provider_and_model_precedence_through_driver
@@ -73,6 +74,8 @@
 3.3-16	达到上限且任务未完成时以退出码 `124` 退出	耗尽 1 或 2 次实际推理时，终答成功，尚需推理则退出 124 且无额外请求	!test_last_permitted_turn_can_complete_but_cannot_open_another_request
 3.3-17	| `compact_threshold` | float \| uint32	每个配置入口均接受 uint32 的最大绝对阈值，拒绝最大值加一且不创建 WAL	!test_absolute_compaction_threshold_requires_uint32_at_all_config_sources #24
 3.3-18	达到上限且任务未完成时以退出码 `124` 退出	同一常驻进程为两个独立批次各提供两次推理预算	!test_each_maildir_cycle_receives_a_fresh_turn_budget
+3.3-19	原样透传至 IR `header.params`	块字符串尾换行按 YAML 1.2 解析后逐字透传，脚本提示词独立	!test_frontmatter_block_chomping_is_independent_of_field_position #23
+3.3-20	原样透传至 IR `header.params`	显式空值和字符串保真，拒绝非有限数与会发生类型冲突的键静默变成另一种 IR，并保留已有 WAL 字节	!test_unrepresentable_provider_params_fail_without_mutating_the_wal #136
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
@@ -103,6 +106,7 @@
 3.4-28	* 非 `ANIX_` 前缀变量（如 `OPENAI_API_KEY`）保持常规继承。	普通标识及合成 OPENAI_API_KEY 按常规环境继承规则保留	!test_shell_environment_and_generic_tool_args
 3.4-29	配置合并严格遵循以下 **4 层显式优先级**（高覆盖低；严禁向上级目录隐式搜寻项目 `.anix/config.toml`）：	在多个上级路径和脚本旁放不同配置，观察缺省和显式路径各自选中的模型	!test_core_config_ignores_project_ancestors_until_explicitly_selected
 3.4-30	或目标 WAL 为空	显式选叶失败不创建原本不存在的 WAL，已有空文件保持 0 字节	!test_invalid_leaf_does_not_create_missing_wal_or_change_an_empty_one #98
+3.4-31	配置文件 [providers.<name>.params]	四层实际路由变更只读取选中 Provider 的默认参数，高优先级按键整体替换	!test_provider_specific_params_follow_route_when_resuming_one_wal
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -227,7 +231,7 @@
 5.2-11	未知主版本必须 Fail-Closed	同主版本的新字段向前兼容，未知主版本保留输入并退出 2	!test_linear_history_and_optional_fields_survive_but_future_major_is_rejected
 5.2-12	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠和原始两支均可完整重放，连接到保留的真实祖先	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.2-13	跨 `checkpoint` 仍可通过	验证压缩后的新窗口与旧叶上的冻结提示隔离	!test_external_compactor_refreshes_hook_and_precheckpoint_leaf_is_reusable
-5.2-15	2. **树节点拓扑与不可变 Prefix**：	核对真实参考适配器请求的冻结前缀及 WAL 对话重放	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions !test_interleaved_siblings_replay_only_the_selected_lineage
+5.2-15	2. **树节点拓扑与不可变 Prefix**：	实际请求重放冻结前缀及 WAL 对话；在显式选支和更换选中 Provider、脚本正文及参数时保留旧文件字节	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions !test_interleaved_siblings_replay_only_the_selected_lineage !test_provider_specific_params_follow_route_when_resuming_one_wal
 5.2-16	* `anix log <WAL> [--leaf <ID>]`：输出树拓扑或指定分支链路摘要（`id`、`parent_id`、`type`/`role`、`turn_id`、时间与首行摘要）。	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
 5.2-17	尾行损坏一律	枚举最后一条多字节 JSON 记录内的每个截断点，验证 fsck、恢复及字节保留	!test_every_byte_cut_in_the_final_wal_record_fails_without_mutation
 5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model

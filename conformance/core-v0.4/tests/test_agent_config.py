@@ -1,4 +1,6 @@
 """Frontmatter, configuration and field boundaries through public CLI, Trace, IR and WAL."""
+from itertools import product
+
 from offline_app import OfflineApp
 
 
@@ -44,6 +46,28 @@ class AgentConfig(OfflineApp):
                          ({"legacy_words": ["yes", "no", "on", "off"],
                            "truth_values": [True, False, None, None],
                            "numbers": [10, 10, 12], "block": "first\n---\n最后一行"}, ["正文"]))
+
+    # RFC §3.2-07 — YAML 1.2 的 literal/folded 块各须遵守 strip、clip、keep，位置和物理行尾不能改变结果。
+    # RFC §3.3-19 — 实际 header.params 保留 YAML 解析后的精确尾换行，正文与块内容保持独立。
+    def test_frontmatter_block_chomping_is_independent_of_field_position(self):
+        self.mask_contract_hook()
+        for eol, style, trailing_blank, last_field in product(
+            ("\n", "\r\n"), ("|-", "|", "|+", ">-", ">", ">+"), (0, 2), (True, False)
+        ):
+            with self.subTest(eol=eol, style=style, trailing_blank=trailing_blank, last_field=last_field):
+                yaml = f"params:\n  note: {style}\n    first\n    最后\n" + "\n" * trailing_blank
+                if not last_field:
+                    yaml += "x-after: true\n"
+                source = f"---\n{yaml}---\n\n正文\n"
+                self.agent.write_bytes(source.replace("\n", eol).encode())
+                self.success("-q")
+                call, = self.records(self.calls)
+                header, *messages = call["ir"]
+                body = "first\n最后" if style.startswith("|") else "first 最后"
+                breaks = {"-": 0, "+": 1 + trailing_blank}.get(style[-1], 1)
+                # RFC-ASSERT §3.2-07, §3.3-19
+                self.assertEqual((header["params"], [r["text"] for r in messages if r.get("role") == "system"]),
+                                 ({"note": body + "\n" * breaks}, ["正文"]))
 
     # RFC §3.2-06 — 开始分隔必须位于首行或 shebang 后第一行；带同一行其它文字的 --- 是正文。
     def test_frontmatter_delimiter_must_stand_at_the_start_of_the_script(self):
@@ -299,6 +323,79 @@ class AgentConfig(OfflineApp):
         self.assertEqual(self.header()["params"], {"from_config": 42, "obj": {"cli": 3}, "ui": {"script": 8},
                                                    "list": [1, "two"], "enable": False, "empty": None,
                                                    "label": "plain text"})
+
+    # RFC §3.3-20 — 先验收合法字符串、显式 null 和字符串键；无法在 JSON 中无损表示的值不得以成功请求改写。
+    def test_unrepresentable_provider_params_fail_without_mutating_the_wal(self):
+        self.mask_contract_hook()
+        self.configure(extra='[providers.first.params]\nfrom_config=["inf", "nan"]\n')
+        self.agent.write_text('---\nparams:\n  probe: [".nan", null, {"1": string}]\n---\nprompt\n')
+        self.success("-q", "-c", self.wal, "--param", "cli=NaN", args=("seed history",))
+        # RFC-ASSERT §3.3-20
+        self.assertEqual(self.header()["params"], {"from_config": ["inf", "nan"], "cli": "NaN",
+                                                   "probe": [".nan", None, {"1": "string"}]})
+        prefix = self.wal.read_bytes()
+
+        configured_values = ("inf", "-inf", "nan", '{ nested = [inf, "inf", nan] }')
+        script_values = (".nan", ".inf", "-.inf", '[.nan, ".nan", null]',
+                         '{1: integer, "1": string}', '{"1": string, 1: integer}')
+        cases = [("TOML", literal) for literal in configured_values] + [("YAML", literal) for literal in script_values]
+        for source, literal in cases:
+            with self.subTest(source=source, literal=literal):
+                self.wal.write_bytes(prefix)
+                if source == "TOML":
+                    self.configure(extra=f"[providers.first.params]\nprobe={literal}\n")
+                    self.script()
+                else:
+                    self.configure()
+                    self.agent.write_text(f"---\nparams:\n  probe: {literal}\n---\nprompt\n")
+                result = self.invoke("-q", "-c", self.wal, args=("invalid turn",))
+                dispatched = self.calls.exists()
+                received = self.header().get("params") if dispatched else None
+                # RFC-ASSERT §3.3-20
+                self.assertEqual((result.returncode != 0, dispatched, self.wal.read_bytes() == prefix),
+                                 (True, False, True), (received, result.stderr))
+
+    # RFC §3.4-31 — 逐轮更换 Provider 来源，同名对象整体覆盖，低层配置只从最终选中驱动的表读取。
+    # RFC §5.2-15 — 复用同一 WAL，逐轮修改脚本正文，实际请求仍使用初始冻结内容并重放已提交输入。
+    def test_provider_specific_params_follow_route_when_resuming_one_wal(self):
+        self.mask_contract_hook()
+        self.configure(extra=(
+            '[providers.first.params]\nfirst_only="a"\nsettings={first=1}\n'
+            '[providers.second.params]\nsecond_only="b"\nsettings={second=2}\n'
+        ))
+        scripted = {"provider": "second", "params": {"settings": {"frontmatter": 3}, "script_only": True}}
+        cases = (
+            ("config", {}, None, (), "first", {"first_only": "a", "settings": {"first": 1}}),
+            ("frontmatter", scripted, None, (), "second",
+             {"second_only": "b", "script_only": True, "settings": {"frontmatter": 3}}),
+            ("environment", scripted, "first", (), "first",
+             {"first_only": "a", "script_only": True, "settings": {"frontmatter": 3}}),
+            ("command line", scripted, "first", ("--provider", "second", "--param", 'settings={"cli":4}',
+                                                   "--param", "cli_only=null"), "second",
+             {"second_only": "b", "script_only": True, "settings": {"cli": 4}, "cli_only": None}),
+        )
+        inputs = []
+        prefix = b""
+        for source, fields, env_provider, options, provider, params in cases:
+            with self.subTest(source=source):
+                self.script(fields, prompt=f"prompt from {source}")
+                if env_provider is None:
+                    self.env.pop("ANIX_PROVIDER", None)
+                else:
+                    self.env["ANIX_PROVIDER"] = env_provider
+                inputs.append(f"turn from {source}")
+                self.success("-q", "-c", self.wal, *options, args=(inputs[-1],))
+                call, = self.records(self.calls)
+                header, *messages = call["ir"]
+                # RFC-ASSERT §3.4-31
+                self.assertEqual((call["provider_bin"], header["params"]), (provider, params))
+                current = self.wal.read_bytes()
+                # RFC-ASSERT §5.2-15
+                self.assertEqual((current.startswith(prefix),
+                                  [r["text"] for r in messages if r.get("role") == "system"],
+                                  [r["text"] for r in messages if r.get("role") == "user"]),
+                                 (True, ["prompt from config"], inputs))
+                prefix = current
 
     # RFC §3.3-14 — 省略所有来源的 max_tokens，短请求读实际水位上限；超过 128000 的输入应在禁用压缩时退出 124。
     def test_builtin_context_cap_matches_reported_and_enforced_default(self):
