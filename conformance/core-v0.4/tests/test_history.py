@@ -407,6 +407,94 @@ with socket.socket(socket.AF_UNIX) as gate:
                                   any(summary in r.get("text", "") for r in current),
                                   any(summary in r.get("text", "") for r in ancestor)), (["original"], True, False))
 
+    # RFC §5.1-28 — 同一个 assistant 声明两个工具时，从任意一个工具发起折叠都必须保留完整组的结果。
+    # RFC §5.2-61 — 折叠回挂保留祖先。原工具组在历史叶上仍可完整读回，WAL 通过 fsck。
+    # RFC §8.1-13 — 自动摘要也是 Canonical IR，工具调用及结果须全部闭合，折叠后的普通窗口不再含原工具组。
+    def test_fold_preserves_complete_tool_groups_in_summary_and_history(self):
+        self.mask_contract_hook()
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, "--no-compact", args=("origin",))
+        prefix = self.wal.read_bytes()
+        origin, = [r for r in self.records(self.wal) if r.get("role") == "user"]
+        replies = self.root / "responses.json"
+        summary = "组内折叠摘要"
+        for auto in (False, True):
+            for order in (("fold-trigger", "companion"), ("companion", "fold-trigger")):
+                with self.subTest(auto=auto, order=order):
+                    self.wal.write_bytes(prefix)
+                    fold_cmd = aclr_command("-t", str(origin["turn_id"]), *([] if auto else [summary]))
+                    commands = {"fold-trigger": fold_cmd, "companion": "printf companion-output"}
+                    group = [tool_frames(commands[name], name)[0] for name in order]
+                    group.append({"type": "done", "finish_reason": "tool_calls"})
+                    frames = [group] + ([text_frames(summary)] if auto else []) + [text_frames("after group")]
+                    replies.write_text(json.dumps(frames))
+                    result = self.invoke("-q", "-c", self.wal, "--no-compact", args=("fold this group",))
+                    requests = self.records(self.calls)
+                    wire_groups = [([c["id"] for message in call["ir"] for c in message.get("tool_calls", [])],
+                                    [r["tool_call_id"] for r in call["ir"] if r.get("role") == "tool"])
+                                   for call in requests]
+                    nodes = self.records(self.wal)
+                    group_results = [r for r in nodes if r.get("role") == "tool"]
+                    folds = [(r["from_turn"], r["to_turn"], r["parent_id"], r["summary"])
+                             for r in nodes if r["type"] == "fold"]
+                    events = self.records(self.trace)
+                    ended = [row["tool_call_id"] for row in events if row["type"] == "tool_end"]
+                    completed_fold = [(origin["turn_id"], group_results[-1]["turn_id"], origin["parent_id"], summary)]
+                    checked = subprocess.run([self.binary, "fsck", self.wal], cwd=self.root, env=self.env,
+                                             capture_output=True, timeout=6)
+                    prefix_intact = self.wal.read_bytes().startswith(prefix)
+                    replies.unlink()
+                    replay = self.invoke("-q", "-c", self.wal, "--no-compact", "--leaf", str(group_results[-1]["id"]),
+                                         args=("replay original group",))
+                    old_ir = self.records(self.calls)[0]["ir"] if self.calls.exists() else []
+                    old_results = [r["tool_call_id"] for r in old_ir if r.get("role") == "tool"]
+                    no_tools = ([], [])
+                    expected_wire = [no_tools] + ([(list(order), list(order))] if auto else []) + [no_tools]
+                    with self.subTest(surface="canonical IR"):
+                        # RFC-ASSERT §8.1-13
+                        self.assertEqual((tool_names(requests), wire_groups,
+                                          any(summary in row.get("text", "") for row in requests[-1]["ir"])),
+                                         ([["shell"], [], ["shell"]] if auto else [["shell"], ["shell"]],
+                                          expected_wire, True), result.stderr)
+                    with self.subTest(surface="WAL and replay"):
+                        # RFC-ASSERT §5.1-28, §5.2-61
+                        self.assertEqual((result.returncode, result.stdout, ended,
+                                          [row["tool_call_id"] for row in group_results], prefix_intact, folds,
+                                          checked.returncode, replay.returncode, old_results),
+                                         (0, b"after group", list(order), list(order), True, completed_fold,
+                                          0, 0, list(order)), (result.stderr, checked.stderr, replay.stderr))
+
+    # RFC §5.1-29 — 同一命令含合法 fold 及越界 fold，分别颠倒顺序。越界范围只形成错误反馈，合法折叠仍正确回挂。
+    # RFC §6.2-17 — 两行真实控制帧各自解析。一次工具调用只提交其中唯一合法的摘要且不调用自动摘要 Provider。
+    def test_invalid_fold_frame_does_not_replace_a_valid_neighbor(self):
+        self.mask_contract_hook()
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, "--no-compact", args=("origin",))
+        prefix = self.wal.read_bytes()
+        origin, = [row for row in self.records(self.wal) if row.get("role") == "user"]
+        approved = aclr_command("-t", str(origin["turn_id"]), "kept summary")
+        replies = self.root / "responses.json"
+        for invalid in (0, 2**64 - 1):
+            frame = json.dumps({"op": "fold", "from_turn": invalid, "summary": "excluded summary"})
+            rejected = "printf '%s\\n' " + shlex.quote(frame) + ' > "$ANIX_CTL"'
+            for commands in ((approved, rejected), (rejected, approved)):
+                with self.subTest(invalid=invalid, invalid_first=commands[0] == rejected):
+                    self.wal.write_bytes(prefix)
+                    replies.write_text(json.dumps([tool_frames("; ".join(commands), "two-frames"),
+                                                  text_frames("continued after fold")]))
+                    result = self.success("-q", "-c", self.wal, "--no-compact", args=("two fold frames",))
+                    nodes = self.records(self.wal)
+                    applied = [(r["from_turn"], r["parent_id"], r["summary"]) for r in nodes if r["type"] == "fold"]
+                    logged = [r["summary"] for r in self.records(self.trace) if r["type"] == "fold"]
+                    # RFC-ASSERT §6.2-17
+                    self.assertEqual((tool_names(self.records(self.calls)), logged, result.stdout),
+                                     ([["shell"], ["shell"]], ["kept summary"], b"continued after fold"))
+                    tool, = [row for row in nodes if row.get("tool_call_id") == "two-frames"]
+                    # RFC-ASSERT §5.1-29
+                    self.assertEqual((tool["is_error"], f"turn_id {invalid}" in tool["text"], applied,
+                                      self.wal.read_bytes().startswith(prefix)),
+                                     (True, True, [(origin["turn_id"], origin["parent_id"], "kept summary")], True))
+
     # RFC §5.1-11 — 第二次折叠包含第一次摘要及其已折叠用量。五个字段按独立账目相加且不会重复累计。
     # RFC §5.2-28 — 同一 WAL 选择最新、第一次折叠或原始叶子后，各自恢复正确摘要与分支用量。
     # RFC §8.2-13 — 真实嵌套自动/手工折叠前后的 Provider 用量按包含式五字段原样聚合。

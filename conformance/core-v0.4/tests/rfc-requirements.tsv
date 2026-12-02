@@ -210,6 +210,8 @@
 5.1-25	否则使用内置 Provider 压缩器（`tools: []`）	内置压缩请求携带完整窗口及新输入，成功后普通 Provider 使用检查点并恢复工具能力	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
 5.1-26	优先 `[compact].bin`	外部程序与摘要 Provider 同时配置时，完整无工具请求只交给外部程序	!test_external_compactor_has_priority_and_failed_output_cannot_commit
 5.1-27	全量压缩，写入 `checkpoint` 分节	内置摘要 Provider 在部分输出后拒绝请求，保留旧 WAL 并允许续跑	!test_terminal_builtin_compactor_failure_leaves_the_previous_section_replayable
+5.1-28	工具对闭合对齐后	折叠发起者位于同一工具组的首尾时均检查完整组、单一摘要和范围右界	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
+5.1-29	边界校验	零和最大整数两个越界范围不妨碍合法邻帧回挂既有祖先	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor #3
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -264,6 +266,7 @@
 5.2-58	工具对闭合性	旧线性 WAL 的缺失、重复和孤立结果须在 fsck 被发现，默认恢复仍可舍弃末尾未闭合组	!test_fsck_checks_legacy_tool_closure_before_default_recovery_prunes_it #121
 5.2-59	未闭合 `tool_calls` 严格退出 `2`	同一末端工具组通过公开命令校验，破坏闭合须拒绝选叶并保留较早的闭合线索	!test_explicit_tool_leaves_have_consistent_verdicts_across_wal_commands
 5.2-60	`parent_id`、`type`/`role`	只改被检查点遮蔽的父引用，选定分支摘要须能反映父 ID 的变化	!test_leaf_log_reports_the_parent_behind_the_checkpoint_boundary #75
+5.2-61	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠的历史叶经公开命令恢复完整旧工具组，冻结 WAL 前缀保持原字节	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -319,6 +322,7 @@
 6.2-14	单行 UTF-8 JSONL 控制帧	独立读端核对真实 msh 发送的单行 hold 帧与关联 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
 6.2-15	收到对应 `Anix-In-Reply-To: <id>` 消息	已失效租约的迟到回复作为普通信处理，并保持另一个租约活跃	!test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease
 6.2-16	超时自动合成 `hold-expired` 事件唤醒模型	推理占用期间过期的租约产生一条唤醒，随后回信内容也进入模型	!test_reply_arriving_after_deadline_cannot_cancel_expiry_during_inference #105
+6.2-17	单行 UTF-8 JSONL 控制帧	同一工具通过真实控制管道发送合法与越界折叠，交换顺序仍只应用合法帧	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor #40
 7.1-01	默认路径 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`（可由 `--config` 或 `$ANIX_CONFIG` 显式覆盖），未知字段 Fail-Closed 退出 `2`：	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level
 7.1-03	# provider = "openai-responses"	以两种独立离线驱动核对摘要 Provider 和模型的缺省及覆写路由	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
@@ -348,6 +352,7 @@
 8.1-10	工具调用严格闭合	无效工具若以工具反馈继续，下一次发给 Provider 的调用 ID 和反馈必须配对	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
 8.1-11	工具调用严格闭合	两个合法助理回合各自使用相同调用 ID，实际 IR 和 WAL 保留两对独立结果	!test_tool_call_identity_is_scoped_to_each_completed_assistant_turn
 8.1-12	工具调用严格闭合	Responses 自身标记 incomplete 的函数项即使参数合法也不形成执行或 WAL 工具调用	!test_responses_does_not_dispatch_an_incomplete_function_item #125
+8.1-13	工具调用严格闭合	实际自动摘要请求包含同组所有配对结果，后续普通请求仅保留折叠摘要	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
