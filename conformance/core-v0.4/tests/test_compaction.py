@@ -158,6 +158,60 @@ class Compaction(OfflineApp):
         self.issue_observations = {116: "。 ".join(outcomes)}
         print(self.issue_observations[116], flush=True)
 
+    # RFC §7.1-08 — 同一提示路径先缺失或被目录占用，随后修复成有效 UTF-8 文件；恢复进程只把修复后的正文发给摘要 Provider。
+    # RFC §5.2-67 — 失败不得发布半个 checkpoint。修复后不回滚 WAL，沿实际落盘的完整历史重试，旧闭合叶仍可独立续跑。
+    def test_repaired_compaction_prompt_resumes_the_failed_wal_and_preserves_its_old_leaf(self):
+        self.mask_contract_hook()
+        self.script(prompt="frozen system")
+        self.respond(text_frames("seed answer"))
+        self.success("-q", "-c", self.wal, "--no-compact", args=("seed user",))
+        seed = self.wal.read_bytes()
+        old_leaf = self.records(self.wal)[-1]["id"]
+        fixed_prompt = "  repaired prompt\n第二行\t"
+        for kind in ("missing", "directory"):
+            with self.subTest(original_path=kind):
+                path = self.root / f"repair-{kind}.txt"
+                self.configure(extra=f'[compact]\nprovider="second"\nprompt_file="~/{path.name}"')
+                if kind == "directory":
+                    path.mkdir()
+                wal = self.root / f"repair-{kind}.wal"
+                wal.write_bytes(seed)
+                self.respond(text_frames("summary after repair"), text_frames("recovered answer"))
+                failed = self.invoke("-q", "-c", wal, "--compact-threshold", "1", args=("failed input",))
+                after_failure = wal.read_bytes()
+                records = self.records(wal)
+                fsck = subprocess.run([self.binary, "fsck", wal], env=self.env, capture_output=True, timeout=5)
+                # RFC-ASSERT §5.2-67
+                self.assertEqual((failed.returncode != 0, str(path).encode() in failed.stderr, failed.stdout,
+                                  self.calls.exists(), after_failure.startswith(seed), fsck.returncode,
+                                  [r for r in records if r["type"] == "checkpoint"]),
+                                 (True, True, b"", False, True, 0, []), (failed.stderr, fsck.stderr))
+                # A validator may fail before recording the user. If the user was recorded,
+                # the next process must recover it exactly once from this same WAL.
+                committed = [(r["role"], r["text"]) for r in records if r["type"] == "message"]
+                if kind == "directory":
+                    path.rmdir()
+                path.write_bytes(fixed_prompt.encode())
+                repaired = self.success("-q", "-c", wal, "--compact-threshold", "1", args=("after repair",))
+                summary, normal = self.records(self.calls)
+                # RFC-ASSERT §7.1-08, §5.2-67
+                self.assertEqual(([c["provider_bin"] for c in (summary, normal)],
+                                  [(r["role"], r["text"]) for r in summary["ir"][1:]],
+                                  [(r["role"], r["text"]) for r in normal["ir"][1:]], repaired.stdout),
+                                 (["second", "first"], committed + [("user", "after repair"), ("user", fixed_prompt)],
+                                  [("system", "frozen system"), ("user", "<checkpoint>\nsummary after repair\n</checkpoint>")],
+                                  b"recovered answer"))
+                snapshot = wal.read_bytes()
+                self.assertTrue(snapshot.startswith(after_failure))
+                self.assertEqual(sum(r["type"] == "checkpoint" for r in self.records(wal)), 1)
+                self.respond(text_frames("old branch answer"))
+                self.success("-q", "-c", wal, "--leaf", str(old_leaf), "--no-compact", args=("old branch",))
+                old_request, = self.records(self.calls)
+                # RFC-ASSERT §5.2-67
+                self.assertEqual(([(r["role"], r["text"]) for r in old_request["ir"][1:]], wal.read_bytes().startswith(snapshot)),
+                                 ([("system", "frozen system"), ("user", "seed user"), ("assistant", "seed answer"),
+                                   ("user", "old branch")], True))
+
     # RFC §5.1-26 — 同时配置可用外部程序和摘要 Provider，始终由外部程序处理完整的无工具历史。
     # RFC §5.2-55 — 外部程序非零退出时，候选摘要不进入任何检查点，已提交 WAL 前缀仍可回放。
     def test_external_compactor_has_priority_and_failed_output_cannot_commit(self):

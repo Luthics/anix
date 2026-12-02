@@ -322,6 +322,7 @@
 5.2-64	互不阻塞、零全量拷贝	从两个历史兄弟叶多级分叉，逐文件核对唯一节点、绝对源路径及叶 ID，所有文件保持原字节	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
 5.2-65	支持多级 `branch_base` 链	祖先暂时缺失时两个孙文件的 fsck 均失败，恢复后从不同目录检视仅含对应分支历史	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
 5.2-66	`fold` 通过 `parent_id` 直接回挂祖先节点	用 WAL 父链预测合发折叠后的可见消息，对照实际推理和独立进程续跑	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
+5.2-67	跨 `checkpoint` 仍可通过 `--leaf` 回到旧分支	提示文件不可读时 fsck 验证原 WAL，原地修复后恢复所有已提交输入、生成一次检查点，旧叶可独立重放	!test_repaired_compaction_prompt_resumes_the_failed_wal_and_preserves_its_old_leaf
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt !test_ctrl_c_reaps_a_provider_after_stdout_eof_and_restores_the_pipeline #35
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -394,6 +395,7 @@
 7.1-05	# prompt = "..."	内联摘要指令的边缘空白和多字节原文只进入摘要请求	!test_builtin_compactor_uses_inline_and_home_file_prompts_only_for_the_summary
 7.1-06	# prompt_file = "~/.config/anix/compact.prompt.md"	HOME 下的摘要提示文件与同内容的内联提示产生等价摘要请求	!test_builtin_compactor_uses_inline_and_home_file_prompts_only_for_the_summary
 7.1-07	# prompt_file = "~/.config/anix/compact.prompt.md"	分别配置内联、存在或缺失的文件与二者并存；记录拒绝阶段和程序实际收到的提示，并验证启动失败无副作用	!test_full_compaction_prompt_sources_report_validation_and_wire_delivery #116
+7.1-08	# prompt_file = "~/.config/anix/compact.prompt.md"	从缺失或目录状态修复成实际文件，摘要请求须取得完整新提示且普通请求不携带该文本	!test_repaired_compaction_prompt_resumes_the_failed_wal_and_preserves_its_old_leaf
 7.2-01	1. **`pre-context.d/`**（核心）：会话启动与全量 `compact` 重建系统前缀前执行；按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内 `+x` 外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽。	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 7.2-02	2. **`pre-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：调用 `shell` 包装链之前执行，通过单行 JSON `stdin` 与环境变量（`ANIX_HOOK_EVENT`/`ANIX_TOOL_CMD`/`ANIX_TURN_ID`/`ANIX_MODEL`/`ANIX_PROVIDER`/`ANIX_SESSION_ID`/`ANIX_WAL`）传入上下文；退出 `0` 放行（非空 `stdout` 可改写命令），退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）。	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
 7.2-03	3. **`post-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：`shell` 执行完成后执行，额外注入 `ANIX_TOOL_EXIT` 与截断至 32 KiB 的 `output`；退出 `0` 且非空 `stdout` 以 `<hook_feedback>` 追加回喂模型；非零或超时 Fail-Open 记 `warning`（不中止会话）。工具钩子默认超时 `10s`（可设 `ANIX_HOOK_TIMEOUT_SEC`）。	核实后置钩子的输入、退出码和反馈在下一轮的实际内容	!test_pre_and_post_tool_json_env_rewrite_and_feedback
