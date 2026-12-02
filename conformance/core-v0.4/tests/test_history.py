@@ -657,6 +657,74 @@ with socket.socket(socket.AF_UNIX) as gate:
             self.issue_observations = {40: f"{verdict}原单要求的 3→1 依次落盘 first、second。 " + "。 ".join(outcomes)}
             print("fold frames #40 " + self.issue_observations[40], flush=True)
 
+    # RFC §6.2-22 — 外部工具向同一 CTL 入口写省略、JSON null、空串、纯空白和非空字符串；区分实际调用压缩器与手工透传。
+    # RFC §5.1-33 — 计数由独立压缩器写下。每次自动折叠只调用一次并保存返回值，手工折叠逐字符保存输入。
+    def test_fold_summary_wire_values_match_compactor_calls_and_committed_text(self):
+        self.mask_contract_hook()
+        self.script({"shell": "/bin/sh"}, prompt="frozen summary test")
+        compactor = self.root / "summarize"
+        compactor.write_text("#!/bin/sh\ncat > compact-input\nprintf 'called\\n' >> compact-calls\nprintf computed\n")
+        compactor.chmod(0o700)
+        self.configure(extra=f'[compact]\nbin="{compactor}"')
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([tool_frames('cat control.jsonl > "$ANIX_CTL"', "publish-summary"),
+                                         text_frames("continued")]))
+        compact_input, count = self.root / "compact-input", self.root / "compact-calls"
+        computed = "computed"
+        outcomes = []
+        cases = (("省略", {}), ("JSON null", {"summary": None}), ("空串", {"summary": ""}),
+                 ("两个空格", {"summary": "  "}), ("Unicode 空白", {"summary": "\t\u3000"}),
+                 ("文本 null", {"summary": "null"}), ("有首尾空白的正文", {"summary": "  雪\n尾\t"}))
+        for index, (label, fields) in enumerate(cases):
+            with self.subTest(label=label):
+                compact_input.unlink(missing_ok=True)
+                count.unlink(missing_ok=True)
+                wal = self.root / f"summary-{index}.wal"
+                frame = {"op": "fold", "from_turn": 1, **fields}
+                (self.root / "control.jsonl").write_bytes((json.dumps(frame, ensure_ascii=False) + "\n").encode())
+                result = self.invoke("-q", "-c", wal, "--no-compact", args=("original",))
+                nodes = self.records(wal)
+                summaries = [r["summary"] for r in nodes if r["type"] == "fold"]
+                calls = count.read_bytes().splitlines() if count.exists() else []
+                value = fields.get("summary")
+                if calls:
+                    subwindow = self.records(compact_input)
+                    # RFC-ASSERT §5.1-33
+                    self.assertEqual((calls, subwindow[0]["tools"], any(m.get("text") == "original" for m in subwindow),
+                                      summaries), ([b"called"], [], True, [computed]))
+                    outcome = "自动摘要"
+                elif summaries:
+                    self.assertIsInstance(value, str)
+                    # RFC-ASSERT §5.1-33
+                    self.assertEqual((compact_input.exists(), summaries), (False, [value]))
+                    outcome = "手工摘要"
+                else:
+                    self.assertFalse(compact_input.exists())
+                    outcome = "未写 fold"
+                # Empty, whitespace and JSON null are the unresolved inputs in #41. The two
+                # documented paths still have a unique expected outcome on every platform.
+                if not fields or (isinstance(value, str) and value.strip()):
+                    # RFC-ASSERT §6.2-22
+                    self.assertEqual((result.returncode, result.stdout, outcome),
+                                     (0, b"continued", "手工摘要" if fields else "自动摘要"), result.stderr)
+                trace = [e for e in self.records(self.trace) if e["type"] == "fold"]
+                self.assertEqual(len(trace), len(summaries))
+                tools = [r for r in nodes if r.get("tool_call_id") == "publish-summary"]
+                self.assertLessEqual(len(tools), 1)
+                tool_state = "无工具结果"
+                if tools:
+                    tool_state = "工具错误" if tools[0].get("is_error", False) else "工具成功"
+                if result.returncode == 0:
+                    live = self.records(self.calls)[-1]["ir"]
+                    self.assertEqual([m["text"] for m in live if m.get("role") == "system"], ["frozen summary test"])
+                    user_messages = [m["text"] for m in live if m.get("role") == "user"]
+                    self.assertEqual("original" in user_messages, not summaries)
+                    if summaries:
+                        self.assertTrue(any(summaries[0] in t for t in user_messages), (summaries, user_messages))
+                outcomes.append(f"{label} {outcome}（{tool_state}，退出 {result.returncode}）")
+        self.issue_observations = {41: "Core 原始 JSONL。 " + "。 ".join(outcomes)}
+        print(self.issue_observations[41], flush=True)
+
     # RFC §5.1-11 — 第二次折叠包含第一次摘要及其已折叠用量。五个字段按独立账目相加且不会重复累计。
     # RFC §5.2-28 — 同一 WAL 选择最新、第一次折叠或原始叶子后，各自恢复正确摘要与分支用量。
     # RFC §8.2-13 — 真实嵌套自动/手工折叠前后的 Provider 用量按包含式五字段原样聚合。

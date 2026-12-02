@@ -16,7 +16,9 @@ CI 的 Issue 表在通过数旁给出原报告场景的实测结果。只有用�
 
 Provider 配置用例在 Linux、macOS、原生 Windows 上编译同一个标准库离线驱动，直接保存收到的 stdin 原始字节。16 组输入独立选择 Provider 和模型来自哪一层，核对实际驱动、模型、地址、合成密钥、超时和参数。CLI 字面量用例对照 JSON 与字符串类型，宽整数按十进制精确比较，已发现相邻值在发送前合并的问题。[#149](https://github.com/Luthics/anix/issues/149)
 
-重复选项分别用无 Frontmatter 脚本和有较低层配置的脚本运行，CI 日志列出两种排列实际得到的退出码或值；同层冲突的规则继续由 [#27](https://github.com/Luthics/anix/issues/27) 跟踪。
+重复选项分别用无 Frontmatter 脚本和有较低层配置的脚本运行，CI 列出两种排列实际得到的退出码或值。同层冲突的规则继续由 [#27](https://github.com/Luthics/anix/issues/27) 跟踪。
+
+折叠摘要分两个入口验证。参考 `aclr -t` 测试读取实际发布的 JSONL，核对参数省略、空白和带首尾空白的正文。Core 测试让外部工具直接发送控制帧，并由独立压缩器记录调用，对照工具结果、WAL 和下一轮模型输入。CI 分别列出 JSON `null`、字符串 `"null"` 和缺失字段的实际行为。[#41](https://github.com/Luthics/anix/issues/41)
 
 Maildir 启动用例让真实参考适配器向环回端点发出初始请求，暂停应答后才启动 `anix send --wait`。初始请求成功时，等待方只收到随后邮件循环的正文。初始请求失败时，检查已发布信件的原始字节，再用原 WAL 和队列重启并验收同一等待方的回信。这两个用例也在原生 Windows 上运行。POSIX 用例另用真实 msh 在初始工具调用中直接写 `tmp/`、同步并改名，分别验证预建和全新目录。全新目录的用例报告工具实际遇到的就绪状态，并检查交付、WAL 与归档是否一致。首次工具调用时的目录就绪期限仍由 [#21](https://github.com/Luthics/anix/issues/21) 跟踪。
 

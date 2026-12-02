@@ -98,7 +98,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: application
-      - name: Verify native Maildir, Tree WAL and Provider configuration against their RFC assertions
+      - name: Verify native Maildir, Tree WAL, Provider configuration and aclr against their RFC assertions
         run: >-
           python -X utf8 -B harness/conformance/core-v0.4/check.py application --cases
           test_invalid_send_timeout_stops_before_creating_either_maildir
@@ -114,6 +114,7 @@ jobs:
           test_wide_integer_params_keep_their_values_at_the_provider_boundary
           test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup
           test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
+          test_aclr_distinguishes_omitted_summary_from_explicit_cli_arguments
 
   static:
     name: Static musl (${{ matrix.target }})

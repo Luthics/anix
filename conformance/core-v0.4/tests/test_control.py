@@ -48,6 +48,41 @@ class ControlFrames(unittest.TestCase):
                     # RFC-ASSERT §6.2-01, §6.2-02
                     self.assertEqual(json.loads(wire.decode("utf-8")), expected)
 
+    # RFC §R5-16 — #41 分别省略参数、传空串、纯空白、字面文本 null 和有首尾空白的正文，记录真实 aclr 的退出码。
+    # RFC §6.2-21 — 核对每次成功发布的唯一 UTF-8 JSONL 中字段是否存在以及原文；若拒绝，控制文件仍为空。
+    def test_aclr_distinguishes_omitted_summary_from_explicit_cli_arguments(self):
+        outcomes = []
+        with tempfile.TemporaryDirectory() as area:
+            ctl = Path(area) / "control"
+            env = {key: os.environ[key] for key in ("SystemRoot", "PATH") if key in os.environ}
+            env["ANIX_CTL"] = str(ctl)
+            for label, args in (("省略", []), ("空串", [""]), ("两个空格", ["  "]), ("Unicode 空白", ["\t\u3000"]),
+                                ("文本 null", ["null"]), ("有首尾空白的正文", ["  雪\n尾\t"])):
+                with self.subTest(label=label):
+                    ctl.write_bytes(b"")
+                    run = subprocess.run([os.environ["ANIX_RFC_ACLR"], "-t", "1", *args], env=env,
+                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                    wire = ctl.read_bytes()
+                    ambiguous = bool(args) and not args[0].strip()
+                    # RFC-ASSERT §R5-16
+                    self.assertIn(run.returncode, (0, 2) if ambiguous else (0,), run.stderr)
+                    if run.returncode:
+                        self.assertEqual((wire, run.stdout, bool(run.stderr)), (b"", b"", True))
+                        outcome = f"退出 {run.returncode}，未写帧"
+                    else:
+                        frame = json.loads(wire.decode("utf-8"))
+                        omitted = {"op": "fold", "from_turn": 1}
+                        supplied = {**omitted, "summary": args[0]} if args else omitted
+                        allowed = (omitted, supplied) if ambiguous else (supplied,)
+                        # RFC-ASSERT §6.2-21
+                        self.assertEqual((wire.count(b"\n"), wire[-1:]), (1, b"\n"))
+                        # RFC-ASSERT §6.2-21
+                        self.assertIn(frame, allowed)
+                        outcome = "写入手工摘要" if "summary" in frame else "省略 summary"
+                    outcomes.append(label + " " + outcome)
+        self.issue_observations = {41: "aclr 命令行。 " + "。 ".join(outcomes)}
+        print(self.issue_observations[41], flush=True)
+
     # RFC §5.1-14 — 参考工具拒绝没有正整数 turn ID 的 -t，turn 0 不会发出折叠请求。
     # RFC §R5-10 — 缺少 turn ID、负数、非数字和 u64 溢出均在写入控制通道前退出。
     def test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame(self):

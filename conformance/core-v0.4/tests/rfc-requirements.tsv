@@ -259,6 +259,7 @@
 5.1-30	活跃分支维护单调递增 `turn_id`	检查点之后仅剩四个可用锚点时，子分支能完成一组真实工具调用并用尽这四个值	!test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
 5.1-31	活跃分支维护单调递增 `turn_id`	普通助理消息已占据最大值，默认、显式选叶及跨文件续跑不能复用锚点发起下一轮	!test_exhausted_turn_anchor_stops_only_its_selected_lineage #18
 5.1-32	边界校验 + 工具对闭合对齐后	同一工具中两条独立合法的折叠分别单发核对 t3 对齐至 t2、t1 保持，合发时逐个检查实际节点的祖先和摘要	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
+5.1-33	省略 `summary` 自动摘要	实际压缩器记录调用和输入，核对自动摘要恰调用一次并写入返回值、手工摘要完整保留	!test_fold_summary_wire_values_match_compactor_calls_and_committed_text #41
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks !test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor !test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
@@ -373,7 +374,7 @@
 6.2-08	收到对应 `Anix-In-Reply-To: <id>`	超过 36 KB 的实际命令登记租约，完成回信释放相同 ID	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once
 6.2-09	单帧上限 64 KB	大体积 Unicode Markdown 经 aplan 仅产出合规单行帧	!test_aplan_bounds_a_large_unicode_checklist_to_one_control_frame #14
 6.2-10	校验 MIME 白名单后原样附加	同批有效 aview 图片和无效 MIME，只有有效项保留为工具附件	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter #16
-6.2-11	* **尾部折叠帧（`fold`）**：`{"op":"fold","from_turn":3,"summary":"..."}`（可省略 `summary` 触发自动摘要）	实际 -t 通过控制管道区分手工摘要与自动摘要	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf #41
+6.2-11	* **尾部折叠帧（`fold`）**：`{"op":"fold","from_turn":3,"summary":"..."}`（可省略 `summary` 触发自动摘要）	实际 -t 通过控制管道区分手工摘要与自动摘要	!test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 6.2-12	* **多模态附加帧（`media`）**：	实际工具发送媒体控制帧，IR 与 WAL 留下被许可的 PNG	!test_real_aview_output_reaches_all_three_adapters_and_mime_filter
 6.2-13	* **通用租约帧（`hold` / `release`，`v0.4.0` 取代 `bg_job`）**：	真实 hold 和 release 帧按 ID 分别应用并由 Trace 观察	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 6.2-14	单行 UTF-8 JSONL 控制帧	独立读端核对真实 msh 发送的单行 hold 帧与关联 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
@@ -383,6 +384,8 @@
 6.2-18	单行 UTF-8 JSONL 控制帧	UTF-8 非法、JSON 损坏、超长和 EOF 截断帧都不进入 WAL 或 Provider，后续有效附件顺序稳定	!test_malformed_control_lines_do_not_consume_the_following_valid_frames
 6.2-19	单帧上限 64 KB	使用等长的 Plan 和 Media，比较跨 64,000 与 65,536 两个口径的接受判定	!test_plan_updates_keep_pipe_order_at_the_control_frame_size_boundary #14 #134
 6.2-20	尾部折叠帧（`fold`）	分别单发并合发 t3 与 t1 两条合法帧，保存控制管道原始输入，登记两种排列实际提交哪些摘要	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
+6.2-21	可省略 `summary`	真实命令行分别省略参数和传入明确的字符串，成功时只交付一条 UTF-8 帧，拒绝时控制文件为空	!test_aclr_distinguishes_omitted_summary_from_explicit_cli_arguments #41
+6.2-22	可省略 `summary` 触发自动摘要	对照省略、JSON null、空串、纯空白、非空正文在控制读端的压缩器调用、WAL 和活跃窗口	!test_fold_summary_wire_values_match_compactor_calls_and_committed_text #41
 7.1-01	默认路径 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`（可由 `--config` 或 `$ANIX_CONFIG` 显式覆盖），未知字段 Fail-Closed 退出 `2`：	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level #29 #56
 7.1-03	# provider = "openai-responses"	以两种独立离线驱动核对摘要 Provider 和模型的缺省及覆写路由	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
@@ -541,6 +544,7 @@ R5-12	* **`aedit write|replace|patch [--dry-run]`**：纯独立跨平台原子�
 R5-13	`aedit write|replace|patch [--dry-run]`	由真实 Shell 调用 write，预览没有文件、实写产生内容、create-only 拒绝覆盖	!test_shell_discovers_private_aedit_and_reports_each_write_outcome
 R5-14	原子文件编辑工具	两种补丁语法预验失败与目标落盘失败时比较文件字节，成功时比较预览和最终内容	!test_patch_validates_every_file_before_applying_either_patch_format !test_failed_patch_destination_preserves_other_files #142
 R5-15	输出标准 unified diff	把 aedit 的 stdout 交给独立 git apply，对照真实写入的逐字节结果	!test_unified_diff_replays_the_final_newline_exactly !test_unified_diff_remains_applicable_for_long_edits #143 #144
+R5-16	`aclr -t <turn_id> ["<summary>"]`	核对省略摘要、空白、字面 null 及有首尾空白正文的实际退出和帧	!test_aclr_distinguishes_omitted_summary_from_explicit_cli_arguments #41
 R6-01	* **OpenAI-Compatible（`/v1/chat/completions`）**：兼容 DeepSeek / vLLM / Ollama / OpenRouter；免鉴权本地端点自动省略 `Authorization`。	核对真实 Chat 请求路径及按配置出现或省略的 Authorization	!test_chat_alias_and_optional_loopback_authorization_in_both_modes
 R6-02	单二进制通过 `argv[0]` 软链分流（`openai-responses` / `openai-compat` / `anthropic`），支持 `coprocess`（HTTP/2 连接复用）与 `oneshot` 模式：	三种软链分别命中真实方言路径并返回工具结果	!test_reference_aliases_reassemble_fragmented_tool_calls_and_close_the_pair
 R6-03	* **Anthropic Messages（`/v1/messages`）**：合并相邻同角色消息，处理 `thinking` `signature` 与 `cache_control: {"type":"ephemeral"}`。	合并相邻用户输入，验收默认 ephemeral 缓存和显式关闭	!test_anthropic_merges_neighboring_users_and_replays_signed_thinking
