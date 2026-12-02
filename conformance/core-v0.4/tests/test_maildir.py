@@ -132,6 +132,13 @@ class Maildir(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    def queue_budget_batch(self, body):
+        waiter = self.waiter(body)
+        sent = self.wait_for_messages(1)[body.encode()]
+        peer = make_maildir(self.root / "peer-budget")
+        publish(self.inbox, "peer-request", {"Anix-Message-Id": "peer-budget", "Anix-Reply-To": peer}, b"second request")
+        return waiter, Path(sent["Anix-Reply-To"]), peer
+
     # RFC §4.3-01 — 空目录启动八个独立发送进程；所有子目录均为 0700，退出后完整消息只在 new 可见。
     # RFC §4.3-02 — 逐字节核对每份正文、头部分隔、可选来源与独立消息 ID，含空行、中文及尾换行。
     def test_concurrent_senders_publish_complete_distinct_envelopes(self):
@@ -247,6 +254,62 @@ class Maildir(unittest.TestCase):
                 user = [node for node in records(self.wal) if node.get("message_ids")][-1]
                 # RFC-ASSERT §4.3-29
                 self.assertEqual(user["message_ids"], [headers["Anix-Message-Id"]])
+
+    # RFC §5.1-23 — 禁用压缩的批次超过上下文硬上限时，真实 Provider 不接到任何请求。
+    # RFC §4.3-53 — 无推理的失败批次仍答复所有等待方，独立对端取得正确的请求 ID 与状态。
+    # RFC §5.4-02 — 同步客户端取得对端的 124，另一独立邮箱中的回信证明该状态来自收件端。
+    def test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call(self):
+        self.configure_receiver()
+        waiter, reply_dir, peer = self.queue_budget_batch("字" * 1200)
+        rejected = self.command(*self.receiver_args("--max-tokens", "1024", "--no-compact"))
+        reply, stderr = waiter.communicate(timeout=6)
+        response, = list((peer / "new").iterdir())
+        headers, body = envelope(response)
+        # RFC-ASSERT §5.1-23, §5.4-02
+        self.assertEqual((rejected.returncode, self.calls.exists(), rejected.stdout), (124, False, b""), rejected.stderr)
+        # RFC-ASSERT §4.3-53, §5.4-02
+        self.assertEqual((waiter.returncode, reply, reply_dir.exists(), headers["Anix-In-Reply-To"],
+                          headers["Anix-Exit-Code"], body), (124, b"", False, "peer-budget", "124", b""), stderr)
+
+    # RFC §4.3-54 — 工具已经向 explicit stdout 交付多字节正文；随后轮数耗尽的同步应答仍须逐字携带该轮交付。
+    # RFC §5.4-02 — 确认只调用一次 Provider，两个同步对端均收到收件端报告的预算退出码。
+    def test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered(self):
+        self.configure_receiver()
+        payload = "已交付\n\n第二段"
+        (self.root / "tool-command").write_text(f'printf "%s" "{payload}" > "$ANIX_OUT"')
+        waiter, reply_dir, peer = self.queue_budget_batch("tool before turn limit")
+        limited = self.command(*self.receiver_args("-o", "explicit", "--shell", "/bin/sh",
+                                                  "--max-turns", "1", "--no-compact"))
+        reply, stderr = waiter.communicate(timeout=6)
+        response, = list((peer / "new").iterdir())
+        headers, body = envelope(response)
+        # RFC-ASSERT §5.4-02
+        self.assertEqual((limited.returncode, waiter.returncode, len(records(self.calls)), reply_dir.exists(),
+                          headers["Anix-In-Reply-To"], headers["Anix-Exit-Code"]),
+                         (124, 124, 1, False, "peer-budget", "124"), stderr)
+        # RFC-ASSERT §4.3-54
+        self.assertEqual((limited.stdout, reply, body), (payload.encode(),) * 3)
+
+    # RFC §4.3-55 — 在 1 MiB 两侧及等值处逐字核对同步应答与 fd 1。跨边界的三字节字符和尾标记能区分截断与替换。
+    def test_successful_maildir_reply_preserves_explicit_payload_past_one_mib(self):
+        self.configure_receiver()
+        payload_file = self.root / "payload"
+        (self.root / "tool-command").write_text('cat payload > "$ANIX_OUT"')
+        boundary = 1 << 20
+        for payload in (b"A" * (boundary - 1), b"B" * boundary, b"C" * boundary + b"!",
+                        b"D" * (boundary - 2) + "尾\nEND".encode()):
+            with self.subTest(size=len(payload)):
+                payload_file.write_bytes(payload)
+                waiter = self.waiter("deliver large explicit output")
+                self.wait_for_messages(1)
+                self.wal.unlink(missing_ok=True)
+                output = self.receive("-o", "explicit", "--shell", "/bin/sh", "--no-compact")
+                reply, stderr = waiter.communicate(timeout=6)
+                # RFC-ASSERT §4.3-55
+                self.assertEqual((waiter.returncode, len(output), output[-12:]), (0, len(payload), payload[-12:]), stderr)
+                # RFC-ASSERT §4.3-55
+                self.assertTrue(reply == output == payload,
+                                f"stdout={len(output)}, reply={len(reply)}, tail={reply[-12:]!r}")
 
     # RFC §4.3-06 — 故意逆序投递，首轮先提交 CLI 输入；下一轮只出现一条按 ASCII 顺序拼合的用户消息。
     # RFC §4.3-07 — 纯文本与缺失 Message-Id 的头部使用文件名；正文里的 Anix-* 行不应当作头部丢弃。

@@ -14,7 +14,8 @@ import tempfile
 import time
 
 from offline_app import OfflineApp
-from test_maildir import publish
+from test_history import text_frames, tool_frames
+from test_maildir import make_maildir, publish
 
 
 def inbox_files(directory):
@@ -66,6 +67,10 @@ class Lifecycle(OfflineApp):
             if result:
                 return result
             if self.child.poll() is not None:
+                # The receiver may publish its last reply between the first probe and exit.
+                result = probe()
+                if result:
+                    return result
                 break
             time.sleep(0.05)
         self.fail(f"waiting for {description}, rc={self.child.poll()}, stderr={self.stderr.read_bytes()!r}")
@@ -189,6 +194,60 @@ class Lifecycle(OfflineApp):
                           [row["active_holds"] for row in self.events() if row["type"] == "idle"],
                           sorted(entry.name for entry in (self.inbox / "new").iterdir())),
                          (str(calls[0]["pid"]), 0, [0, 0], []))
+
+    # RFC §3.3-18 — 同一常驻进程顺序处理两个批次，每个都恰好耗用两次推理，并照各自上限完成。
+    # RFC §4.3-56 — 首封的回执和 WAL 已可读才发送第二封。两个独立批次各有一条 cycle_end 和自己的回复。
+    def test_each_maildir_cycle_receives_a_fresh_turn_budget(self):
+        self.script({"shell": "/bin/sh", "max_turns": 2})
+        requests = []
+        for n in (1, 2):
+            requests.extend((tool_frames(f"printf 'tool-{n}'", f"tool-{n}"), text_frames(f"answer-{n}")))
+        (self.root / "responses.json").write_text(json.dumps(requests))
+        self.start_inbox(args=(), options=("--no-compact",))
+        for n in (1, 2):
+            message_id = f"batch-{n}"
+            peer = make_maildir(self.root / f"turn-peer-{n}")
+            publish(self.inbox, message_id, {"Anix-Message-Id": message_id, "Anix-Reply-To": peer}, message_id.encode())
+            self.until(f"cycle_end for {message_id}", lambda: any(
+                row["type"] == "cycle_end" and row.get("message_ids") == [message_id] for row in self.events()))
+            reply, = inbox_files(peer)
+            headers, body = notification(reply)
+            assistants = [row.get("text") for row in self.records(self.wal) if row.get("role") == "assistant"]
+            # RFC-ASSERT §3.3-18
+            self.assertEqual(len(self.records(self.calls)), 2 * n)
+            # RFC-ASSERT §4.3-56
+            self.assertEqual((headers["Anix-In-Reply-To"], headers["Anix-Exit-Code"], body, assistants[-1]),
+                             (message_id, "0", f"answer-{n}".encode(), f"answer-{n}"))
+        calls = self.records(self.calls)
+        ends = [row for row in self.events() if row["type"] == "cycle_end"]
+        # RFC-ASSERT §3.3-18, §4.3-56
+        self.assertEqual((len(calls), len({row["cycle_id"] for row in ends}),
+                          [(row["pid"], row["message_ids"], row["exit_code"]) for row in ends]),
+                         (4, 2, [(self.child.pid, [f"batch-{n}"], 0) for n in (1, 2)]))
+
+    # RFC §5.1-24 — 首个 Maildir 批次成功后留下实测助理用量，下一封短信也必须按该用量估算水位。
+    # RFC §4.3-57 — 同一个收件端为第一封发送成功响应，为预算熔断的第二封发送独立的 124 响应。
+    def test_later_maildir_cycle_keeps_the_metered_context_from_the_first(self):
+        self.script({"max_tokens": 1024})
+        usage = {"input_tokens": 1200, "output_tokens": 5}
+        (self.root / "responses.json").write_text(json.dumps([text_frames("first answer", usage=usage),
+                                                             text_frames("unexpected second reply")]))
+        self.mask_contract_hook()
+        self.start_inbox(args=(), options=("--no-compact",))
+        for message_id, expected_code, expected_body in (("first", "0", b"first answer"), ("second", "124", b"")):
+            peer = make_maildir(self.root / f"context-peer-{message_id}")
+            publish(self.inbox, message_id, {"Anix-Message-Id": message_id, "Anix-Reply-To": peer}, message_id.encode())
+            self.until(f"reply for {message_id}", lambda: inbox_files(peer))
+            reply, = inbox_files(peer)
+            headers, body = notification(reply)
+            # RFC-ASSERT §4.3-57
+            self.assertEqual((headers["Anix-In-Reply-To"], headers["Anix-Exit-Code"], body),
+                             (message_id, expected_code, expected_body))
+        calls = self.records(self.calls)
+        assistants = [row for row in self.records(self.wal) if row.get("role") == "assistant"]
+        # RFC-ASSERT §5.1-24
+        self.assertEqual((len(calls), [(row["text"], row["usage"]["input_tokens"]) for row in assistants]),
+                         (1, [("first answer", 1200)]))
 
     # RFC §5.3-02 — 等待真实 idle 后逐个发送 SIGINT、SIGTERM；验证返回 130/143、回执、释放 WAL 锁。
     # RFC §5.3-03 — SIGTERM 运行与 SIGINT 相同的退出通知及清理流程。

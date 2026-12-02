@@ -70,6 +70,7 @@
 3.3-15	`floor(max_tokens * val)`	在相同实测水位两侧核对比例乘积与向下取整的绝对阈值，允许两种等值比较方式	!test_fractional_compaction_threshold_floors_on_both_sides_of_the_watermark
 3.3-16	达到上限且任务未完成时以退出码 `124` 退出	耗尽 1 或 2 次实际推理时，终答成功，尚需推理则退出 124 且无额外请求	!test_last_permitted_turn_can_complete_but_cannot_open_another_request
 3.3-17	| `compact_threshold` | float \| uint32	每个配置入口均接受 uint32 的最大绝对阈值，拒绝最大值加一且不创建 WAL	!test_absolute_compaction_threshold_requires_uint32_at_all_config_sources #24
+3.3-18	达到上限且任务未完成时以退出码 `124` 退出	同一常驻进程为两个独立批次各提供两次推理预算	!test_each_maildir_cycle_receives_a_fresh_turn_budget
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
@@ -164,6 +165,11 @@
 4.3-49	租约到达 `deadline` 仍未释放	后登记的短租约先到期，实际 Provider 从下一轮开始且只收到一份对应的历史唤醒条目	!test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease
 4.3-50	有 `hold` 时绝不空闲退出	短租约到期及迟到回信后长租约仍阻止空闲退出，长租约匹配后才正常结束	!test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease
 4.3-51	内核自动合成一条 `<runtime_update>Hold expired: ...</runtime_update>`	到期时 Provider 仍在推理，期限之后投递的匹配回信不能抹掉到期唤醒	!test_reply_arriving_after_deadline_cannot_cancel_expiry_during_inference #105
+4.3-53	本轮 `fd 1` 交付内容及退出码	上下文在首次推理前熔断时，真实等待方与独立回信目录都收到空正文和 124，回信关联原请求	!test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call
+4.3-54	本轮 `fd 1` 交付内容及退出码	工具交付已有字节后轮数耗尽，实际等待方与独立回信仍携带已交付内容	!test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered #110
+4.3-55	本轮 `fd 1` 交付内容及退出码	成功轮同步回信在 1 MiB 两侧及等值处应与实际 stdout 完全一致，保留跨边界 UTF-8 字符	!test_successful_maildir_reply_preserves_explicit_payload_past_one_mib #111
+4.3-56	投递所有 `Anix-Reply-To` 响应 → 发出 `cycle_end` Trace 事件	同一进程顺序完成两个批次，各自的关联回信和助理 WAL 均在 cycle_end 发布时可读取	!test_each_maildir_cycle_receives_a_fresh_turn_budget
+4.3-57	本轮 `fd 1` 交付内容及退出码	前一封成功而后一封上下文熔断，两个对端收到各自的状态和正文	!test_later_maildir_cycle_keeps_the_metered_context_from_the_first
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -187,6 +193,8 @@
 5.1-20	`T_cur > max_tokens`	从同一计量历史重放水位低于、等于、高于硬上限 1 token 的请求，只有严格超限时不调度	!test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary
 5.1-21	每轮推理前预算检查	普通和超大用量都在需要下一次推理时熔断，已终止的回复则交付	!test_large_provider_usage_blocks_only_the_next_inference
 5.1-22	压缩后或禁用压缩仍 `T_cur > max_tokens`	用真实 checkpoint 重建窗口，只有压缩后仍严格超限才禁止 Provider 推理	!test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch
+5.1-23	`T_cur > max_tokens`	全新 Maildir 批次越过硬上限时，Mock Provider 未收到调用	!test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call
+5.1-24	最后一条带 `usage` 的存活 `assistant`	同一常驻会话的第一封信产生实际用量，第二封短信继承该水位并在发请求前熔断	!test_later_maildir_cycle_keeps_the_metered_context_from_the_first
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -248,7 +256,7 @@
 5.3-13	下一轮 Provider 调用前触发全量压缩	重复读取快照后仍可独立触发一次 SIGUSR1 压缩，之后的快照包含摘要及新一轮内容	!test_usr2_snapshots_follow_live_history_across_usr1_compaction
 5.3-14	在 `fd 2` 打印路径	最终 Provider 请求进行中收到 SIGUSR2，Core 正常退出前须发布该请求的快照	!test_usr2_during_final_inference_publishes_a_snapshot_before_exit #103
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
-5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁约束与推理预算熔断退出 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch
+5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁和推理预算熔断，跨 Maildir 回传退出码 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch !test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call !test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
