@@ -7,6 +7,9 @@
 4.3-52	可选 `Anix-In-Reply-To`（来自 `--notify-id`）	活跃 Provider 被中断后只投递一封通知，通知携带原始关联 ID 和相应退出码	!test_signals_reap_the_resistant_streaming_provider
 5.2-14	* **WAL 崩溃落盘**：每轮或每批 Maildir 消息写入后执行 `flush` + `sync_data()`（`fsync`）；消费自 `--inbox` 的 `message` 事件携带可选 `message_ids: string[]` 供崩溃重启去重。	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
 5.2-35	沿 `want_id -> parent_id` 单遍逆读	Linux 实际读取区间从 EOF 倒序行进且不重叠；大量兄弟记录不进入所选叶摘要	!test_old_leaf_reads_wal_in_one_reverse_pass_without_rereading_siblings
+5.2-52	WAL 崩溃落盘	Linux 观察实际初始化头、冻结系统写入后的成功 WAL 同步，且早于首个 Provider 调度	!test_initial_context_sync_precedes_the_first_provider_request
+5.2-53	执行 `flush` + `sync_data()`	Linux 观察完整检查点写入并成功同步才可发布新的窗口和派发后续推理	!test_completed_checkpoint_sync_precedes_the_commit_trace_and_next_request
+5.2-54	WAL 崩溃落盘	从真实成功调用确定两个同步点，注入 I/O 错误后拒绝发布和后续推理	!test_wal_sync_failure_cannot_publish_or_dispatch_an_uncommitted_section
 5.3-07	最多等待 3 秒后 `SIGKILL`	原生 Linux 观察 SIGINT 后组长与孙进程都收到 TERM，再被同组 KILL，通知及锁随退出完成	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-08	同 `SIGINT` 优雅清理流程	SIGTERM 与 SIGINT 同样转发至隔离进程组并在期限后强杀，退出 143	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-11	快照原子写入	Linux 观察私有暂存文件写完、关闭及原子改名，最终路径随后才由 fd 2 报告	!test_usr2_publishes_the_complete_snapshot_before_reporting_its_path
@@ -22,4 +25,6 @@
 7.2-16	目录不存在或为空时零 fork 跳过）：调用	Linux 进程记录确认前置目录缺失或空时没有额外进程，有钩子才在 Shell 之前创建	!test_empty_and_missing_tool_hook_directories_create_no_processes
 7.2-17	目录不存在或为空时零 fork 跳过）：`shell	Linux 进程记录确认后置目录缺失或空时没有额外进程，有钩子才在 Shell 之后创建	!test_empty_and_missing_tool_hook_directories_create_no_processes
 8.4-09	`cycle_end`（严格提交屏障	观察两次应答的原子发布后才写入 cycle_end，并与 WAL 叶子和批次 ID 交叉核对	!test_inbox_orders_both_wal_syncs_before_archiving
+8.4-28	`compact`（含 `checkpoint_node_id?`/`leaf_id?`）	compact 事件绑定实际已同步的检查点头和摘要叶，事件在下一次普通推理之前	!test_completed_checkpoint_sync_precedes_the_commit_trace_and_next_request
+8.4-29	`compact`（含 `checkpoint_node_id?`/`leaf_id?`）	最后一次摘要同步返回 EIO 后不发 compact 提交事件	!test_wal_sync_failure_cannot_publish_or_dispatch_an_uncommitted_section
 R8-07	Linux Landlock 只读/读写隔离	真实文件对照 cwd、XDG 运行路径、/tmp 和其他路径的读写差异	!test_linux_landlock_restricts_only_shell_writes

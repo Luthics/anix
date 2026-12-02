@@ -178,6 +178,8 @@
 5.1-14	活跃分支维护单调递增	缺少正整数 turn ID 的参考 CLI 拒绝写入控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 5.1-15	3. **显式压缩与尾部折叠控制帧语义（通过 `$ANIX_CTL`）**：	实际 Shell 分别发送全量压缩与尾部折叠帧，观察真实 checkpoint 和 fold	!test_aclr_control_frame_commits_checkpoint_before_next_inference !test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
 5.1-16	以活跃窗口最后一条带 `usage` 的存活 `assistant`	重试成功后的存活消息和上下文水位只用成功应答的数据，不混入失败尝试的用量	!test_retry_usage_counts_both_attempts_without_inflating_the_context
+5.1-17	刷新冻结 `system_context`	检查点的新系统前缀和同批摘要一起进入真实 Provider，残缺时只允许拒绝或恢复出一个完整窗口	!test_partial_checkpoint_cannot_dispatch_a_half_rebuilt_context #19
+5.1-18	写入 `checkpoint` 分节并重新执行	重建失败的检查点不能发布，移除失败钩子后续跑仍使用原冻结前缀和已提交助理应答	!test_failed_checkpoint_hook_never_publishes_a_new_context
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -224,6 +226,9 @@
 5.2-46	创建新 WAL 文件	已有文件、目录、同 inode 硬链接及实体或悬空软链均不能被 fork 覆写	!test_fork_refuses_occupied_destinations_and_preserves_links_and_bytes
 5.2-47	尾行损坏一律 Fail-Closed 退出 `1`	固定到较早合法叶的子文件须受祖先尾行损坏阻挡，修复后恢复且不含较晚的父文件历史	!test_corrupt_parent_tail_stops_existing_child_and_new_fork_without_writes
 5.2-48	根节点省略	fsck 拒绝只多出非法 parent_id 的 session_init 或 branch_base 根节点	!test_fsck_rejects_parent_pointers_on_both_root_types #107
+5.2-49	首轮写入 `session_init`（`id: 1`）与冻结	以真实初始化行截断；拒绝残缺分节或持久化补齐冻结 system 后再派发	!test_header_only_initialization_cannot_dispatch_without_a_frozen_system #19
+5.2-50	checkpoint` 作为分支上的压缩屏障	恢复真实检查点的各个完整行边界，拒绝首次调度只拥有部分新窗口的情况	!test_partial_checkpoint_cannot_dispatch_a_half_rebuilt_context #19
+5.2-51	WAL 崩溃落盘	压缩后的真实 Provider 读完 IR 后强杀 Core，下一进程还原完整检查点且原字节保持	!test_killed_core_reopens_the_completed_checkpoint
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -314,6 +319,7 @@
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
+8.3-04	非零中止 `anix` 并退出 `1`	压缩器已成功后，单独让前置钩子返回 7，Core 退出 1 且不派发普通推理	!test_failed_checkpoint_hook_never_publishes_a_new_context
 8.4-01	`run_end`（含 `leaf_id?`）	中断时 Trace 两个终止事件的叶子可直接供 CLI 续跑	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 8.4-02	`idle`（含 `active_holds`）	对照独立租约操作逐次读取真实 idle 计数	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
 8.4-03	公共信封含	核实公共 Trace 字段、会话路由与终止时的实际使用量	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume

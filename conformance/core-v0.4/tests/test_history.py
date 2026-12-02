@@ -3,8 +3,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
 
 from offline_app import OfflineApp
 
@@ -42,6 +45,155 @@ def sum_usage(*reports):
 
 
 class History(OfflineApp):
+    def use_external_compactor(self, summary):
+        compact = self.root / "summarize"
+        compact.write_text(f"#!/bin/sh\ncat > compact-input\nprintf '%s' {shlex.quote(summary)}\n")
+        compact.chmod(0o700)
+        self.configure(extra=f'[compact]\nbin="{compact}"')
+
+    # RFC §5.2-49 — 保留真实初始化记录的完整行。可以拒绝或补齐残缺分节，正常请求必须从冻结 system 开始。
+    def test_header_only_initialization_cannot_dispatch_without_a_frozen_system(self):
+        self.mask_contract_hook()
+        self.script(prompt="original initialized system")
+        self.success("-q", "-c", self.wal, args=("discarded fixture input",))
+        init, frozen, *_ = self.wal.read_bytes().splitlines(keepends=True)
+        self.script(prompt="different system for recovery")
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                before = init + frozen if complete else init
+                self.wal.write_bytes(before)
+                result = self.invoke("-q", "-c", self.wal, "--no-compact", args=("resume input",))
+                calls = self.records(self.calls) if self.calls.exists() else []
+                observed = [(r["role"], r["text"]) for c in calls for r in c["ir"][1:]]
+                committed = self.records(self.wal)
+                systems = [r for r in committed if r.get("role") == "system"]
+                rejected = result.returncode != 0 and not calls and self.wal.read_bytes() == before
+                expected_system = "original initialized system" if complete else (observed[0][1] if observed else "")
+                issued = (result.returncode == 0 and len(calls) == 1 and
+                          bool(expected_system.strip()) and
+                          observed == [("system", expected_system), ("user", "resume input")] and
+                          self.wal.read_bytes().startswith(before) and
+                          [(r["id"], r["parent_id"], r["text"]) for r in systems] == [(2, 1, expected_system)])
+                # RFC-ASSERT §5.2-49
+                self.assertTrue(issued or (not complete and rejected), (result.returncode, observed, result.stderr))
+
+    # RFC §5.2-50 — 用真实压缩得到检查点的三个完整记录边界。有效恢复只能得到原完整窗口或完整检查点窗口。
+    # RFC §5.1-17 — 刷新的 system 必须与相同检查点的摘要一并进入后续推理。
+    def test_partial_checkpoint_cannot_dispatch_a_half_rebuilt_context(self):
+        self.mask_contract_hook()
+        self.use_external_compactor("committed summary marker")
+        self.script(prompt="old frozen system")
+        self.success("-q", "-c", self.wal, "--no-compact", args=("original question",))
+        self.script(prompt="refreshed system for checkpoint")
+        self.success("-q", "-c", self.wal, "--compact-threshold", "1", args=("create checkpoint",))
+        lines = self.wal.read_bytes().splitlines(keepends=True)
+        rows = [json.loads(line) for line in lines]
+        checkpoint, = [i for i, row in enumerate(rows) if row["type"] == "checkpoint"]
+        self.assertEqual([(row.get("role"), row.get("text")) for row in rows[checkpoint + 1:checkpoint + 3]],
+                         [("system", "refreshed system for checkpoint"),
+                          ("user", "<checkpoint>\ncommitted summary marker\n</checkpoint>")])
+        older = [(row["role"], row["text"]) for row in rows[:checkpoint] if "role" in row]
+        newer = [("system", "refreshed system for checkpoint"),
+                 ("user", "<checkpoint>\ncommitted summary marker\n</checkpoint>")]
+        for kept in range(4):
+            with self.subTest(checkpoint_records=kept):
+                before = b"".join(lines[:checkpoint + kept])
+                self.wal.write_bytes(before)
+                result = self.invoke("-q", "-c", self.wal, "--no-compact", args=("probe after interruption",))
+                calls = self.records(self.calls) if self.calls.exists() else []
+                actual = [(r["role"], r["text"]) for c in calls for r in c["ir"][1:]]
+                candidates = [older] if kept == 0 else [newer] if kept == 3 else [older, newer]
+                accepted = (result.returncode == 0 and len(calls) == 1 and
+                            self.wal.read_bytes().startswith(before) and any(
+                                actual == context + [("user", "probe after interruption")] for context in candidates))
+                rejected = result.returncode != 0 and not calls and self.wal.read_bytes() == before
+                # RFC-ASSERT §5.2-50, §5.1-17
+                self.assertTrue(accepted or (kept in (1, 2) and rejected),
+                                (result.returncode, actual, result.stderr))
+
+    # RFC §8.3-04 — 压缩器成功、但重建 system 的钩子失败时，Core 不调度普通推理并退出 1。
+    # RFC §5.1-18 — 刷新失败不提交新分节；下一次续跑保留原冻结 system 和已提交答复。
+    def test_failed_checkpoint_hook_never_publishes_a_new_context(self):
+        self.mask_contract_hook()
+        self.use_external_compactor("summary should stay uncommitted")
+        self.script(prompt="frozen before refresh")
+        self.success("-q", "-c", self.wal, "--no-compact", args=("durable question",))
+        prefix = self.wal.read_bytes()
+        self.script(prompt="new prompt must not freeze")
+        hook = self.root / "hooks/pre-context.d/20-fail-refresh"
+        hook.write_text("#!/bin/sh\ncat >/dev/null\n: > hook-ran\nprintf 'refresh failed' >&2\nexit 7\n")
+        hook.chmod(0o700)
+        result = self.invoke("-q", "-c", self.wal, "--compact-threshold", "1", args=("attempt checkpoint",))
+        # RFC-ASSERT §8.3-04
+        self.assertEqual((result.returncode, result.stdout, self.calls.exists(), (self.root / "hook-ran").exists(),
+                          (self.root / "compact-input").exists()), (1, b"", False, True, True), result.stderr)
+        events = self.records(self.trace)
+        rows = self.records(self.wal)
+        preserved = self.wal.read_bytes().startswith(prefix)
+        hook.unlink()
+        self.success("-q", "-c", self.wal, "--no-compact", args=("resume after rejected refresh",))
+        resumed, = self.records(self.calls)
+        # RFC-ASSERT §5.1-18
+        self.assertEqual((preserved, any(e["type"] == "compact" for e in events),
+                          any(row["type"] == "checkpoint" for row in rows),
+                          [r["text"] for r in resumed["ir"] if r.get("role") == "system"],
+                          [r["text"] for r in resumed["ir"] if r.get("role") == "assistant"],
+                          any("summary should stay uncommitted" in row.get("text", "") for row in resumed["ir"])),
+                         (True, False, False, ["frozen before refresh"], ["answer"], False))
+
+    # RFC §5.2-51 — 第一份压缩后 IR 已到达 Provider、尚无回复时强杀 Core。新进程从已提交分节续跑，WAL 前缀保持。
+    def test_killed_core_reopens_the_completed_checkpoint(self):
+        self.mask_contract_hook()
+        self.use_external_compactor("stable after kill")
+        self.script(prompt="original frozen before kill")
+        self.success("-q", "-c", self.wal, "--no-compact", args=("initial question",))
+        self.script(prompt="stable refreshed system")
+        peer = self.root / "first"
+        normal = peer.read_text()
+        captured = self.root / "held-request"
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+            gate = str(Path(directory) / "capture")
+            listener.bind(gate)
+            listener.listen()
+            listener.settimeout(6)
+            peer.write_text(f"""#!{sys.executable}
+import socket, sys
+from pathlib import Path
+Path("held-request").write_bytes(sys.stdin.buffer.read())
+with socket.socket(socket.AF_UNIX) as gate:
+    gate.connect({gate!r})
+    gate.recv(1)
+""")
+            argv = [self.binary, "-q", "-c", self.wal, "--compact-threshold", "1", self.agent, "--", "trigger compact"]
+            with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as core:
+                try:
+                    peer_gate, _ = listener.accept()
+                    with peer_gate:
+                        before = self.wal.read_bytes()
+                        in_flight = self.records(captured)
+                        core.kill()
+                        stdout, stderr = core.communicate(timeout=6)
+                finally:
+                    if core.poll() is None:
+                        core.kill()
+                        core.communicate(timeout=5)
+
+        verified = subprocess.run([self.binary, "fsck", self.wal], cwd=self.root, env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+        peer.write_text(normal)
+        self.success("-q", "-c", self.wal, "--no-compact", args=("first input after kill",))
+        resumed, = self.records(self.calls)
+        old_rows = [json.loads(line) for line in before.splitlines()]
+        completed = [(r.get("role"), r.get("text")) for r in old_rows[-2:]]
+        expected = [("system", "stable refreshed system"), ("user", "<checkpoint>\nstable after kill\n</checkpoint>")]
+        # RFC-ASSERT §5.2-51
+        self.assertEqual((core.returncode, stdout, verified.returncode, old_rows[-3]["type"], completed,
+                          [(r["role"], r["text"]) for r in in_flight[1:]],
+                          [(r["role"], r["text"]) for r in resumed["ir"][1:]], self.wal.read_bytes().startswith(before)),
+                         (-signal.SIGKILL, b"", 0, "checkpoint", expected,
+                          expected, [*expected, ("user", "first input after kill")], True), (stderr, verified.stderr))
+
     # RFC §1.4-01 — 用历史二进制原始 WAL，在当前 Core 连续重启两次并分别验收旧树的默认、显式叶。
     # RFC §1.4-04 — v0.3 的真实父链可在 v0.4 按公开选叶路径续写，旧版本内容和会话 ID 全部保留。
     # RFC §5.2-40 — 真实旧线性 WAL 和可选配置字段均可逆读；真实旧树的叶选择沿原有 parent_id。

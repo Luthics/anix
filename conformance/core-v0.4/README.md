@@ -64,6 +64,10 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 
 §5.1 与 §5.2 的每条列表项均以完整原文为锚。恢复用例把实际运行的三工具轮分别截在四个完整记录边界，核对显式选叶、默认回退、下一条记录的父指针和历史前缀。另对有效叶之前的兄弟节点注入拓扑错误，验证全量 `fsck`，并对真实 `branch_base` 和 `checkpoint` 核对未来协议版本的拒绝行为。Linux 通过系统调用偏移核对旧叶回放方向和区间重叠。显式选叶失败仍创建 WAL 的回归见 [#98](https://github.com/Luthics/anix/issues/98)。
 
+分节恢复用例在真实 `session_init`、冻结系统消息、检查点头和摘要的完整行边界截取 WAL。残缺分节可以中止，也可以恢复出完整上下文。用例核对 Provider 实收的窗口，保留完整初始化、完整检查点和旧窗口作对照。分节何时算提交及如何恢复仍由 RFC 明确。[#19](https://github.com/Luthics/anix/issues/19)
+
+压缩用例还在 Provider 读完首份新窗口后强杀 Core，并核对下一进程读到的分节与原始字节。重建钩子失败时，通过真实续跑验证原来窗口仍可用。Linux 记录初始化及检查点在派发前的 WAL 同步，检查 `compact` 事件的两个节点 ID，并在相同同步位置注入 EIO 以验证失败处理。
+
 大整数用例从超过 2^53 以及接近 uint64 上界的相邻叶分别分叉，再验证原文件能精确追加至最后一个可用 ID。ID 耗尽用例比较默认续跑、显式选旧叶和跨文件 fork。另对混合树状与线性记录、带非法父指针的两种树根检验全量检查与回放。[#106](https://github.com/Luthics/anix/issues/106) [#108](https://github.com/Luthics/anix/issues/108) [#107](https://github.com/Luthics/anix/issues/107)
 
 [历史 WAL 夹具](fixtures/wal-history/) 来自真实旧二进制与离线 Mock Provider。对应源码为 [v0.1.2（当时文档标为 v1.1.2）](https://github.com/Luthics/anix/tree/1fe40b8f8996bb06a93f660c22f504e27a023f09)、[v0.2.0](https://github.com/Luthics/anix/tree/b51376e7a7e4de620d8c295543b8e65bf6d2abd3) 和 [v0.3.0](https://github.com/Luthics/anix/tree/5403a58af7e1bd182b055030166087cdc078e8aa)。各版本以仓库锁定依赖离线构建，使用 `anix -q -c history.jsonl --no-compact historic.agent -- 'old user input'` 写出初始历史。v0.3 的旧二进制另从 `--leaf 4` 各续写一次以生成兄弟分支。仅将 v0.1.2 冻结提示中的夹具 HOME 替换为固定占位路径。当前 Core 在原有字节后连续续写两次，核对冻结提示、会话标识和活动父链。
