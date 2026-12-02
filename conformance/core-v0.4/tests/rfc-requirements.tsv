@@ -360,6 +360,7 @@
 8.2-23	保持 `coprocess`（默认）与 `oneshot` 两种模式	两种传输的完整工具组均在收到终结帧前暂存，WAL 无助理或工具记录	!test_tool_group_waits_for_its_terminal_frame_in_both_adapter_modes
 8.2-24	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot 的首个终结帧结束该轮，异常的附加工具帧不会进入执行计划	!test_oneshot_never_executes_tool_frames_after_its_first_terminal #123
 8.2-25	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot Provider 写出完整工具帧和 done 后非零退出，整个尝试仍失败且不提交	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
+8.2-26	保持 `coprocess`（默认）与 `oneshot` 两种模式	协进程在下次请求前已发送的终结后孤立工具帧不能被当作下一轮结果	!test_coprocess_cannot_assign_frames_written_after_done_to_the_next_request #123
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers

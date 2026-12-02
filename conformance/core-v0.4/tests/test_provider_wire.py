@@ -2,9 +2,11 @@
 from datetime import datetime
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 
 from offline_app import OfflineApp
@@ -123,6 +125,40 @@ if os.environ["ANIX_PROVIDER_MODE"] == "oneshot" and frames[-1]["type"] == "erro
                 # RFC-ASSERT §8.2-24, §8.4-32
                 self.assertEqual((clean, marker.exists(), dispatched, saved_calls), (True, False, [], []),
                                  (*outcome, result.stderr))
+
+    # RFC §8.2-26 — 协进程在第二次请求前就已写出第一轮终结帧和额外工具。额外工具不能进入第二轮的执行或 WAL。
+    def test_coprocess_cannot_assign_frames_written_after_done_to_the_next_request(self):
+        self.configure_mode("coprocess")
+        (self.root / "mark-first-response").touch()
+        # The legitimate tool returns only after the peer has flushed its extra frames.
+        wait_for_flush = '''from pathlib import Path
+import time
+
+for attempt in range(250):
+    if Path("first-response-sent").exists():
+        print("legitimate tool completed")
+        break
+    time.sleep(0.01)
+else:
+    raise SystemExit(7)
+'''
+        legitimate = wire_tool("legitimate", shlex.join([sys.executable, "-c", wait_for_flush]))
+        stale = wire_tool("after-terminal", "printf stale > stale-coprocess-tool")
+        done = {"type": "done", "finish_reason": "tool_calls"}
+        answer = [{"type": "text_delta", "text": "reply to actual request"}, {"type": "done", "finish_reason": "stop"}]
+        (self.root / "responses.json").write_text(json.dumps([[legitimate, done, stale, done], answer, answer]))
+        result = self.invoke("-q", "-c", self.wal, "--max-turns", "3", "--no-compact")
+        requests = self.records(self.calls)
+        valid_result = any(r.get("role") == "tool" and r.get("tool_call_id") == "legitimate" and
+                           "legitimate tool completed" in r.get("text", "") for call in requests[1:] for r in call["ir"])
+        dispatched = [e["tool_call_id"] for e in self.records(self.trace) if e["type"] == "tool_start"]
+        saved = [call["id"] for row in self.records(self.wal) for call in row.get("tool_calls", [])]
+        outcome = (result.returncode, result.stdout)
+        closed = outcome == (1, b"") or (outcome == (0, b"reply to actual request") and valid_result)
+        # RFC-ASSERT §8.2-26
+        self.assertEqual((closed, (self.root / "stale-coprocess-tool").exists(),
+                          "after-terminal" in dispatched, "after-terminal" in saved),
+                         (True, False, False, False), (*outcome, len(requests), result.stderr))
 
     # RFC §6.1-10 — 自定义工具名启用时只接受所声明工具；纯文本模式不允许执行任何外部工具。
     # RFC §8.1-10 — 若 Core 返回可恢复的无效工具反馈，下一份 IR 保持调用 ID 闭合。

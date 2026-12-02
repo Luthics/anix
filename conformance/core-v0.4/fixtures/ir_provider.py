@@ -41,4 +41,6 @@ for ir, wire in requests():
                 if gate.recv(1) != b"G":
                     sys.exit(0)
         print(json.dumps(frame), flush=True)
+    if index == 0 and Path("mark-first-response").exists():
+        Path("first-response-sent").touch()
     index += 1
