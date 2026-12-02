@@ -3,7 +3,9 @@ from html import escape
 import re
 
 
-def report_issue_results(out, requirements, cases, verified, repo, source, *, observations=None):
+def report_issue_results(out, requirements, cases, verified, repo, source, *, selected=None, observations=None):
+    if selected is None:
+        selected = set(cases)
     by_issue = {}
     for key, case in cases.items():
         for requirement in case.assertions:
@@ -17,22 +19,29 @@ def report_issue_results(out, requirements, cases, verified, repo, source, *, ob
                 raise ValueError(f"{key}: observation for issue #{number} has no matching RFC requirement link")
             if key in verified:
                 notes[key, number] = escape(" ".join(result.splitlines())).replace("|", "&#124;")
-    if not by_issue:
+    if not any(keys & selected for keys in by_issue.values()):
         return
     print("\n### Issue 对应的测试结果\n", file=out)
-    print("按本平台清单中的条款归集。同一用例的全部子测试通过且每条标记断言均已执行，才计入通过。\n", file=out)
-    print("| Issue | 通过用例数 | 通过 | 未验证通过 | 原报告场景的实测结果 |\n| --- | --- | --- | --- | --- |", file=out)
+    print("分母包括三个清单中关联同一 issue 的所有用例。本次作业选中的用例须全部子测试通过且每条标记断言均已执行，才计入分子。\n", file=out)
+    print("| Issue | 本次通过 / 全部关联 | 通过 | 本次未验证通过 | 原报告场景的实测结果 | 本次未选 |\n"
+          "| --- | --- | --- | --- | --- | --- |", file=out)
     for number, keys in sorted(by_issue.items()):
-        passed, outstanding, outcomes = [], [], []
+        if keys.isdisjoint(selected):
+            continue
+        passed, outstanding, outcomes, other = [], [], [], []
         for key in sorted(keys):
             case = cases[key]
             link = f"[`{case.name}`]({source}/{case.path}#L{case.line})"
+            if key not in selected:
+                other.append(link)
+                continue
             group = passed if key in verified else outstanding
             group.append(link)
             if (key, number) in notes:
                 outcomes.append(notes[key, number])
         print(f"| [#{number}]({repo}/issues/{number}) | {len(passed)}/{len(keys)} "
-              f"| {', '.join(passed) or '—'} | {', '.join(outstanding) or '—'} | {'<br>'.join(outcomes) or '—'} |", file=out)
+              f"| {', '.join(passed) or '—'} | {', '.join(outstanding) or '—'} | {'<br>'.join(outcomes) or '—'} "
+              f"| {', '.join(other) or '—'} |", file=out)
 
 
 # These standalone explanatory lines introduce terminology, a list or an example.

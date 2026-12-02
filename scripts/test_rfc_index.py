@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import tempfile
 from textwrap import dedent
+from types import SimpleNamespace
 import unittest
 
 
@@ -279,6 +280,27 @@ class IndexChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "issue #99 has no matching RFC requirement link"):
             green = next(key for key, case in cases.items() if case.name == "test_green")
             render({green}, observations={green: {99: "unlinked"}})
+
+    def test_filtered_issue_report_counts_unselected_platform_cases_and_links_their_actual_files(self):
+        coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "conformance/core-v0.4/rfc_coverage.py"))
+        reqs = {"shared": SimpleNamespace(refs=["#17"]), "other": SimpleNamespace(refs=["#18"])}
+        cases = {}
+        for prefix, requirement in (("", "shared"), ("linux/", "shared"), ("linux-static/", "other")):
+            path = prefix + "tests/test_example.py"
+            cases[path + "::test_example"] = SimpleNamespace(
+                path=path, name="test_example", line=12, assertions={requirement: [14]})
+        selected = {"tests/test_example.py::test_example"}
+        for passed, count in ((selected, "1/2"), (set(), "0/2")):
+            with self.subTest(passed=passed):
+                summary = StringIO()
+                coverage["report_issue_results"](summary, reqs, cases, passed, "repo", "source", selected=selected)
+                row, = [r.split("|") for r in summary.getvalue().splitlines() if r.startswith("| [#")]
+                self.assertIn("/issues/17)", row[1])
+                self.assertEqual(row[2].strip(), count)
+                self.assertIn("source/tests/test_example.py#L12", row[3] if passed else row[4])
+                self.assertEqual((row[4] if passed else row[3]).strip(), "—")
+                self.assertIn("source/linux/tests/test_example.py#L12", row[6])
+                self.assertNotIn("issues/18", summary.getvalue())
 
     def test_local_helper_links_only_count_when_the_owning_test_executes_them(self):
         template = self.source.read_text().replace(

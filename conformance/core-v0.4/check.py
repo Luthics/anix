@@ -1,5 +1,6 @@
 """Build Anix from the supplied application checkout, then run its Core RFC witnesses."""
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,7 @@ def main():
     if args.musl_target:
         suite = SUITE / "linux-static"
     all_requirements = {}
+    all_cases = {}
     for root, tables in [(SUITE, CLOSED_TABLES), (SUITE / "linux", {}), (SUITE / "linux-static", {})]:
         version, catalog = index["read_requirements"](
             root, checked_tables=tables, spec_path=spec, runtime_path=runtime,
@@ -48,9 +50,15 @@ def main():
         linked, strict = index["reconcile"](registered, catalog)
         if linked != strict:
             raise ValueError(f"{root}: every Core conformance edge needs an executed assertion")
+        scoped_keys = {}
         for case in registered.values():
             if not any(catalog[key].document == index["RFC"] for key in case.assertions):
                 raise ValueError(f"{root}: {case.name} needs a Core RFC assertion")
+            # Each runner discovers tests relative to its own suite. Issue reports link
+            # all suites from one directory so the same filename cannot shadow another.
+            scoped = replace(case, path=(root.relative_to(SUITE) / case.path).as_posix())
+            all_cases[scoped.key] = scoped
+            scoped_keys[case.key] = scoped.key
         for req in catalog.values():
             if not any(ref.startswith("!") for ref in req.refs):
                 raise ValueError(f"§{req.id}: current Core catalog row has no assertion witness")
@@ -59,6 +67,7 @@ def main():
             all_requirements[req.id] = req
         if root == suite:
             requirements, cases, edges = catalog, registered, linked
+            suite_keys = scoped_keys
     if args.cases:
         requested = set(args.cases)
         cases = {key: case for key, case in cases.items() if case.name in requested}
@@ -102,8 +111,10 @@ def main():
 
         def report(verified, *, observations):
             with open(summary, "a", encoding="utf-8") as out:
-                report_issue_results(out, requirements, cases, verified, repo, f"{repo}/blob/{harness}/{suite_path}",
-                                     observations=observations)
+                report_issue_results(out, all_requirements, all_cases, {suite_keys[k] for k in verified}, repo,
+                                     f"{repo}/blob/{harness}/{SUITE.relative_to(SUITE.parents[1]).as_posix()}",
+                                     selected={suite_keys[k] for k in cases},
+                                     observations={suite_keys[k]: v for k, v in observations.items()})
     build = ["cargo", "build", "--locked", "--workspace", "--bins", "--message-format=json-render-diagnostics"]
     if args.musl_target:
         build.extend(("--release", "--target", args.musl_target))
