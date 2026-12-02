@@ -1,15 +1,13 @@
-//! Shared `$ANIX_CTL` (`fd 6`) side-channel frame writer for `a*` tools (Section 7.2).
+//! Shared `$ANIX_CTL` side-channel frame writer and helpers for `a*` tools (Section 7.2).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use anix_proto::ctl::{CtlFrame, MAX_CTL_FRAME_BYTES};
 use thiserror::Error;
-use uuid::Uuid;
 
-/// Environment variable pointing to the anonymous pipe write end (`fd 6`).
+/// Environment variable pointing to the `$ANIX_CTL` write channel.
 pub const ANIX_CTL_ENV: &str = "ANIX_CTL";
 
 #[derive(Debug, Error)]
@@ -37,25 +35,16 @@ pub fn send_ctl_frame(frame: &CtlFrame) -> Result<(), CtlError> {
         return Err(CtlError::FrameTooLarge(line.len()));
     }
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|source| CtlError::Io {
-            path: path.clone(),
-            source,
-        })?;
+    let mut file = anix_os::open_ctl_writer(&path).map_err(|source| CtlError::Io {
+        path: path.clone(),
+        source,
+    })?;
     file.write_all(line.as_bytes())
         .map_err(|source| CtlError::Io { path, source })?;
     Ok(())
 }
 
-/// Create a new `0600` temporary file under `/tmp/<prefix>_<uuid>.<ext>`.
+/// Create a new private `0600` temporary file (`<tmp>/<prefix>_<uuid>.<ext>`).
 pub fn create_secure_tmp_file(prefix: &str, ext: &str) -> std::io::Result<(PathBuf, File)> {
-    let path = PathBuf::from(format!("/tmp/{prefix}_{}.{ext}", Uuid::new_v4()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    Ok((path, file))
+    anix_os::create_tmp_0600(prefix, ext)
 }

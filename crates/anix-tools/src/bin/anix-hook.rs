@@ -7,16 +7,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode as StdExitCode;
 
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{IrMessage, IrStream};
 use serde_yaml_ng::Value as YamlValue;
-use uuid::Uuid;
 
 const AGENTS_MD_MAX_FILE_BYTES: usize = 16 * 1024;
 const AGENTS_MD_MAX_TOTAL_BYTES: usize = 48 * 1024;
@@ -122,9 +120,7 @@ fn main() -> StdExitCode {
     // Only inject skills / runtime tips when shell tools are enabled.
     if !stream.header.tools.is_empty() {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from(&stream.header.meta.cwd));
-        let home_dir = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home_dir = anix_os::discover_home_dir().unwrap_or_else(env::temp_dir);
         let config_dir = env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -142,10 +138,7 @@ fn main() -> StdExitCode {
             .join("anix");
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir).join("anix"),
-            None => {
-                let uid = unsafe { libc::geteuid() };
-                PathBuf::from(format!("/tmp/anix-{uid}"))
-            }
+            None => anix_os::default_runtime_dir(),
         };
 
         match mode {
@@ -649,30 +642,11 @@ fn materialize_builtin_tips(state_dir: &Path, runtime_dir: &Path) -> Option<Path
 }
 
 fn write_atomic_0600(dest: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("/tmp"));
-    let tmp = parent.join(format!(".tmp_{}", Uuid::new_v4()));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(content)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, dest).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    anix_os::write_atomic_0600(dest, content)
 }
 
 fn is_mask(path: &Path) -> bool {
-    if let Ok(target) = fs::read_link(path)
-        && target == Path::new("/dev/null")
-    {
-        return true;
-    }
-    fs::metadata(path)
-        .map(|m| m.is_file() && m.len() == 0)
-        .unwrap_or(false)
+    anix_os::is_hook_masked(path)
 }
 
 fn parse_skill_frontmatter(path: &Path) -> Option<(String, String)> {
@@ -722,6 +696,7 @@ fn xml_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use anix_proto::ir::{HeaderTag, IrHeader, IrMeta, OutputMode, StderrMode, ToolDef};
+    use uuid::Uuid;
 
     fn make_stream(with_tool: bool) -> IrStream {
         let mut tools = Vec::new();

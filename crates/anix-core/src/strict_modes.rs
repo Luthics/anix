@@ -1,4 +1,4 @@
-//! POSIX `StrictModes` ownership and permission gate (RFC §7.2).
+//! OS `StrictModes` ownership and permission gate (RFC §7.2).
 //!
 //! Replaces the legacy SHA-256 `anix trust` registry with deterministic OS-level
 //! checks analogous to OpenSSH `StrictModes`:
@@ -7,14 +7,10 @@
 //!
 //! Violations abort Fail-Closed with exit code `75` (`EX_TEMPFAIL`).
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anix_proto::exit_code::ExitCode;
 use thiserror::Error;
-
-use crate::platform::posix;
 
 #[derive(Debug, Error)]
 pub enum StrictModeError {
@@ -28,66 +24,32 @@ impl StrictModeError {
     }
 }
 
-/// Verify POSIX `StrictModes` on a single file (if it exists).
+/// Verify OS `StrictModes` on a single file (if it exists).
 /// Missing files are ignored here so the caller produces standard spawn/not-found errors.
 pub fn verify_file(path: &Path) -> Result<(), StrictModeError> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(());
-    };
-    check_metadata(path, &meta)
+    anix_os::verify_strict_owner_and_mode(path).map_err(|reason| StrictModeError::Violation {
+        path: path.display().to_string(),
+        reason,
+    })
 }
 
-/// Verify POSIX `StrictModes` on a directory (e.g. `pre-context.d/`).
+/// Verify OS `StrictModes` on a directory (e.g. `pre-context.d/`).
 pub fn verify_dir(dir: &Path) -> Result<(), StrictModeError> {
-    let Ok(meta) = fs::metadata(dir) else {
-        return Ok(());
-    };
-    check_metadata(dir, &meta)
+    anix_os::verify_strict_owner_and_mode(dir).map_err(|reason| StrictModeError::Violation {
+        path: dir.display().to_string(),
+        reason,
+    })
 }
 
-fn check_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), StrictModeError> {
-    let euid = posix::current_uid();
-    let uid = meta.uid();
-    if uid != euid && uid != 0 {
-        return Err(StrictModeError::Violation {
-            path: path.display().to_string(),
-            reason: format!("owned by uid {uid} (expected current euid {euid} or root 0)"),
-        });
-    }
-
-    let mode = meta.mode();
-    if (mode & 0o022) != 0 {
-        return Err(StrictModeError::Violation {
-            path: path.display().to_string(),
-            reason: format!(
-                "unsafe group/world-writable permissions {:04o} (run `chmod go-w`)",
-                mode & 0o7777
-            ),
-        });
-    }
-
-    Ok(())
-}
-
-/// Returns `true` if `path` is a hook mask (symlink pointing to `/dev/null` or 0-byte regular file).
+/// Returns `true` if `path` is a hook mask (symlink pointing to `/dev/null` on Unix or 0-byte regular file).
 pub fn is_hook_mask(path: &Path) -> bool {
-    if let Ok(target) = fs::read_link(path)
-        && target == Path::new("/dev/null")
-    {
-        return true;
-    }
-    if let Ok(meta) = fs::metadata(path)
-        && meta.is_file()
-        && meta.len() == 0
-    {
-        return true;
-    }
-    false
+    anix_os::is_hook_masked(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]

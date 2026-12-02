@@ -2,9 +2,6 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 use anix_proto::exit_code::ExitCode;
@@ -14,7 +11,7 @@ use crate::config::{
     AgentPaths, ApiKeySource, ProviderConfig, default_providers, load_config_file, merge_providers,
     split_shell_words,
 };
-use crate::platform::{self, posix};
+use crate::platform;
 use crate::strict_modes;
 
 pub fn run(cli_config: Option<&Path>) -> ExitCode {
@@ -86,14 +83,13 @@ pub fn run(cli_config: Option<&Path>) -> ExitCode {
         all_ok = false;
     }
 
-    // Step 3: Verify `/dev/fd` mount and anonymous pipe relay round-trip.
-    if check_dev_fd_pipe() {
-        println!("[OK]   3. /dev/fd mount and anonymous pipe relay operational");
+    // Step 3: Verify side-channel relay (`/dev/fd` pipe on Unix, Named Pipe on Windows).
+    let relay_probe = platform::probe_side_channel_relay();
+    if relay_probe.ok {
+        println!("[OK]   3. {}", relay_probe.ok_message);
     } else {
-        eprintln!("[FAIL] 3. /dev/fd mount or anonymous pipe relay failed");
-        eprintln!(
-            "       fix: ensure fdescfs (/dev/fd) or procfs (/proc/self/fd -> /dev/fd) is mounted"
-        );
+        eprintln!("[FAIL] 3. {}", relay_probe.fail_message);
+        eprintln!("       fix: {}", relay_probe.fix_hint);
         all_ok = false;
     }
 
@@ -131,7 +127,7 @@ fn check_binaries(paths: &AgentPaths, default_shell: &str, default_provider_bin:
         let parts = split_shell_words(default_shell);
         if let Some(prog) = parts.first() {
             let resolved = paths.resolve_component_bin(prog);
-            if !posix::is_executable_file(&resolved) {
+            if !anix_os::is_executable_file(&resolved) {
                 issues.push(format!(
                     "configured shell `{prog}` not found or not executable (resolved `{}`)",
                     resolved.display()
@@ -141,7 +137,7 @@ fn check_binaries(paths: &AgentPaths, default_shell: &str, default_provider_bin:
     }
 
     let prov_resolved = paths.resolve_component_bin(default_provider_bin);
-    if !posix::is_executable_file(&prov_resolved) {
+    if !anix_os::is_executable_file(&prov_resolved) {
         issues.push(format!(
             "default provider `{default_provider_bin}` not found or not executable (resolved `{}`)",
             prov_resolved.display()
@@ -201,36 +197,8 @@ fn check_config(config_file: &Path, must_exist: bool) -> (Option<ProviderConfig>
     (Some(prov.clone()), default_shell)
 }
 
-fn check_dev_fd_pipe() -> bool {
-    if !posix::dev_fd_available() {
-        return false;
-    }
-    let Ok((r_fd, w_fd)) = posix::create_pipe_cloexec() else {
-        return false;
-    };
-
-    let dev_fd_path = format!("/dev/fd/{w_fd}");
-    let write_ok = OpenOptions::new()
-        .write(true)
-        .open(&dev_fd_path)
-        .and_then(|mut f| f.write_all(b"anix-doctor-ok"))
-        .is_ok();
-
-    // SAFETY: Close original pipe write end so reader sees EOF.
-    unsafe {
-        libc::close(w_fd);
-    }
-
-    // SAFETY: `r_fd` is exclusively owned by this check.
-    let mut reader = unsafe { fs::File::from_raw_fd(r_fd) };
-    let mut buf = Vec::new();
-    let read_ok = reader.read_to_end(&mut buf).is_ok();
-
-    write_ok && read_ok && buf == b"anix-doctor-ok"
-}
-
 fn check_runtime_dir_and_flock(paths: &AgentPaths) -> bool {
-    if let Err(err) = posix::ensure_dir_mode(&paths.runtime_dir, 0o700) {
+    if let Err(err) = anix_os::ensure_dir_mode(&paths.runtime_dir, 0o700) {
         eprintln!(
             "[FAIL] 4. cannot prepare runtime dir `{}` (0700): {err}",
             paths.runtime_dir.display()
@@ -243,12 +211,9 @@ fn check_runtime_dir_and_flock(paths: &AgentPaths) -> bool {
         return false;
     }
 
-    let mode = fs::metadata(&paths.runtime_dir)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0);
-    if mode != 0o700 {
+    if let Err(reason) = anix_os::verify_dir_private_mode(&paths.runtime_dir) {
         eprintln!(
-            "[FAIL] 4. runtime dir `{}` has mode {mode:04o} (expected 0700)",
+            "[FAIL] 4. runtime dir `{}` {reason}",
             paths.runtime_dir.display()
         );
         eprintln!("       fix: chmod 0700 {}", paths.runtime_dir.display());
@@ -258,13 +223,9 @@ fn check_runtime_dir_and_flock(paths: &AgentPaths) -> bool {
     let lock_path = paths
         .runtime_dir
         .join(format!("doctor_flock_{}.lock", Uuid::new_v4()));
-    let f1 = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&lock_path)
-    {
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create_new(true);
+    let f1 = match anix_os::open_private_file(&mut lock_opts, &lock_path) {
         Ok(f) => f,
         Err(err) => {
             eprintln!("[FAIL] 4. cannot create flock probe file: {err}");
@@ -280,11 +241,8 @@ fn check_runtime_dir_and_flock(paths: &AgentPaths) -> bool {
         }
     };
 
-    let first_ok = posix::flock_exclusive_nonblocking(f1.as_raw_fd()).unwrap_or(false);
-    let second_blocked = matches!(
-        posix::flock_exclusive_nonblocking(f2.as_raw_fd()),
-        Ok(false)
-    );
+    let first_ok = anix_os::lock_file_exclusive_nonblocking(&f1).unwrap_or(false);
+    let second_blocked = matches!(anix_os::lock_file_exclusive_nonblocking(&f2), Ok(false));
 
     drop(f2);
     drop(f1);

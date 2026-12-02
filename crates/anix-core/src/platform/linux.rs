@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use super::{ChildWaitOutcome, PlatformCapabilities, SandboxPolicy, posix};
+use super::{ChildWaitOutcome, PlatformCapabilities, SandboxPolicy, WakeupHandle, posix};
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
@@ -272,8 +272,9 @@ pub unsafe fn set_pdeathsig_sigkill(parent_pid: libc::pid_t) -> io::Result<()> {
 pub fn wait_child_until(
     child: &mut Child,
     deadline: Option<Instant>,
-    sig_fd: Option<RawFd>,
+    wakeup: Option<WakeupHandle>,
 ) -> io::Result<ChildWaitOutcome> {
+    let sig_fd = wakeup.map(WakeupHandle::as_raw_fd);
     if let Some(st) = child.try_wait()? {
         return Ok(ChildWaitOutcome::Exited(st));
     }
@@ -401,7 +402,8 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
-    pub fn watch(dir: &Path, sig_fd: Option<RawFd>) -> io::Result<Self> {
+    pub fn watch(dir: &Path, wakeup: Option<WakeupHandle>) -> io::Result<Self> {
+        let sig_fd = wakeup.map(WakeupHandle::as_raw_fd);
         let cpath = CString::new(dir.as_os_str().as_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 

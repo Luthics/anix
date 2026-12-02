@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 
 use anix_proto::ir::{OutputMode, StderrMode};
@@ -18,7 +17,7 @@ use crate::frontmatter::{
     AgentScript, CompactThreshold, parse_output_mode, parse_stderr_mode, validate_agent_name,
     validate_tool_name,
 };
-use crate::platform::{SandboxPolicy, posix};
+use crate::platform::SandboxPolicy;
 
 const DEFAULT_PROVIDER: &str = "openai-responses";
 const DEFAULT_SHELL: &str = "msh";
@@ -62,8 +61,7 @@ pub struct AgentPaths {
 
 impl AgentPaths {
     pub fn discover(cwd: &Path) -> Result<Self, ConfigError> {
-        let home_dir = env::var_os("HOME")
-            .map(PathBuf::from)
+        let home_dir = anix_os::discover_home_dir()
             .ok_or_else(|| ConfigError::Invalid("HOME environment variable is not set".into()))?;
 
         let global_config_dir = env::var_os("XDG_CONFIG_HOME")
@@ -80,7 +78,7 @@ impl AgentPaths {
 
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir).join("anix"),
-            None => PathBuf::from(format!("/tmp/anix-{}", posix::current_uid())),
+            None => anix_os::default_runtime_dir(),
         };
 
         let libexec_dir = home_dir.join(".local/libexec/anix");
@@ -141,32 +139,30 @@ impl AgentPaths {
     /// - If `spec` contains `/`, expand leading `~/` and resolve relative paths against `cwd`;
     /// - Else search `$PATH` first, then `$HOME/.local/libexec/anix/<spec>`, then sibling of current exe.
     pub fn resolve_component_bin(&self, spec: &str) -> PathBuf {
-        if spec.contains('/') {
-            return self.resolve_user_path(spec);
+        if spec.contains('/') || spec.contains('\\') {
+            let resolved = self.resolve_user_path(spec);
+            return anix_os::resolve_exe_candidate(&resolved).unwrap_or(resolved);
         }
 
         if let Some(path_var) = env::var_os("PATH") {
             for dir in env::split_paths(&path_var) {
-                let candidate = dir.join(spec);
-                if posix::is_executable_file(&candidate) {
-                    return candidate;
+                if let Some(found) = anix_os::resolve_exe_candidate(&dir.join(spec)) {
+                    return found;
                 }
             }
         }
 
         let libexec_candidate = self.libexec_dir.join(spec);
-        if posix::is_executable_file(&libexec_candidate) {
-            return libexec_candidate;
+        if let Some(found) = anix_os::resolve_exe_candidate(&libexec_candidate) {
+            return found;
         }
 
         // Dev fallback when running uninstalled directly from `target/debug` or `target/release`.
         if let Ok(exe) = env::current_exe()
             && let Some(exe_dir) = exe.parent()
+            && let Some(found) = anix_os::resolve_exe_candidate(&exe_dir.join(spec))
         {
-            let sibling = exe_dir.join(spec);
-            if posix::is_executable_file(&sibling) {
-                return sibling;
-            }
+            return found;
         }
 
         libexec_candidate
@@ -377,7 +373,7 @@ pub struct ResolvedConfig {
     pub no_compact: bool,
     pub output: OutputMode,
     pub stderr: StderrMode,
-    pub trace_fd: Option<RawFd>,
+    pub trace_fd: Option<i32>,
     pub context: Option<PathBuf>,
     pub leaf: Option<u64>,
     /// `None` = non-blocking flock; `Some(None)` = infinite `--lock-wait`; `Some(Some(sec))` = bounded wait.
@@ -630,7 +626,7 @@ impl ResolvedConfig {
             let program = parts[0].clone();
             let prefix_args = parts[1..].to_vec();
             let resolved_shell = paths.resolve_component_bin(&program);
-            if !posix::is_executable_file(&resolved_shell) {
+            if !anix_os::is_executable_file(&resolved_shell) {
                 return Err(ConfigError::Invalid(format!(
                     "shell executable `{program}` not found or not executable (resolved `{}`)",
                     resolved_shell.display()
@@ -952,7 +948,7 @@ fn parse_compact(
     })
 }
 
-fn resolve_trace_fd(cli_fd: Option<i32>) -> Result<Option<RawFd>, ConfigError> {
+fn resolve_trace_fd(cli_fd: Option<i32>) -> Result<Option<i32>, ConfigError> {
     let fd = match cli_fd {
         Some(n) => Some(n),
         None => match env_non_empty("ANIX_TRACE_FD") {

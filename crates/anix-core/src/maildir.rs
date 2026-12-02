@@ -4,8 +4,6 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +12,7 @@ use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
 use uuid::Uuid;
 
 use crate::fd;
-use crate::platform::{DirWatcher, posix};
+use crate::platform::{self, DirWatcher, WakeupHandle};
 use crate::signal::SignalState;
 
 /// Periodic safety rescan interval guarding against container overlayfs / `IN_Q_OVERFLOW` drops.
@@ -24,9 +22,9 @@ const REPLY_RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Ensure `<dir>` and `{tmp,new,cur,done}` subdirectories exist with mode `0700`.
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
-    posix::ensure_dir_mode(dir, 0o700)?;
+    anix_os::ensure_dir_mode(dir, 0o700)?;
     for sub in ["tmp", "new", "cur", "done"] {
-        posix::ensure_dir_mode(&dir.join(sub), 0o700)?;
+        anix_os::ensure_dir_mode(&dir.join(sub), 0o700)?;
     }
     Ok(())
 }
@@ -47,16 +45,14 @@ pub fn deliver_maildir(dir: &Path, envelope: &MaildirEnvelope) -> io::Result<Str
     let new_path = dir.join("new").join(&filename);
 
     let encoded = envelope.format();
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut f = anix_os::open_private_file(&mut opts, &tmp_path)?;
     f.write_all(encoded.as_bytes())?;
     f.sync_data()?;
     drop(f);
 
-    fs::rename(&tmp_path, &new_path).inspect_err(|_| {
+    anix_os::rename_atomic(&tmp_path, &new_path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
     })?;
     Ok(filename)
@@ -145,8 +141,8 @@ pub fn run_send(
 
     let body = if !message_args.is_empty() {
         message_args.join(" ")
-    } else if !posix::isatty(0) {
-        match fd::read_fd_interruptible(0, &signals) {
+    } else if !anix_os::isatty(anix_os::StdStream::Stdin) {
+        match fd::read_stdin_interruptible(&signals) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(err) => {
                 if let Some(code) = signals.termination_exit_code() {
@@ -181,7 +177,7 @@ pub fn run_send(
 
     let reply_watcher = reply_dir_guard
         .as_ref()
-        .and_then(|g| DirWatcher::watch(&g.0.join("new"), Some(signals.wakeup_fd())).ok());
+        .and_then(|g| DirWatcher::watch(&g.0.join("new"), Some(signals.wakeup_handle())).ok());
 
     let envelope = MaildirEnvelope {
         headers: MaildirHeaders {
@@ -247,7 +243,7 @@ pub fn run_send(
             let _ = w.wait(Some(wait_dur));
             signals.drain_wakeup();
         } else {
-            let _ = posix::sleep_or_signal(wait_dur, signals.wakeup_fd());
+            let _ = platform::sleep_or_signal(wait_dur, signals.wakeup_handle());
             signals.drain_wakeup();
         }
     }
@@ -256,9 +252,9 @@ pub fn run_send(
 fn create_temp_reply_maildir() -> io::Result<PathBuf> {
     let base = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("anix"),
-        None => PathBuf::from(format!("/tmp/anix-{}", posix::current_uid())),
+        None => anix_os::default_runtime_dir(),
     };
-    posix::ensure_dir_mode(&base, 0o700)?;
+    anix_os::ensure_dir_mode(&base, 0o700)?;
     let reply_dir = base.join(format!("reply-{}", Uuid::new_v4().simple()));
     ensure_maildir(&reply_dir)?;
     Ok(reply_dir)
@@ -345,12 +341,12 @@ pub struct InboxQueue {
 }
 
 impl InboxQueue {
-    pub fn open(dir: &Path, sig_fd: Option<RawFd>) -> io::Result<Self> {
+    pub fn open(dir: &Path, wakeup: Option<WakeupHandle>) -> io::Result<Self> {
         ensure_maildir(dir)?;
         let new_dir = dir.join("new");
         let cur_dir = dir.join("cur");
         let done_dir = dir.join("done");
-        let watcher = DirWatcher::watch(&new_dir, sig_fd).ok();
+        let watcher = DirWatcher::watch(&new_dir, wakeup).ok();
         Ok(Self {
             new_dir,
             cur_dir,
@@ -426,7 +422,7 @@ impl InboxQueue {
                             let _ = watcher.wait(Some(rem));
                             signals.drain_wakeup();
                         } else {
-                            let _ = posix::sleep_or_signal(rem, signals.wakeup_fd());
+                            let _ = platform::sleep_or_signal(rem, signals.wakeup_handle());
                             signals.drain_wakeup();
                         }
                     }
@@ -475,7 +471,7 @@ impl InboxQueue {
                 let _ = watcher.wait(Some(wait_dur));
                 signals.drain_wakeup();
             } else {
-                let _ = posix::sleep_or_signal(wait_dur, signals.wakeup_fd());
+                let _ = platform::sleep_or_signal(wait_dur, signals.wakeup_handle());
                 signals.drain_wakeup();
             }
         }
@@ -484,7 +480,7 @@ impl InboxQueue {
     /// Move a completed message atomically from `cur/<filename>` to `done/<filename>`.
     pub fn mark_done(&self, msg: &InboxMessage) -> io::Result<()> {
         let dest = self.done_dir.join(&msg.filename);
-        fs::rename(&msg.cur_path, dest)
+        anix_os::rename_atomic(&msg.cur_path, &dest)
     }
 
     fn has_new_files(&self) -> io::Result<bool> {

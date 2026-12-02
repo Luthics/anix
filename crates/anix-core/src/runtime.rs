@@ -26,7 +26,7 @@ use crate::fd::{self, StderrTracker};
 use crate::frontmatter::AgentScript;
 use crate::hooks;
 use crate::maildir::{self, InboxMessage, InboxQueue, InboxWaitOutcome};
-use crate::platform::{self, PreparedSandbox, posix};
+use crate::platform::{self, PreparedSandbox};
 use crate::provider::{self, ProviderError, ProviderPool, TextStreamMode};
 use crate::signal::{self, SignalState};
 use crate::trace::Tracer;
@@ -74,7 +74,7 @@ struct ActiveHold {
 
 /// Entry point for executing a resolved `*.agent` session (one-shot or `--inbox`).
 pub fn execute(cfg: &ResolvedConfig, script: &AgentScript, script_args: &[String]) -> ExitCode {
-    posix::ignore_sigpipe();
+    anix_os::ignore_sigpipe();
     let trace_file = match cfg.trace_fd {
         Some(fd) => match Tracer::take_configured_fd(fd) {
             Ok(f) => Some(f),
@@ -101,7 +101,7 @@ pub fn execute(cfg: &ResolvedConfig, script: &AgentScript, script_args: &[String
     let stderr_tracker = StderrTracker::new();
     let mut provider_pool = ProviderPool::new();
 
-    let _ = posix::ensure_dir_mode(&cfg.paths.runtime_dir, 0o700);
+    let _ = anix_os::ensure_dir_mode(&cfg.paths.runtime_dir, 0o700);
 
     let sandbox: Option<PreparedSandbox> = if cfg.shell_enabled() {
         match platform::prepare_sandbox(cfg.sandbox, &cfg.paths.cwd, &cfg.paths.runtime_dir) {
@@ -468,7 +468,7 @@ impl SessionState {
             };
             let mut head_id = init_node_id;
 
-            let ts = posix::timestamp_rfc3339_utc();
+            let ts = anix_os::timestamp_rfc3339_utc();
             if let Err(err) = wal.append(&WalEvent::SessionInit {
                 id: init_node_id,
                 ir_version: IR_VERSION,
@@ -590,7 +590,7 @@ impl SessionState {
                     None
                 };
                 let parent_id = if tree_mode { head_id } else { None };
-                let ts = posix::timestamp_rfc3339_utc();
+                let ts = anix_os::timestamp_rfc3339_utc();
                 if let Err(err) = wal.append(&WalEvent::RuntimeUpdate {
                     id: node_id,
                     parent_id,
@@ -761,7 +761,7 @@ impl SessionState {
         let turn_id = self.alloc_turn_id();
         let node_id = self.alloc_node_id();
         let parent_id = self.current_parent_id();
-        let ts = posix::timestamp_rfc3339_utc();
+        let ts = anix_os::timestamp_rfc3339_utc();
         if let Err(err) = wal.append(&WalEvent::RuntimeUpdate {
             id: node_id,
             parent_id,
@@ -1017,7 +1017,7 @@ fn run_inbox_loop(
     stderr_tracker: &StderrTracker,
     tracer: &mut Tracer,
 ) -> (ExitCode, bool, String) {
-    let mut queue = match InboxQueue::open(dir, Some(signals.wakeup_fd())) {
+    let mut queue = match InboxQueue::open(dir, Some(signals.wakeup_handle())) {
         Ok(q) => q,
         Err(err) => {
             stderr_tracker.writeln_line(&format!(
@@ -1655,7 +1655,7 @@ fn run_inference_cycle(
                     }
                     let mut out = io::stdout().lock();
                     let _ = out.write_all(response.text.as_bytes());
-                    if posix::isatty(1)
+                    if anix_os::isatty(anix_os::StdStream::Stdout)
                         && !response.text.is_empty()
                         && !response.text.ends_with('\n')
                     {
@@ -1664,7 +1664,7 @@ fn run_inference_cycle(
                     let _ = out.flush();
                 }
                 TextStreamMode::StdoutDirect => {
-                    if posix::isatty(1)
+                    if anix_os::isatty(anix_os::StdStream::Stdout)
                         && !response.text.is_empty()
                         && !response.text.ends_with('\n')
                     {
@@ -2249,7 +2249,7 @@ fn run_inference_cycle(
                 };
                 let fold_node_id = state.alloc_node_id();
 
-                let ts = posix::timestamp_rfc3339_utc();
+                let ts = anix_os::timestamp_rfc3339_utc();
                 if let Err(err) = wal.append(&WalEvent::Fold {
                     id: fold_node_id,
                     parent_id: anchor_parent_id,

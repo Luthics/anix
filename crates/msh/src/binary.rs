@@ -4,12 +4,8 @@
 //! the entire buffer fails UTF-8 validation, raw bytes are saved to
 //! `/tmp/msh_<uuid>.bin` (mode `0600`) and replaced with a single metadata line.
 
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-
-use uuid::Uuid;
 
 const BINARY_PROBE_BYTES: usize = 8192;
 
@@ -53,12 +49,7 @@ pub fn format_suppression_line(bytes: usize, mime: &str, path: &std::path::Path)
 }
 
 fn write_secure_tmp_bin(raw: &[u8]) -> std::io::Result<PathBuf> {
-    let path = PathBuf::from(format!("/tmp/msh_{}.bin", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let (path, mut file) = anix_os::create_tmp_0600("msh", "bin")?;
     file.write_all(raw)?;
     file.flush()?;
     Ok(path)

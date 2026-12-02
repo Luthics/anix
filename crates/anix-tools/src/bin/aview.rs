@@ -193,7 +193,7 @@ fn process_pdf(
 }
 
 fn render_pdf_page_png(pdf_path: &Path, page: u32) -> Result<Vec<u8>, String> {
-    let work_dir = PathBuf::from(format!("/tmp/aview_pdf_{}", Uuid::new_v4()));
+    let work_dir = std::env::temp_dir().join(format!("aview_pdf_{}", Uuid::new_v4()));
     fs::create_dir_all(&work_dir).map_err(|e| format!("failed to create PDF scratch dir: {e}"))?;
 
     let res = (|| -> Result<Vec<u8>, String> {

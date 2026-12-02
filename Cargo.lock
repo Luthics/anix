@@ -12,6 +12,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "anix-core"
 version = "0.0.12"
 dependencies = [
+ "anix-os",
  "anix-proto",
  "clap",
  "libc",
@@ -21,8 +22,16 @@ dependencies = [
  "sha2",
  "signal-hook",
  "thiserror",
- "time",
  "toml",
+ "uuid",
+]
+
+[[package]]
+name = "anix-os"
+version = "0.0.12"
+dependencies = [
+ "libc",
+ "time",
  "uuid",
 ]
 
@@ -51,10 +60,10 @@ dependencies = [
 name = "anix-tools"
 version = "0.0.12"
 dependencies = [
+ "anix-os",
  "anix-proto",
  "clap",
  "image",
- "libc",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -533,6 +542,7 @@ dependencies = [
 name = "msh"
 version = "0.0.12"
 dependencies = [
+ "anix-os",
  "anix-proto",
  "libc",
  "serde_json",

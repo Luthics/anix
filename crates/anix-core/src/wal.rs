@@ -6,8 +6,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,7 +17,7 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::platform::posix;
+use crate::platform;
 use crate::signal::SignalState;
 
 const REVERSE_CHUNK_SIZE: usize = 64 * 1024;
@@ -149,12 +147,11 @@ impl WalStore {
     /// Open (or create with mode `0600`) a WAL file with non-blocking `flock(LOCK_EX | LOCK_NB)`.
     pub fn open(path: &Path) -> Result<Self, WalError> {
         let file = open_wal_file_rw(path)?;
-        let acquired = posix::flock_exclusive_nonblocking(file.as_raw_fd()).map_err(|source| {
-            WalError::Io {
+        let acquired =
+            anix_os::lock_file_exclusive_nonblocking(&file).map_err(|source| WalError::Io {
                 path: path.display().to_string(),
                 source,
-            }
-        })?;
+            })?;
         if !acquired {
             return Err(WalError::Locked(path.display().to_string()));
         }
@@ -182,11 +179,9 @@ impl WalStore {
                 return Err(WalError::Interrupted(code));
             }
             let acquired =
-                posix::flock_exclusive_nonblocking(file.as_raw_fd()).map_err(|source| {
-                    WalError::Io {
-                        path: path.display().to_string(),
-                        source,
-                    }
+                anix_os::lock_file_exclusive_nonblocking(&file).map_err(|source| WalError::Io {
+                    path: path.display().to_string(),
+                    source,
                 })?;
             if acquired {
                 return Ok(Self {
@@ -213,7 +208,7 @@ impl WalStore {
             if wait_dur.is_zero() {
                 continue;
             }
-            if posix::sleep_or_signal(wait_dur, signals.wakeup_fd()) {
+            if platform::sleep_or_signal(wait_dur, signals.wakeup_handle()) {
                 signals.drain_wakeup();
             }
         }
@@ -301,7 +296,7 @@ impl WalStore {
         usage: Option<TokenUsage>,
         message_ids: Vec<String>,
     ) -> Result<(), WalError> {
-        let ts = posix::timestamp_rfc3339_utc();
+        let ts = anix_os::timestamp_rfc3339_utc();
         let event = ir_message_to_wal_event(id, parent_id, msg, ts, usage, message_ids);
         self.append(&event)
     }
@@ -318,18 +313,13 @@ fn open_wal_file_rw(path: &Path) -> Result<File, WalError> {
         })?;
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(|source| WalError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    let _ = posix::set_cloexec(file.as_raw_fd());
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    let file = anix_os::open_private_file(&mut opts, path).map_err(|source| WalError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let _ = anix_os::set_file_cloexec(&file);
     Ok(file)
 }
 
@@ -1245,12 +1235,9 @@ pub fn fork_wal(src: &Path, leaf: Option<u64>, dst: &Path) -> ExitCode {
         return ExitCode::RuntimeError;
     }
 
-    let mut out_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)
-    {
+    let mut fork_opts = OpenOptions::new();
+    fork_opts.write(true).create_new(true);
+    let mut out_file = match anix_os::open_private_file(&mut fork_opts, dst) {
         Ok(f) => f,
         Err(err) => {
             eprintln!(
@@ -1266,7 +1253,7 @@ pub fn fork_wal(src: &Path, leaf: Option<u64>, dst: &Path) -> ExitCode {
         id: Some(1),
         ir_version: IR_VERSION,
         base: base_ref.clone(),
-        ts: posix::timestamp_rfc3339_utc(),
+        ts: anix_os::timestamp_rfc3339_utc(),
         session_id: Some(uuid::Uuid::new_v4().to_string()),
         config: replayed.latest_config.unwrap_or_default(),
     };

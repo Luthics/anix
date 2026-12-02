@@ -2,10 +2,7 @@
 //! anonymous pipe relays (`$ANIX_OUT`, `$ANIX_ERR`, `$ANIX_CTL`), and pure event-driven
 //! shell executor spawning (RFC §§3.4, 4.1, 4.2 & 6.1).
 
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::io::{FromRawFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +14,7 @@ use anix_proto::ctl::{CtlFrame, MAX_CTL_FRAME_BYTES};
 use anix_proto::exit_code::ExitCode;
 use serde_json::{Map, Value};
 
-use crate::platform::{self, ChildWaitOutcome, PreparedSandbox, posix};
+use crate::platform::{self, ChildWaitOutcome, PreparedSandbox};
 use crate::signal::SignalState;
 use crate::trace::Tracer;
 
@@ -60,7 +57,7 @@ impl StderrTracker {
     pub fn writeln_dim_if_tty(&self, line: &str) {
         self.ensure_newline();
         let mut err = io::stderr().lock();
-        if posix::isatty(2) {
+        if anix_os::isatty(anix_os::StdStream::Stderr) {
             let _ = writeln!(err, "\x1b[2m{line}\x1b[0m");
         } else {
             let _ = writeln!(err, "{line}");
@@ -72,28 +69,14 @@ impl StderrTracker {
 
 /// Drain and immediately close any inherited readable static multi-input FDs (`fd 4..=9`),
 /// skipping `skip_fd` if `--trace-fd=<N>` claimed a descriptor in that range.
-pub fn drain_inherited_extra_fds(skip_fd: Option<RawFd>) -> Vec<(RawFd, String)> {
-    let mut extras = Vec::new();
-    for fd in 4..=9 {
-        if skip_fd == Some(fd) {
-            continue;
-        }
-        if posix::fd_is_readable(fd) {
-            let mut buf = Vec::new();
-            // SAFETY: `fd` is verified open & readable; wrapping in `File` owns and closes it on drop.
-            let mut file = unsafe { File::from_raw_fd(fd) };
-            let _ = file.read_to_end(&mut buf);
-            drop(file);
-            extras.push((fd, String::from_utf8_lossy(&buf).into_owned()));
-        }
-    }
-    extras
+pub fn drain_inherited_extra_fds(skip_fd: Option<i32>) -> Vec<(i32, String)> {
+    platform::drain_inherited_extra_fds(skip_fd)
 }
 
 /// Assemble initial user input from `<SCRIPT_ARGS>`, `fd 0` (`stdin`), and pre-drained `fd 4..=9`.
 pub fn assemble_initial_inputs(
     script_args: &[String],
-    extra_fds: &[(RawFd, String)],
+    extra_fds: &[(i32, String)],
     skip_tty_stdin: bool,
     signals: &SignalState,
 ) -> io::Result<String> {
@@ -103,10 +86,10 @@ pub fn assemble_initial_inputs(
         sections.push(script_args.join(" "));
     }
 
-    let is_tty_stdin = posix::isatty(0);
+    let is_tty_stdin = anix_os::isatty(anix_os::StdStream::Stdin);
     let should_read_stdin = !(is_tty_stdin && (!script_args.is_empty() || skip_tty_stdin));
     if should_read_stdin {
-        let stdin_bytes = read_fd_interruptible(0, signals)?;
+        let stdin_bytes = read_stdin_interruptible(signals)?;
         let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
         if !stdin_text.is_empty() {
             sections.push(stdin_text);
@@ -120,39 +103,12 @@ pub fn assemble_initial_inputs(
     Ok(sections.join("\n\n"))
 }
 
-pub(crate) fn read_fd_interruptible(fd: RawFd, signals: &SignalState) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if signals.termination_exit_code().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "interrupted by signal while reading stdin",
-            ));
-        }
-        match posix::poll_readable_or_signal(fd, signals.wakeup_fd(), None)? {
-            posix::PollFdOutcome::SignalWakeup => {
-                signals.drain_wakeup();
-                continue;
-            }
-            posix::PollFdOutcome::TimedOut => continue,
-            posix::PollFdOutcome::FdReady => {}
-        }
-        // SAFETY: `buf` is a valid writable buffer for `read(2)`.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n as usize]);
-    }
-    Ok(out)
+pub(crate) fn read_stdin_interruptible(signals: &SignalState) -> io::Result<Vec<u8>> {
+    platform::read_stdin_interruptible(
+        signals.wakeup_handle(),
+        || signals.termination_exit_code().is_some(),
+        || signals.drain_wakeup(),
+    )
 }
 
 /// Output captured from a single shell invocation (`<program> <prefix_args...> -c "<cmd>"`).
@@ -201,31 +157,13 @@ pub fn run_shell_command(
     stderr_tracker: &StderrTracker,
     live_tracer: Option<Tracer>,
 ) -> io::Result<ShellOutput> {
-    let out_pipe = if mount_anix_out {
-        Some(posix::create_pipe_cloexec()?)
-    } else {
-        None
-    };
-    let (err_r, err_w) = posix::create_pipe_cloexec()?;
-    let (ctl_r, ctl_w) = posix::create_pipe_cloexec()?;
-
-    #[cfg(target_os = "linux")]
-    unsafe {
-        if let Some((_, out_w)) = out_pipe {
-            let _ = libc::fchmod(out_w, 0o200);
-        }
-        let _ = libc::fchmod(err_w, 0o200);
-    }
-
-    // SAFETY: Pipe read ends are exclusively owned by their respective relay threads.
-    let mut err_reader = unsafe { File::from_raw_fd(err_r) };
-    let ctl_reader = unsafe { File::from_raw_fd(ctl_r) };
+    let (side_channels, readers) = platform::create_shell_side_channels(mount_anix_out)?;
+    let mut err_reader = readers.err;
+    let ctl_reader = readers.ctl;
 
     let relay_active = Arc::new(AtomicBool::new(true));
 
-    let (out_w_opt, out_done_rx) = if let Some((out_r, out_w)) = out_pipe {
-        // SAFETY: `out_r` is exclusively owned by this relay thread.
-        let mut out_reader = unsafe { File::from_raw_fd(out_r) };
+    let out_done_rx = readers.out.map(|mut out_reader| {
         let (out_done_tx, rx) = mpsc::channel::<Vec<u8>>();
         let out_active = Arc::clone(&relay_active);
         thread::spawn(move || {
@@ -252,10 +190,8 @@ pub fn run_shell_command(
             }
             let _ = out_done_tx.send(captured);
         });
-        (Some(out_w), Some(rx))
-    } else {
-        (None, None)
-    };
+        rx
+    });
 
     let (err_done_tx, err_done_rx) = mpsc::channel::<()>();
     let err_tracker = stderr_tracker.clone();
@@ -298,9 +234,6 @@ pub fn run_shell_command(
     path_entries.extend(std::env::split_paths(&existing_path));
     let new_path = std::env::join_paths(path_entries).unwrap_or(existing_path);
 
-    let parent_pid = unsafe { libc::getpid() };
-    let sandbox_cloned = sandbox.cloned();
-
     let mut command = Command::new(shell_bin);
     command
         .args(shell_prefix_args)
@@ -322,14 +255,7 @@ pub fn run_shell_command(
 
     command
         .env("PATH", new_path)
-        .env("ANIX_ERR", "/dev/fd/5")
-        .env("ANIX_CTL", "/dev/fd/6")
         .env("ANIX_TOOL_ARGS", tool_args_json);
-    if mount_anix_out {
-        command.env("ANIX_OUT", "/dev/fd/4");
-    } else {
-        command.env_remove("ANIX_OUT");
-    }
     if let Some(inbox_dir) = runtime_env.parent_inbox {
         command.env("ANIX_INBOX", inbox_dir);
     }
@@ -358,57 +284,7 @@ pub fn run_shell_command(
         command.env("ANIX_EXEC_KILL_ON_TIMEOUT", if k { "1" } else { "0" });
     }
 
-    // SAFETY: `pre_exec` invokes only async-signal-safe syscalls to isolate PGID, bind FDs,
-    // set Linux `PR_SET_PDEATHSIG`, and apply Landlock rules.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                crate::platform::linux::set_pdeathsig_sigkill(parent_pid)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = parent_pid;
-
-            let tmp_out = match out_w_opt {
-                Some(ow) => Some(dup_above_6(ow)?),
-                None => None,
-            };
-            let tmp_err = dup_above_6(err_w)?;
-            let tmp_ctl = dup_above_6(ctl_w)?;
-
-            if let Some(to) = tmp_out {
-                dup2_inheritable(to, 4)?;
-            } else {
-                let _ = libc::close(4);
-            }
-            dup2_inheritable(tmp_err, 5)?;
-            dup2_inheritable(tmp_ctl, 6)?;
-
-            if let Some(ref sb) = sandbox_cloned {
-                platform::apply_prepared_sandbox_in_child(sb)?;
-            }
-
-            Ok(())
-        });
-    }
-
-    let spawn_res = command.spawn();
-
-    // Parent MUST close its copies of pipe write ends immediately so relay threads see EOF on exit.
-    // SAFETY: Parent exclusively owns these write descriptors.
-    unsafe {
-        if let Some(ow) = out_w_opt {
-            libc::close(ow);
-        }
-        libc::close(err_w);
-        libc::close(ctl_w);
-    }
-
-    let mut child = match spawn_res {
+    let mut child = match side_channels.spawn_isolated(command, sandbox) {
         Ok(c) => c,
         Err(err) => {
             if let Some(ref rx) = out_done_rx {
@@ -419,11 +295,10 @@ pub fn run_shell_command(
         }
     };
 
-    let child_pgid = child.id() as libc::pid_t;
-    signals.set_active_child_pgid(child_pgid);
+    signals.set_active_child(child.group_id());
 
-    let mut child_stdout = child.stdout.take();
-    let mut child_stderr = child.stderr.take();
+    let mut child_stdout = child.take_stdout();
+    let mut child_stderr = child.take_stderr();
 
     let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
     thread::spawn(move || {
@@ -448,7 +323,7 @@ pub fn run_shell_command(
             interrupted_by = Some(sig_exit);
             break signals.terminate_active_child_and_wait(&mut child)?;
         }
-        match platform::wait_child_until(&mut child, None, Some(signals.wakeup_fd()))? {
+        match child.wait_until(None, Some(signals.wakeup_handle()))? {
             ChildWaitOutcome::Exited(st) => break st,
             ChildWaitOutcome::SignalWakeup => {
                 signals.drain_wakeup();
@@ -458,7 +333,7 @@ pub fn run_shell_command(
         }
     };
 
-    signals.clear_active_child_pgid();
+    signals.clear_active_child();
 
     if let Some(sig_exit) = interrupted_by {
         return Ok(ShellOutput {
@@ -496,13 +371,7 @@ pub fn run_shell_command(
 
     let (ctl_frames, ctl_warnings) = parse_ctl_frames(&ctl_bytes);
 
-    let exit_code = if let Some(code) = status.code() {
-        code
-    } else if let Some(sig) = status.signal() {
-        128 + sig
-    } else {
-        ExitCode::RuntimeError.as_i32()
-    };
+    let exit_code = anix_os::exit_status_code(status, ExitCode::RuntimeError.as_i32());
 
     Ok(ShellOutput {
         stdout: combined,
@@ -518,7 +387,11 @@ pub fn run_shell_command(
 /// (`CtlFrame::Plan`, `CtlFrame::Subagent`) stream immediately to `--trace-fd` without waiting
 /// for the shell command to exit. All stateful frames (`Media`, `Compact`, `Fold`, `Hold`,
 /// `Release`) and invalid lines are forwarded untouched to `ctl_tx` for post-exit handling.
-fn stream_ctl_reader(reader: File, ctl_tx: &mpsc::Sender<Vec<u8>>, live_tracer: Option<&Tracer>) {
+fn stream_ctl_reader(
+    reader: Box<dyn Read + Send>,
+    ctl_tx: &mpsc::Sender<Vec<u8>>,
+    live_tracer: Option<&Tracer>,
+) {
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::new();
     loop {
@@ -627,27 +500,6 @@ fn drain_channel_until(rx: &mpsc::Receiver<Vec<u8>>, dst: &mut Vec<u8>, deadline
             }
         }
     }
-}
-
-fn dup_above_6(fd: RawFd) -> io::Result<RawFd> {
-    // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` to the lowest unused FD >= 7 with CLOEXEC.
-    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 7) };
-    if new_fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(new_fd)
-    }
-}
-
-fn dup2_inheritable(src: RawFd, dst: RawFd) -> io::Result<()> {
-    // SAFETY: `dup2` atomically duplicates `src` onto `dst` with `FD_CLOEXEC` cleared when `src != dst`.
-    if unsafe { libc::dup2(src, dst) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if src == dst {
-        posix::clear_cloexec(dst)?;
-    }
-    Ok(())
 }
 
 fn parse_ctl_frames(raw: &[u8]) -> (Vec<CtlFrame>, Vec<String>) {

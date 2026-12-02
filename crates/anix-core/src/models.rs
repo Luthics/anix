@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     AgentPaths, ApiKeySource, ProviderConfig, default_providers, load_config_file, merge_providers,
 };
-use crate::platform::posix;
 use crate::strict_modes;
 
 /// Wire schema version for `anix models --json`.
@@ -268,7 +267,7 @@ fn discover_for_provider(
     }
 
     let resolved_bin = paths.resolve_component_bin(&prov.bin);
-    if !posix::is_executable_file(&resolved_bin) {
+    if !anix_os::is_executable_file(&resolved_bin) {
         return ProviderModelsReport {
             id: prov.name.clone(),
             bin: prov.bin.clone(),

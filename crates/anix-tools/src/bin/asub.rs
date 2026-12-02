@@ -7,8 +7,6 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode as StdExitCode, Stdio};
 
@@ -183,7 +181,7 @@ fn main() -> StdExitCode {
         }
     };
 
-    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    let stdin_is_tty = anix_os::isatty(anix_os::StdStream::Stdin);
     if opts.prompt.trim().is_empty() && (stdin_is_tty || opts.is_async) {
         eprintln!("asub: missing prompt\n{USAGE}");
         return ExitCode::UsageError.into();
@@ -202,9 +200,7 @@ fn main() -> StdExitCode {
         }
     };
 
-    let home_dir = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home_dir = anix_os::discover_home_dir().unwrap_or_else(env::temp_dir);
     let cwd = opts
         .cwd
         .clone()
@@ -255,8 +251,8 @@ fn main() -> StdExitCode {
         let dst_wal = match opts.keep_wal.clone() {
             Some(p) => p,
             None => {
-                let p = PathBuf::from(format!(
-                    "/tmp/anix-{}-{}.wal.jsonl",
+                let p = env::temp_dir().join(format!(
+                    "anix-{}-{}.wal.jsonl",
                     sanitize_id(&sub_id),
                     &Uuid::new_v4().simple().to_string()[..8]
                 ));
@@ -358,17 +354,14 @@ fn main() -> StdExitCode {
     );
 
     if opts.is_async {
-        let log_path = PathBuf::from(format!(
-            "/tmp/anix-{}-{}.log",
+        let log_path = env::temp_dir().join(format!(
+            "anix-{}-{}.log",
             sanitize_id(&sub_id),
             &Uuid::new_v4().simple().to_string()[..6]
         ));
-        let log_file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&log_path)
-        {
+        let mut log_opts = OpenOptions::new();
+        log_opts.write(true).create_new(true);
+        let log_file = match anix_os::open_private_file(&mut log_opts, &log_path) {
             Ok(f) => f,
             Err(err) => {
                 eprintln!(
@@ -389,18 +382,7 @@ fn main() -> StdExitCode {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
 
-        // Detach session & close inherited parent `$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` FDs (3..=9)
-        // so the parent shell command returns immediately without holding pipes open.
-        // SAFETY: `pre_exec` invokes only async-signal-safe syscalls (`setsid`, `close`).
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::setsid();
-                for fd in 3..=9 {
-                    let _ = libc::close(fd);
-                }
-                Ok(())
-            });
-        }
+        anix_os::configure_detached_child(&mut cmd);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -496,17 +478,11 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
 fn resolve_anix_bin() -> Result<PathBuf, String> {
     if let Some(explicit) = env_non_empty("ANIX_BIN") {
         let p = PathBuf::from(explicit);
-        if is_executable(&p) {
-            return Ok(p);
+        if let Some(found) = anix_os::resolve_exe_candidate(&p) {
+            return Ok(found);
         }
     }
     if let Ok(exe) = env::current_exe() {
@@ -519,33 +495,29 @@ fn resolve_anix_bin() -> Result<PathBuf, String> {
         for cand_exe in exe_candidates {
             if let Some(dir) = cand_exe.parent() {
                 // Dev build (`target/debug/asub` -> `target/debug/anix`)
-                let sibling = dir.join("anix");
-                if is_executable(&sibling) {
-                    return Ok(sibling);
+                if let Some(found) = anix_os::resolve_exe_candidate(&dir.join("anix")) {
+                    return Ok(found);
                 }
                 // FHS install (`~/.local/libexec/anix/tools/asub` -> `~/.local/bin/anix`)
-                if let Some(prefix) = dir.parent().and_then(Path::parent).and_then(Path::parent) {
-                    let fhs_bin = prefix.join("bin/anix");
-                    if is_executable(&fhs_bin) {
-                        return Ok(fhs_bin);
-                    }
+                if let Some(prefix) = dir.parent().and_then(Path::parent).and_then(Path::parent)
+                    && let Some(found) = anix_os::resolve_exe_candidate(&prefix.join("bin/anix"))
+                {
+                    return Ok(found);
                 }
             }
         }
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join("anix");
-            if is_executable(&cand) {
-                return Ok(cand);
+            if let Some(found) = anix_os::resolve_exe_candidate(&dir.join("anix")) {
+                return Ok(found);
             }
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin/anix");
-        if is_executable(&local_bin) {
-            return Ok(local_bin);
-        }
+    if let Some(home) = anix_os::discover_home_dir()
+        && let Some(found) = anix_os::resolve_exe_candidate(&home.join(".local/bin/anix"))
+    {
+        return Ok(found);
     }
     Err("cannot locate `anix` binary (checked $ANIX_BIN, sibling/FHS prefix, $PATH, ~/.local/bin/anix)".into())
 }

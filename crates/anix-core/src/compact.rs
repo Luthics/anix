@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::config::ResolvedConfig;
 use crate::fd::StderrTracker;
 use crate::hooks::{self, HookError};
-use crate::platform::{self, ChildWaitOutcome, posix};
+use crate::platform::{self, ChildWaitOutcome};
 use crate::provider::{self, ProviderError, ProviderPool};
 use crate::signal::SignalState;
 use crate::strict_modes::{self, StrictModeError};
@@ -225,7 +225,7 @@ pub fn run_full_compaction(
     let sys_node_id = alloc_id();
     let sum_node_id = alloc_id();
 
-    let ts = posix::timestamp_rfc3339_utc();
+    let ts = anix_os::timestamp_rfc3339_utc();
     wal.append(&WalEvent::Checkpoint {
         id: ckpt_node_id,
         parent_id: if tree_mode { parent_head_id } else { None },
@@ -423,7 +423,7 @@ fn run_external_compactor(
             let _ = child.wait();
             return Err(CompactError::Provider(ProviderError::Interrupted(code)));
         }
-        match platform::wait_child_until(&mut child, None, Some(signals.wakeup_fd()))
+        match platform::wait_child_until(&mut child, None, Some(signals.wakeup_handle()))
             .map_err(|e| CompactError::Failed(format!("failed waiting on [compact].bin: {e}")))?
         {
             ChildWaitOutcome::Exited(st) => break st,

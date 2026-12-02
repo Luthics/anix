@@ -9,8 +9,6 @@
 use std::env;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::io::{FromRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,13 +17,13 @@ use anix_proto::TRACE_VERSION;
 use anix_proto::trace::{TraceEnvelope, TraceLevel};
 use serde_json::{Map, Value};
 
-use crate::platform::posix;
+use crate::platform::{self, JournalStream};
 
 #[derive(Debug)]
 enum TraceSink {
     Disabled,
     Fd(File),
-    JournalSock(UnixStream),
+    JournalSock(JournalStream),
 }
 
 #[derive(Debug, Clone)]
@@ -42,16 +40,8 @@ impl Tracer {
     /// immediately BEFORE opening any internal file descriptors (v1.1 §4.1).
     ///
     /// Returns `Err` if `fd` is invalid (`< 3`) or not open and writable.
-    pub fn take_configured_fd(fd: RawFd) -> Result<File, String> {
-        if fd < 3 {
-            return Err(format!("invalid trace fd `{fd}` (must be >= 3)"));
-        }
-        if !posix::fd_is_writable(fd) {
-            return Err(format!("trace fd `{fd}` is not open for writing"));
-        }
-        let _ = posix::set_cloexec(fd);
-        // SAFETY: `fd` was explicitly specified by the caller, verified open & writable, and claimed once.
-        Ok(unsafe { File::from_raw_fd(fd) })
+    pub fn take_configured_fd(fd: i32) -> Result<File, String> {
+        platform::claim_trace_fd(fd)
     }
 
     /// Initialize Tracer from an explicitly claimed trace FD or fallback to `$XDG_RUNTIME_DIR/anix/journal.sock`.
@@ -62,7 +52,7 @@ impl Tracer {
     ) -> Self {
         let agent_name = agent_name.into();
         let pid = std::process::id();
-        let ppid = posix::current_ppid();
+        let ppid = anix_os::current_ppid();
         let env_level = parse_trace_level_env();
 
         if let Some(file) = trace_file {
@@ -76,10 +66,9 @@ impl Tracer {
             };
         }
 
-        if journal_sock.exists()
-            && let Ok(stream) = UnixStream::connect(journal_sock)
+        if let Some(stream) =
+            platform::connect_journal_stream(journal_sock, Duration::from_millis(50))
         {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
             let mut level = env_level.unwrap_or(TraceLevel::Events);
             // Section 9.5: `wire` MUST NEVER be sent to shared `journal.sock`.
             if level == TraceLevel::Wire {
@@ -158,7 +147,7 @@ impl Tracer {
 
         let envelope = TraceEnvelope {
             v: TRACE_VERSION,
-            ts: posix::timestamp_rfc3339_utc(),
+            ts: anix_os::timestamp_rfc3339_utc(),
             pid: self.pid,
             ppid: self.ppid,
             agent: self.agent_name.clone(),

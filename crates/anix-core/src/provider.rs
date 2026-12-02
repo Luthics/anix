@@ -4,10 +4,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +18,9 @@ use thiserror::Error;
 
 use crate::config::{AgentPaths, ProviderConfig};
 use crate::fd::StderrTracker;
-use crate::platform::{self, ChildWaitOutcome, posix};
+use crate::platform::{
+    self, ChildWaitOutcome, InterruptibleLineReader, IsolatedChild, ReadLineOutcome,
+};
 use crate::signal::SignalState;
 use crate::strict_modes::{self, StrictModeError};
 use crate::trace::Tracer;
@@ -85,101 +85,10 @@ pub struct ProviderTurnResult {
     pub finish_reason: String,
 }
 
-/// Event-driven buffered line reader over a child's `stdout` pipe (zero polling).
-struct BufferedStdoutReader {
-    stdout: ChildStdout,
-    buf: Vec<u8>,
-}
-
-enum ReadLineOutcome {
-    Line(String),
-    Eof,
-    TimedOut,
-    SignalWakeup,
-}
-
-impl BufferedStdoutReader {
-    fn new(stdout: ChildStdout) -> Self {
-        Self {
-            stdout,
-            buf: Vec::with_capacity(4096),
-        }
-    }
-
-    fn read_line_until(
-        &mut self,
-        deadline: Instant,
-        signals: &SignalState,
-    ) -> io::Result<ReadLineOutcome> {
-        loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-                if line_bytes.last() == Some(&b'\n') {
-                    line_bytes.pop();
-                }
-                if line_bytes.last() == Some(&b'\r') {
-                    line_bytes.pop();
-                }
-                return Ok(ReadLineOutcome::Line(
-                    String::from_utf8_lossy(&line_bytes).into_owned(),
-                ));
-            }
-
-            if signals.termination_exit_code().is_some() {
-                return Ok(ReadLineOutcome::SignalWakeup);
-            }
-            if Instant::now() >= deadline {
-                return Ok(ReadLineOutcome::TimedOut);
-            }
-
-            match posix::poll_readable_or_signal(
-                self.stdout.as_raw_fd(),
-                signals.wakeup_fd(),
-                Some(deadline),
-            )? {
-                posix::PollFdOutcome::TimedOut => return Ok(ReadLineOutcome::TimedOut),
-                posix::PollFdOutcome::SignalWakeup => {
-                    signals.drain_wakeup();
-                    return Ok(ReadLineOutcome::SignalWakeup);
-                }
-                posix::PollFdOutcome::FdReady => {
-                    let mut chunk = [0u8; 8192];
-                    // SAFETY: `chunk` is a valid writable buffer for `read(2)`.
-                    let n = unsafe {
-                        libc::read(
-                            self.stdout.as_raw_fd(),
-                            chunk.as_mut_ptr().cast(),
-                            chunk.len(),
-                        )
-                    };
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                    if n == 0 {
-                        if !self.buf.is_empty() {
-                            let rem = std::mem::take(&mut self.buf);
-                            return Ok(ReadLineOutcome::Line(
-                                String::from_utf8_lossy(&rem).into_owned(),
-                            ));
-                        }
-                        return Ok(ReadLineOutcome::Eof);
-                    }
-                    self.buf.extend_from_slice(&chunk[..n as usize]);
-                }
-            }
-        }
-    }
-}
-
 struct CoprocessHandle {
-    child: Child,
-    pgid: libc::pid_t,
+    child: IsolatedChild,
     stdin: Option<ChildStdin>,
-    stdout: BufferedStdoutReader,
+    stdout: InterruptibleLineReader,
     stderr_buf: Arc<Mutex<String>>,
 }
 
@@ -192,7 +101,6 @@ impl CoprocessHandle {
         session_id: &str,
         cwd: &Path,
     ) -> io::Result<Self> {
-        let parent_pid = unsafe { libc::getpid() };
         let mut cmd = Command::new(bin_path);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
@@ -208,30 +116,12 @@ impl CoprocessHandle {
             .env("ANIX_PROVIDER_MODE", ProviderMode::Coprocess.as_str())
             .env("ANIX_SESSION_ID", session_id);
 
-        // SAFETY: `pre_exec` invokes only async-signal-safe syscalls to isolate PGID and set PDEATHSIG.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    crate::platform::linux::set_pdeathsig_sigkill(parent_pid)?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent_pid;
-                Ok(())
-            });
-        }
-
-        let mut child = cmd.spawn()?;
-        let pgid = child.id() as libc::pid_t;
-        let stdin = child.stdin.take();
+        let mut child = platform::spawn_isolated_child(&mut cmd, None)?;
+        let stdin = child.take_stdin();
         let stdout_pipe = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| io::Error::other("coprocess stdout pipe missing"))?;
-        let stderr_pipe = child.stderr.take();
+        let stderr_pipe = child.take_stderr();
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let stderr_clone = Arc::clone(&stderr_buf);
@@ -263,9 +153,8 @@ impl CoprocessHandle {
 
         Ok(Self {
             child,
-            pgid,
             stdin,
-            stdout: BufferedStdoutReader::new(stdout_pipe),
+            stdout: InterruptibleLineReader::new(stdout_pipe),
             stderr_buf,
         })
     }
@@ -291,25 +180,17 @@ impl CoprocessHandle {
         // Drop `stdin` to send EOF to the coprocess (v1.1 §9.2).
         drop(self.stdin.take());
         let deadline = Instant::now() + COPROCESS_SHUTDOWN_GRACE;
-        match platform::wait_child_until(&mut self.child, Some(deadline), None) {
+        match self.child.wait_until(Some(deadline), None) {
             Ok(ChildWaitOutcome::Exited(_)) => {}
             _ => {
-                let _ = posix::terminate_child_process_group(
-                    &mut self.child,
-                    self.pgid,
-                    Duration::from_secs(1),
-                );
+                let _ = self.child.terminate_and_wait(Duration::from_secs(1));
             }
         }
     }
 
     fn terminate_now(mut self) {
         drop(self.stdin.take());
-        let _ = posix::terminate_child_process_group(
-            &mut self.child,
-            self.pgid,
-            Duration::from_secs(3),
-        );
+        let _ = self.child.terminate_and_wait(Duration::from_secs(3));
     }
 }
 
@@ -591,7 +472,10 @@ pub fn invoke_provider(
                             RETRY_DELAYS_SEC.len()
                         ));
                     }
-                    if posix::sleep_or_signal(Duration::from_secs(delay), signals.wakeup_fd()) {
+                    if platform::sleep_or_signal(
+                        Duration::from_secs(delay),
+                        signals.wakeup_handle(),
+                    ) {
                         signals.drain_wakeup();
                         if let Some(code) = signals.termination_exit_code() {
                             return Err(ProviderError::Interrupted(code));
@@ -675,7 +559,7 @@ impl TurnAccumulator {
             last_error: None,
             last_delta_ts: None,
             in_dim_ansi: false,
-            is_tty_stderr: posix::isatty(2),
+            is_tty_stderr: anix_os::isatty(anix_os::StdStream::Stderr),
             render_stderr: stream_to_stderr && stderr_mode == StderrMode::Auto,
             text_stream_mode,
             wrote_stdout_direct: false,
@@ -704,7 +588,7 @@ impl TurnAccumulator {
         match event {
             ProviderEvent::ReasoningDelta { text: delta } => {
                 self.reasoning.push_str(&delta);
-                self.last_delta_ts = Some(posix::timestamp_rfc3339_utc());
+                self.last_delta_ts = Some(anix_os::timestamp_rfc3339_utc());
                 if self.text_stream_mode != TextStreamMode::Silent {
                     tracer.emit_delta("reasoning_delta", &delta);
                     self.write_stderr_delta(&delta, stderr_tracker);
@@ -713,7 +597,7 @@ impl TurnAccumulator {
             }
             ProviderEvent::TextDelta { text: delta } => {
                 self.text.push_str(&delta);
-                self.last_delta_ts = Some(posix::timestamp_rfc3339_utc());
+                self.last_delta_ts = Some(anix_os::timestamp_rfc3339_utc());
                 if self.text_stream_mode != TextStreamMode::Silent {
                     tracer.emit_delta("text_delta", &delta);
                 }
@@ -999,7 +883,7 @@ fn run_coprocess_attempt(
         }
     }
 
-    signals.set_active_child_pgid(handle.pgid);
+    signals.set_active_child(handle.child.group_id());
 
     let idle_timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
     let mut idle_deadline = started + idle_timeout + CORE_IDLE_GRACE;
@@ -1014,7 +898,12 @@ fn run_coprocess_attempt(
             interrupted = Some(code);
             break;
         }
-        match handle.stdout.read_line_until(idle_deadline, signals) {
+        match handle.stdout.read_line_until(
+            idle_deadline,
+            signals.wakeup_handle(),
+            || signals.termination_exit_code().is_some(),
+            || signals.drain_wakeup(),
+        ) {
             Ok(ReadLineOutcome::Line(line)) => {
                 match acc.consume_line(&line, stderr_tracker, tracer) {
                     ConsumeOutcome::Ignored => {}
@@ -1046,7 +935,7 @@ fn run_coprocess_attempt(
     }
 
     acc.finish_stderr_stream(stderr_tracker);
-    signals.clear_active_child_pgid();
+    signals.clear_active_child();
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if interrupted.is_some() {
@@ -1193,7 +1082,6 @@ fn run_oneshot_attempt(
     tracer: &mut Tracer,
 ) -> Result<ProviderTurnResult, Box<SingleAttemptFailure>> {
     let started = Instant::now();
-    let parent_pid = unsafe { libc::getpid() };
 
     let mut cmd = Command::new(bin_path);
     cmd.current_dir(cwd)
@@ -1210,23 +1098,7 @@ fn run_oneshot_attempt(
         .env("ANIX_PROVIDER_MODE", ProviderMode::Oneshot.as_str())
         .env("ANIX_SESSION_ID", session_id);
 
-    // SAFETY: `pre_exec` invokes only async-signal-safe syscalls to isolate PGID and set PDEATHSIG.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            #[cfg(target_os = "linux")]
-            {
-                crate::platform::linux::set_pdeathsig_sigkill(parent_pid)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = parent_pid;
-            Ok(())
-        });
-    }
-
-    let mut child = match cmd.spawn() {
+    let mut child = match platform::spawn_isolated_child(&mut cmd, None) {
         Ok(c) => c,
         Err(err) => {
             return Err(Box::new(SingleAttemptFailure {
@@ -1246,19 +1118,18 @@ fn run_oneshot_attempt(
         }
     };
 
-    let child_pgid = child.id() as libc::pid_t;
-    signals.set_active_child_pgid(child_pgid);
+    signals.set_active_child(child.group_id());
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.take_stdin() {
         let payload = ir_jsonl.as_bytes().to_vec();
         thread::spawn(move || {
             let _ = stdin.write_all(&payload);
         });
     }
 
-    let Some(stdout_pipe) = child.stdout.take() else {
+    let Some(stdout_pipe) = child.take_stdout() else {
         let _ = signals.terminate_active_child_and_wait(&mut child);
-        signals.clear_active_child_pgid();
+        signals.clear_active_child();
         return Err(Box::new(SingleAttemptFailure {
             code: "stdout_missing".into(),
             message: "provider stdout pipe missing".into(),
@@ -1274,7 +1145,7 @@ fn run_oneshot_attempt(
             elapsed_ms: started.elapsed().as_millis() as u64,
         }));
     };
-    let stderr_pipe = child.stderr.take();
+    let stderr_pipe = child.take_stderr();
     let stderr_handle = thread::spawn(move || {
         let mut s = String::new();
         if let Some(mut p) = stderr_pipe {
@@ -1283,7 +1154,7 @@ fn run_oneshot_attempt(
         s
     });
 
-    let mut reader = BufferedStdoutReader::new(stdout_pipe);
+    let mut reader = InterruptibleLineReader::new(stdout_pipe);
     let idle_timeout = Duration::from_secs(provider_cfg.timeout_sec.max(1));
     let mut idle_deadline = started + idle_timeout + CORE_IDLE_GRACE;
     let mut acc = TurnAccumulator::new(stderr_mode, stream_to_stderr, text_stream_mode);
@@ -1297,7 +1168,12 @@ fn run_oneshot_attempt(
             status_override = Some(signals.terminate_active_child_and_wait(&mut child));
             break;
         }
-        match reader.read_line_until(idle_deadline, signals) {
+        match reader.read_line_until(
+            idle_deadline,
+            signals.wakeup_handle(),
+            || signals.termination_exit_code().is_some(),
+            || signals.drain_wakeup(),
+        ) {
             Ok(ReadLineOutcome::Line(line)) => {
                 if acc.consume_line(&line, stderr_tracker, tracer) != ConsumeOutcome::Ignored {
                     idle_deadline = Instant::now() + idle_timeout + CORE_IDLE_GRACE;
@@ -1333,11 +1209,7 @@ fn run_oneshot_attempt(
                 interrupted = Some(code);
                 break signals.terminate_active_child_and_wait(&mut child);
             }
-            match platform::wait_child_until(
-                &mut child,
-                Some(reap_deadline),
-                Some(signals.wakeup_fd()),
-            ) {
+            match child.wait_until(Some(reap_deadline), Some(signals.wakeup_handle())) {
                 Ok(ChildWaitOutcome::Exited(st)) => break Ok(st),
                 Ok(ChildWaitOutcome::SignalWakeup) => {
                     signals.drain_wakeup();
@@ -1351,7 +1223,7 @@ fn run_oneshot_attempt(
             }
         },
     };
-    signals.clear_active_child_pgid();
+    signals.clear_active_child();
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if interrupted.is_some() {

@@ -15,7 +15,6 @@ use anix_proto::ir::{IrMessage, IrStream, OutputMode, StderrMode};
 use serde_json::json;
 use thiserror::Error;
 
-use crate::platform::posix;
 use crate::strict_modes::{self, StrictModeError};
 
 const DEFAULT_TOOL_HOOK_TIMEOUT_SEC: u64 = 10;
@@ -120,7 +119,7 @@ fn collect_pre_context_hooks(hooks_dir: &Path) -> BTreeMap<String, HookEntry> {
         }
         if strict_modes::is_hook_mask(&path) {
             map.insert(name, HookEntry::Masked);
-        } else if posix::is_executable_file(&path) {
+        } else if anix_os::is_executable_file(&path) {
             map.insert(
                 name,
                 HookEntry::External {
@@ -546,7 +545,7 @@ fn collect_executable_hooks(dir: &Path) -> Vec<(String, PathBuf)> {
         if strict_modes::is_hook_mask(&path) {
             continue;
         }
-        if posix::is_executable_file(&path) {
+        if anix_os::is_executable_file(&path) {
             map.insert(name, path);
         }
     }

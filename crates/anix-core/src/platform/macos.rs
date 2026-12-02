@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use super::{ChildWaitOutcome, PlatformCapabilities, SandboxPolicy, posix};
+use super::{ChildWaitOutcome, PlatformCapabilities, SandboxPolicy, WakeupHandle, posix};
 
 pub fn probe_capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
@@ -52,8 +52,9 @@ pub unsafe fn apply_prepared_sandbox_in_child(_sb: &PreparedSandbox) -> io::Resu
 pub fn wait_child_until(
     child: &mut Child,
     deadline: Option<Instant>,
-    sig_fd: Option<RawFd>,
+    wakeup: Option<WakeupHandle>,
 ) -> io::Result<ChildWaitOutcome> {
+    let sig_fd = wakeup.map(WakeupHandle::as_raw_fd);
     if let Some(st) = child.try_wait()? {
         return Ok(ChildWaitOutcome::Exited(st));
     }
@@ -223,7 +224,8 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
-    pub fn watch(dir: &Path, sig_fd: Option<RawFd>) -> io::Result<Self> {
+    pub fn watch(dir: &Path, wakeup: Option<WakeupHandle>) -> io::Result<Self> {
+        let sig_fd = wakeup.map(WakeupHandle::as_raw_fd);
         let cpath = CString::new(dir.as_os_str().as_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/anix-os",
     "crates/anix-proto",
     "crates/anix-core",
     "crates/msh",
@@ -17,6 +18,7 @@ repository = "https://github.com/Luthics/anix"
 authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 
 [workspace.dependencies]
+anix-os = { path = "crates/anix-os" }
 anix-proto = { path = "crates/anix-proto" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

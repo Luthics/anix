@@ -12,18 +12,15 @@
 //!   writes diagnostic to stderr and exits `75` (`EX_TEMPFAIL`), signaling `anix` to abort with `75`.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode as StdExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anix_proto::exit_code::ExitCode;
 use serde::Serialize;
-use uuid::Uuid;
 
 const DEFAULT_SAFE_COMMANDS: &[&str] = &[
     "ls",
@@ -206,12 +203,7 @@ fn main() -> StdExitCode {
             let mut exec_args = shell_args;
             exec_args[cmd_idx] = final_cmd;
             let resolved_shell = resolve_bin(&shell_spec);
-            let err = Command::new(&resolved_shell).args(&exec_args).exec();
-            eprintln!(
-                "anix-approve: failed to exec `{}`: {err}",
-                resolved_shell.display()
-            );
-            ExitCode::RuntimeError.into()
+            anix_os::exec_or_run(&resolved_shell, &exec_args, "anix-approve")
         }
         Decision::DenyToModel(msg) => {
             println!("{msg}");
@@ -282,7 +274,7 @@ fn run_external_decider(
     let cwd = env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let ppid = unsafe { libc::getppid() as u32 };
+    let ppid = anix_os::current_ppid();
     let payload = DeciderInput {
         v: 1,
         cmd: cmd_str,
@@ -395,20 +387,12 @@ fn run_external_decider(
 }
 
 fn prompt_dev_tty(cmd: &str) -> Decision {
-    let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+    let Ok((tty_in, mut writer)) = anix_os::open_interactive_tty() else {
         return Decision::AbortTempFail(format!(
-            "approval=ask requires interactive /dev/tty (Fail-Closed); blocked command: {cmd}"
+            "approval=ask requires interactive TTY (Fail-Closed); blocked command: {cmd}"
         ));
     };
-    let mut writer = match tty.try_clone() {
-        Ok(w) => w,
-        Err(_) => {
-            return Decision::AbortTempFail(format!(
-                "failed to clone /dev/tty; blocked command: {cmd}"
-            ));
-        }
-    };
-    let mut reader = BufReader::new(tty);
+    let mut reader = BufReader::new(tty_in);
 
     loop {
         let _ = writeln!(writer, "\n[anix-approve] Execute command:");
@@ -465,12 +449,8 @@ fn prompt_dev_tty(cmd: &str) -> Decision {
 }
 
 fn edit_command_in_editor(cmd: &str) -> std::io::Result<Option<String>> {
-    let tmp_path = PathBuf::from(format!("/tmp/anix_edit_{}.sh", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
+    let (tmp_path, mut file) =
+        anix_os::create_tmp_0600("anix_edit", anix_os::default_script_ext())?;
     file.write_all(cmd.as_bytes())?;
     if !cmd.ends_with('\n') {
         file.write_all(b"\n")?;
@@ -481,18 +461,9 @@ fn edit_command_in_editor(cmd: &str) -> std::io::Result<Option<String>> {
     let editor = env::var("EDITOR")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "vi".into());
+        .unwrap_or_else(|| anix_os::default_editor().to_owned());
 
-    let tty_in = OpenOptions::new().read(true).open("/dev/tty")?;
-    let tty_out = OpenOptions::new().write(true).open("/dev/tty")?;
-    let tty_err = OpenOptions::new().write(true).open("/dev/tty")?;
-
-    let status = Command::new(&editor)
-        .arg(&tmp_path)
-        .stdin(Stdio::from(tty_in))
-        .stdout(Stdio::from(tty_out))
-        .stderr(Stdio::from(tty_err))
-        .status();
+    let status = anix_os::run_editor_on_tty(&editor, &tmp_path);
 
     let edited = fs::read_to_string(&tmp_path).ok();
     let _ = fs::remove_file(&tmp_path);
@@ -511,43 +482,34 @@ fn edit_command_in_editor(cmd: &str) -> std::io::Result<Option<String>> {
 }
 
 fn resolve_bin(spec: &str) -> PathBuf {
-    if spec.contains('/') {
+    if spec.contains('/') || spec.contains('\\') {
         if let Some(rest) = spec.strip_prefix("~/")
-            && let Some(home) = env::var_os("HOME")
+            && let Some(home) = anix_os::discover_home_dir()
         {
-            return PathBuf::from(home).join(rest);
+            return home.join(rest);
         }
         return PathBuf::from(spec);
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join(spec);
-            if is_executable(&cand) {
-                return cand;
+            if let Some(found) = anix_os::resolve_exe_candidate(&dir.join(spec)) {
+                return found;
             }
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let libexec = PathBuf::from(home).join(".local/libexec/anix").join(spec);
-        if is_executable(&libexec) {
-            return libexec;
-        }
+    if let Some(home) = anix_os::discover_home_dir()
+        && let Some(found) =
+            anix_os::resolve_exe_candidate(&home.join(".local/libexec/anix").join(spec))
+    {
+        return found;
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
+        && let Some(found) = anix_os::resolve_exe_candidate(&dir.join(spec))
     {
-        let sibling = dir.join(spec);
-        if is_executable(&sibling) {
-            return sibling;
-        }
+        return found;
     }
     PathBuf::from(spec)
-}
-
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
 }
 
 fn matches_safe_commands(cmd: &str, safe_commands: &[String]) -> bool {

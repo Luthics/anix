@@ -1,25 +1,38 @@
-//! Cross-platform POSIX abstractions, pure event-driven wait primitives (`pidfd`/`epoll` on Linux,
-//! `kqueue` on macOS/BSD), and Linux ≥ 5.13 kernel enhancements (v1.1 §§6.3 & 10.2).
+//! Cross-platform OS runtime abstraction boundary for `anix-core`.
+//!
+//! Isolates all OS-specific primitives (signals/self-pipe wakeup, isolated process groups /
+//! Job Objects, side-channel pipes / Named Pipes, event-driven child waits, directory watchers,
+//! trace FD/socket sinks, and optional Linux Landlock sandboxing) behind one clean boundary so
+//! all business modules stay OS-agnostic.
 
-use std::io;
-use std::os::unix::io::RawFd;
+use std::fmt;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::time::Instant;
 
-pub mod posix;
+#[cfg(unix)]
+mod posix;
 
 #[cfg(target_os = "linux")]
-pub mod linux;
+mod linux;
 
-#[cfg(not(target_os = "linux"))]
-pub mod macos;
+#[cfg(all(unix, not(target_os = "linux")))]
+mod macos;
 
 #[cfg(target_os = "linux")]
 pub use linux::{DirWatcher, PreparedSandbox};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub use macos::{DirWatcher, PreparedSandbox};
+
+#[cfg(unix)]
+pub use posix::{
+    InterruptibleLineReader, IsolatedChild, JournalStream, ProcessGroupId, ShellSideChannels,
+    SignalBackend, WakeupHandle, claim_trace_fd, connect_journal_stream,
+    create_shell_side_channels, drain_inherited_extra_fds, probe_side_channel_relay,
+    read_stdin_interruptible, sleep_or_signal, spawn_isolated_child,
+};
 
 /// Landlock sandbox enforcement policy (Section 10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,22 +59,55 @@ pub enum ChildWaitOutcome {
     SignalWakeup,
 }
 
-/// Event-driven wait for `child` to exit, `deadline` to expire, or `sig_fd` to become readable.
+/// Result of an event-driven, deadline-bounded line read from a child's stdout stream.
+#[derive(Debug)]
+pub enum ReadLineOutcome {
+    Line(String),
+    Eof,
+    TimedOut,
+    SignalWakeup,
+}
+
+/// Result of `anix --doctor` side-channel relay self-test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideChannelProbe {
+    pub ok: bool,
+    pub ok_message: &'static str,
+    pub fail_message: &'static str,
+    pub fix_hint: &'static str,
+}
+
+/// Parent-side readers for a shell child's `$ANIX_OUT`, `$ANIX_ERR`, and `$ANIX_CTL` channels.
+pub struct SideChannelReaders {
+    pub out: Option<Box<dyn Read + Send>>,
+    pub err: Box<dyn Read + Send>,
+    pub ctl: Box<dyn Read + Send>,
+}
+
+impl fmt::Debug for SideChannelReaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SideChannelReaders")
+            .field("out_mounted", &self.out.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Event-driven wait for `child` to exit, `deadline` to expire, or `wakeup` to fire.
 ///
 /// Uses `pidfd_open + epoll` on Linux and `kqueue (EVFILT_PROC / NOTE_EXIT)` on macOS/BSD
 /// with exact remaining timeout (zero fixed-interval polling, v1.1 §6.3).
 pub fn wait_child_until(
     child: &mut Child,
     deadline: Option<Instant>,
-    sig_fd: Option<RawFd>,
+    wakeup: Option<WakeupHandle>,
 ) -> io::Result<ChildWaitOutcome> {
     #[cfg(target_os = "linux")]
     {
-        linux::wait_child_until(child, deadline, sig_fd)
+        linux::wait_child_until(child, deadline, wakeup)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        macos::wait_child_until(child, deadline, sig_fd)
+        macos::wait_child_until(child, deadline, wakeup)
     }
 }
 
@@ -71,13 +117,13 @@ pub fn probe_capabilities() -> PlatformCapabilities {
     {
         linux::probe_capabilities()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         macos::probe_capabilities()
     }
 }
 
-/// Prepare Landlock rules (if enabled) in parent process prior to `fork()`.
+/// Prepare Landlock rules (if enabled) in parent process prior to spawning shell children.
 pub fn prepare_sandbox(
     policy: SandboxPolicy,
     cwd: &Path,
@@ -87,7 +133,7 @@ pub fn prepare_sandbox(
     {
         linux::prepare_sandbox(policy, cwd, runtime_dir)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         macos::prepare_sandbox(policy, cwd, runtime_dir)
     }
@@ -97,13 +143,14 @@ pub fn prepare_sandbox(
 ///
 /// # Safety
 /// Must be called after `fork()` in child process prior to `execve()`.
-pub unsafe fn apply_prepared_sandbox_in_child(sb: &PreparedSandbox) -> io::Result<()> {
+#[cfg(unix)]
+pub(super) unsafe fn apply_prepared_sandbox_in_child(sb: &PreparedSandbox) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: Delegated to Linux Landlock syscalls in child context.
         unsafe { linux::apply_prepared_sandbox_in_child(sb) }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: No-op on non-Linux.
         unsafe { macos::apply_prepared_sandbox_in_child(sb) }
@@ -117,6 +164,7 @@ mod tests {
     #[test]
     fn probes_platform_capabilities() {
         let caps = probe_capabilities();
+        #[cfg(unix)]
         assert!(
             caps.dev_fd_available,
             "/dev/fd must exist on POSIX platforms"

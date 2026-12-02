@@ -1,0 +1,19 @@
+[package]
+name = "anix-os"
+description = "Shared Layer 0 OS abstraction primitives for `anix-core`, `anix-tools`, and `msh`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+time.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

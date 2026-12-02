@@ -40,10 +40,10 @@ path = "src/bin/anix-hook.rs"
 workspace = true
 
 [dependencies]
+anix-os.workspace = true
 anix-proto.workspace = true
 clap.workspace = true
 image.workspace = true
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

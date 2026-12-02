@@ -4,12 +4,8 @@
 //! `/tmp/msh_<uuid>.log` (mode `0600`) and replaced with `exit_code`, head 20
 //! lines, omitted statistics, tail 20 lines, and full log path.
 
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-
-use uuid::Uuid;
 
 pub const DEFAULT_MAX_LINES: usize = 200;
 pub const DEFAULT_MAX_BYTES: usize = 8192;
@@ -98,12 +94,7 @@ pub fn fold_if_needed(
 }
 
 fn write_secure_tmp_log(text: &str) -> std::io::Result<PathBuf> {
-    let path = PathBuf::from(format!("/tmp/msh_{}.log", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let (path, mut file) = anix_os::create_tmp_0600("msh", "log")?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
     Ok(path)
