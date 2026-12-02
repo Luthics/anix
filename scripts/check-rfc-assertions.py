@@ -70,12 +70,12 @@ def run_witnesses(root, cases, *, on_results=None):
 
         return visit
 
-    passed = set()
+    passed = {}
 
     class WitnessResult(unittest.TextTestResult):
         def addSuccess(self, test):
             super().addSuccess(test)
-            passed.add(test.id())
+            passed[test.id()] = getattr(test, "issue_observations", {})
 
     previous = sys.gettrace()
     try:
@@ -92,7 +92,7 @@ def run_witnesses(root, cases, *, on_results=None):
                     verified.discard(key)
                     errors.append(f"{case.path}:{line} §{id_} {case.name}: assertion did not execute")
     if on_results is not None:
-        on_results(verified)
+        on_results(verified, observations={key: passed[selected[key]] for key in verified if passed[selected[key]]})
     if errors:
         raise ValueError("\n".join(errors))
     if not result.wasSuccessful() or result.skipped or result.expectedFailures:

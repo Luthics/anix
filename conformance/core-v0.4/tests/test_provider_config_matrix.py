@@ -163,6 +163,7 @@ class ProviderConfigMatrix(unittest.TestCase):
     def test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup(self):
         seed = self.run_cli("seed", "-c", self.wal)
         self.assertEqual(seed.returncode, 0, seed.stderr)
+        by_source = {}
         for source, script in (("plain", "fixture"), ("frontmatter", "---\nparams: {k: from-script}\n---\nfixture")):
             self.agent.write_text(script)
             aliases = {}
@@ -197,7 +198,12 @@ class ProviderConfigMatrix(unittest.TestCase):
                     observations[label] = value if "--param" in options and result.returncode == 0 else (mode or result.returncode)
             # RFC-ASSERT §3.1-29
             self.assertEqual((aliases["q-first"], aliases["q-last"]), (aliases["quiet-first"], aliases["quiet-last"]))
+            by_source[source] = observations
             print(f"duplicate CLI observations ({source}) " + json.dumps(observations, sort_keys=True), flush=True)
+        if by_source["plain"] == by_source["frontmatter"]:
+            by_source = {"两种脚本": by_source["plain"]}
+        self.issue_observations = {27: "同层冲突规则待 RFC 明确。 " + "。 ".join(
+            source + " " + ", ".join(f"{k}={v}" for k, v in observed.items()) for source, observed in by_source.items())}
 
     # RFC §3.1-30 — 参数列表中只有一项缺少等号或键，交换它与合法项的位置；整次配置应在调用驱动前失败。
     # RFC §3.3-23 — CLI 选中未定义 Provider 或空模型时，即使较低层可用也应报错；新 WAL 不创建，已有历史不改变。

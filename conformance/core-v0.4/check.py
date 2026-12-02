@@ -100,9 +100,10 @@ def main():
                 report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document.as_posix()}?plain=1")
             print("\n</details>", file=out)
 
-        def report(verified):
+        def report(verified, *, observations):
             with open(summary, "a", encoding="utf-8") as out:
-                report_issue_results(out, requirements, cases, verified, repo, f"{repo}/blob/{harness}/{suite_path}")
+                report_issue_results(out, requirements, cases, verified, repo, f"{repo}/blob/{harness}/{suite_path}",
+                                     observations=observations)
     build = ["cargo", "build", "--locked", "--workspace", "--bins", "--message-format=json-render-diagnostics"]
     if args.musl_target:
         build.extend(("--release", "--target", args.musl_target))

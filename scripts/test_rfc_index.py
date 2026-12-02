@@ -228,11 +228,13 @@ class IndexChecks(unittest.TestCase):
                 # RFC §3.3-01 — 两个条款共享一个通过的用例。
                 # RFC §3.3-02 — 第二个条款还关联另一个 issue。
                 def test_green(self):
+                    self.issue_observations = {17: "written | one\\n<two>"}
                     # RFC-ASSERT §3.3-01, §3.3-02
                     self.assertEqual(self.id().split(".")[-1], "test_green")
 
                 # RFC §3.3-01 — 一个成功子测试不能掩盖另一个失败的子测试。
                 def test_partial(self):
+                    self.issue_observations = {17: "partial evidence"}
                     for value in (1, 2):
                         with self.subTest(value=value):
                             # RFC-ASSERT §3.3-01
@@ -240,6 +242,7 @@ class IndexChecks(unittest.TestCase):
 
                 # RFC §3.3-01 — 执行过标记断言仍要识别被跳过的子测试。
                 def test_skipped(self):
+                    self.issue_observations = {17: "skipped evidence"}
                     # RFC-ASSERT §3.3-01
                     self.assertTrue(self.id())
                     with self.subTest(stage=2):
@@ -247,6 +250,7 @@ class IndexChecks(unittest.TestCase):
 
                 # RFC §3.3-01 — unittest 返回成功但标记断言未执行。
                 def test_missing(self):
+                    self.issue_observations = {17: "missing witness"}
                     return
                     # RFC-ASSERT §3.3-01
                     self.assertTrue(self.id())
@@ -270,6 +274,11 @@ class IndexChecks(unittest.TestCase):
         self.assertIn(f"/suite/tests/{source.name}#L", rows[0][3])
         self.assertTrue(all(f"[`test_{name}`]" in rows[0][4] for name in ("partial", "skipped", "missing")))
         self.assertEqual(rows[1][4].strip(), "—")
+        self.assertEqual(rows[0][5].strip(), "written &#124; one &lt;two&gt;")
+        self.assertEqual(rows[1][5].strip(), "—")
+        with self.assertRaisesRegex(ValueError, "issue #99 has no matching RFC requirement link"):
+            green = next(key for key, case in cases.items() if case.name == "test_green")
+            render({green}, observations={green: {99: "unlinked"}})
 
     def test_local_helper_links_only_count_when_the_owning_test_executes_them(self):
         template = self.source.read_text().replace(

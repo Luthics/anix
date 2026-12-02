@@ -577,6 +577,86 @@ with socket.socket(socket.AF_UNIX) as gate:
                                       self.wal.read_bytes().startswith(prefix)),
                                      (True, True, [(origin["turn_id"], origin["parent_id"], "kept summary")], True))
 
+    # RFC §6.2-20 — #40 原始输入为 t3/first 与 t1/second。分别单发、合发与反序合发，在真实 CTL 写端旁留存同一份字节。
+    # RFC §5.1-32 — 单发时 t3 切到发起工具调用的 t2，t1 切到首个用户节点；对每个实际落盘的摘要检查对齐点和父节点。
+    # RFC §8.4-40 — 对照本轮 WAL 逐条核对 fold 事件；Trace 如给出节点或父节点 ID，应能回指对应记录。
+    # RFC §5.2-66 — 用活跃父链推导冻结前缀、用户原文与可见摘要，再把下一次模型请求同独立进程的重放逐条比较。
+    def test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history(self):
+        self.mask_contract_hook()
+        self.script({"shell": "/bin/sh"}, prompt="frozen prefix")
+        summaries = {3: "first", 1: "second"}
+        responses = self.root / "responses.json"
+        observations = {}
+        for turns in ((3,), (1,), (3, 1), (1, 3)):
+            with self.subTest(turns=turns):
+                label = "-".join(map(str, turns))
+                wal = self.root / (label + ".wal")
+                submitted = self.root / (label + ".jsonl")
+                frames = [json.dumps({"op": "fold", "from_turn": t, "summary": summaries[t]}) for t in turns]
+                cmd = "printf '%s\\n' " + shlex.join(frames) + ' | tee ' + shlex.quote(str(submitted)) + ' > "$ANIX_CTL"'
+                responses.write_text(json.dumps([tool_frames(cmd, "publish-folds"), text_frames("after folds")]))
+                result = self.invoke("-q", "-c", wal, "--no-compact", args=("origin",))
+                # RFC-ASSERT §6.2-20
+                self.assertEqual(submitted.read_bytes(), ("\n".join(frames) + "\n").encode())
+                rows = self.records(wal)
+                user, = [r for r in rows if r.get("role") == "user"]
+                call, = [r for r in rows if r.get("tool_calls")]
+                folds = [r for r in rows if r["type"] == "fold"]
+                recorded = [r["summary"] for r in folds]
+                expected = {"first": (2, call["parent_id"]), "second": (1, user["parent_id"])}
+                # The RFC specifies each committed fold. #40 separately asks how two valid frames
+                # are resolved. Keep the submitted order and the committed order as distinct evidence.
+                # RFC-ASSERT §5.1-32
+                self.assertEqual([(r["from_turn"], r["parent_id"]) for r in folds], [expected[s] for s in recorded])
+                self.assertEqual(len(recorded), len(set(recorded)))
+                self.assertTrue(set(recorded) <= {summaries[t] for t in turns})
+                if len(turns) == 1:
+                    # RFC-ASSERT §5.1-32
+                    self.assertEqual((result.returncode, recorded), (0, [summaries[turns[0]]]), result.stderr)
+                trace = self.records(self.trace)
+                events = [e for e in trace if e["type"] == "fold"]
+                # RFC-ASSERT §8.4-40
+                self.assertEqual([(e.get("node_id", r["id"]), e.get("parent_id", r["parent_id"]))
+                                  for e, r in zip(events, folds, strict=True)],
+                                 [(r["id"], r["parent_id"]) for r in folds])
+                checked = subprocess.run([self.binary, "fsck", wal], env=self.env, capture_output=True, timeout=5)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                observations[turns] = (recorded, result.returncode)
+                if result.returncode:
+                    self.assertTrue(result.stderr or any(e["type"] == "error" for e in trace))
+                    continue
+                self.assertEqual(result.stdout, b"after folds")
+                tool, = [r for r in rows if r.get("tool_call_id") == "publish-folds"]
+                self.assertEqual((user["turn_id"], call["turn_id"], tool["turn_id"]), (1, 2, 3))
+                live = self.records(self.calls)[-1]["ir"][1:]
+                final = rows[-1]
+                self.assertEqual((final["role"], final["text"]), ("assistant", "after folds"))
+                by_id = {r["id"]: r for r in rows}
+                lineage = []
+                node = final
+                while "parent_id" in node:
+                    self.assertLess(node["parent_id"], node["id"])
+                    node = by_id[node["parent_id"]]
+                    lineage.append(node)
+                active = [r["summary"] for r in reversed(lineage) if r["type"] == "fold"]
+                users = [m["text"] for m in live if m["role"] == "user"]
+                # RFC-ASSERT §5.2-66
+                self.assertEqual(([m["text"] for m in live if m["role"] == "system"], "origin" in users,
+                                  [s for text in users for s in summaries.values() if s in text]),
+                                 (["frozen prefix"], user in lineage, active))
+                responses.unlink()
+                self.success("-q", "-c", wal, "--no-compact", args=("replay",))
+                replay = self.records(self.calls)[0]["ir"][1:]
+                # RFC-ASSERT §5.2-66
+                self.assertEqual((replay[:-2], [m["text"] for m in replay[-2:]]), (live, ["after folds", "replay"]))
+        if (3, 1) in observations:
+            matched = observations[(3, 1)] == (["first", "second"], 0)
+            verdict = "已满足" if matched else "未满足"
+            outcomes = ["→".join(map(str, turns)) + f" 实写 {','.join(recorded) or '无'}（退出 {code}）"
+                        for turns, (recorded, code) in observations.items()]
+            self.issue_observations = {40: f"{verdict}原单要求的 3→1 依次落盘 first、second。 " + "。 ".join(outcomes)}
+            print("fold frames #40 " + self.issue_observations[40], flush=True)
+
     # RFC §5.1-11 — 第二次折叠包含第一次摘要及其已折叠用量。五个字段按独立账目相加且不会重复累计。
     # RFC §5.2-28 — 同一 WAL 选择最新、第一次折叠或原始叶子后，各自恢复正确摘要与分支用量。
     # RFC §8.2-13 — 真实嵌套自动/手工折叠前后的 Provider 用量按包含式五字段原样聚合。

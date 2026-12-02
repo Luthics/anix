@@ -258,6 +258,7 @@
 5.1-29	边界校验	零和最大整数两个越界范围不妨碍合法邻帧回挂既有祖先	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor #3
 5.1-30	活跃分支维护单调递增 `turn_id`	检查点之后仅剩四个可用锚点时，子分支能完成一组真实工具调用并用尽这四个值	!test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
 5.1-31	活跃分支维护单调递增 `turn_id`	普通助理消息已占据最大值，默认、显式选叶及跨文件续跑不能复用锚点发起下一轮	!test_exhausted_turn_anchor_stops_only_its_selected_lineage #18
+5.1-32	边界校验 + 工具对闭合对齐后	同一工具中两条独立合法的折叠分别单发核对 t3 对齐至 t2、t1 保持，合发时逐个检查实际节点的祖先和摘要	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks !test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor !test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
@@ -317,6 +318,7 @@
 5.2-63	每个分支拥有独立文件与独立 `flock`	三个并发写入者按指定顺序独立提交，仅各自文件发生追加；重新开启时精确核对三份完整对话	!test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
 5.2-64	互不阻塞、零全量拷贝	从两个历史兄弟叶多级分叉，逐文件核对唯一节点、绝对源路径及叶 ID，所有文件保持原字节	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
 5.2-65	支持多级 `branch_base` 链	祖先暂时缺失时两个孙文件的 fsck 均失败，恢复后从不同目录检视仅含对应分支历史	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
+5.2-66	`fold` 通过 `parent_id` 直接回挂祖先节点	用 WAL 父链预测合发折叠后的可见消息，对照实际推理和独立进程续跑	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt !test_ctrl_c_reaps_a_provider_after_stdout_eof_and_restores_the_pipeline #35
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -377,9 +379,10 @@
 6.2-14	单行 UTF-8 JSONL 控制帧	独立读端核对真实 msh 发送的单行 hold 帧与关联 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
 6.2-15	收到对应 `Anix-In-Reply-To: <id>` 消息	已失效租约的迟到回复作为普通信处理，并保持另一个租约活跃	!test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease
 6.2-16	超时自动合成 `hold-expired` 事件唤醒模型	推理占用期间过期的租约产生一条唤醒，随后回信内容也进入模型	!test_reply_arriving_after_deadline_cannot_cancel_expiry_during_inference #105
-6.2-17	单行 UTF-8 JSONL 控制帧	同一工具通过真实控制管道发送合法与越界折叠，交换顺序仍只应用合法帧	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor #40
+6.2-17	单行 UTF-8 JSONL 控制帧	同一工具通过真实控制管道发送合法与越界折叠，交换顺序仍只应用合法帧	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor
 6.2-18	单行 UTF-8 JSONL 控制帧	UTF-8 非法、JSON 损坏、超长和 EOF 截断帧都不进入 WAL 或 Provider，后续有效附件顺序稳定	!test_malformed_control_lines_do_not_consume_the_following_valid_frames
 6.2-19	单帧上限 64 KB	使用等长的 Plan 和 Media，比较跨 64,000 与 65,536 两个口径的接受判定	!test_plan_updates_keep_pipe_order_at_the_control_frame_size_boundary #14 #134
+6.2-20	尾部折叠帧（`fold`）	分别单发并合发 t3 与 t1 两条合法帧，保存控制管道原始输入，登记两种排列实际提交哪些摘要	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
 7.1-01	默认路径 `${XDG_CONFIG_HOME:-$HOME/.config}/anix/config.toml`（可由 `--config` 或 `$ANIX_CONFIG` 显式覆盖），未知字段 Fail-Closed 退出 `2`：	以不同配置文件的模型标签识别生效来源	!test_config_selection_observed_at_driver
 7.1-02	未知字段 Fail-Closed	逐个 TOML 配置层注入无效键并断言启动拒绝	!test_config_unknown_keys_are_rejected_at_each_schema_level #29 #56
 7.1-03	# provider = "openai-responses"	以两种独立离线驱动核对摘要 Provider 和模型的缺省及覆写路由	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
@@ -486,6 +489,7 @@
 8.4-37	显式激活、非阻塞	真实 journal 监听队列满后，Core 启动、工具执行与完成不依赖监听者接入	!test_full_journal_accept_queue_does_not_hold_core_startup_open #78
 8.4-38	遇 `EPIPE` 静默关闭	在真实工具存活时关 journal 连接，后续 Provider、WAL 和最终交付保持一致	!test_journal_disconnect_does_not_abort_a_real_tool_or_wal_commit
 8.4-39	非阻塞、遇 `EPIPE` 静默关闭	有限缓冲下的半条大 Trace 事件不能破坏随后写出的一整行	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
+8.4-40	`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）	单帧及双帧调用实际写入的每个折叠均有 Trace 事件，并核对事件提供的节点引用	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
 R1-01	* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。	Cargo 工作区正常与构建依赖证明两个 Core 包不可达参考实现	!test_layer_one_cannot_reach_reference_runtime_crates
 R1-02	* **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：	隔离部署以独立工具链完成实际带工具及压缩的会话	!test_core_only_binary_composes_independent_posix_strategies
 R1-03	* 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；	替换 Shell 通过公开环境变量写出实际交付和压缩控制帧	!test_core_only_binary_composes_independent_posix_strategies

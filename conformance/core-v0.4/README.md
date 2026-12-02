@@ -10,6 +10,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `RFC-ASSERT` 标记放在独立断言语句的上一行。测试调用局部函数时，函数内的标记归属当前测试。检查器的自测也覆盖把同一个函数交给其他测试调用，以及把不执行的断言和已执行的语句写在同一行。
 
+CI 的 Issue 表在通过数旁给出原报告场景的实测结果。只有用例通过、标记断言均已执行且条款关联到该 issue 时，才会发布该项观察。例如，#40 可以同时显示折叠节点、Trace 和重放一致，以及原报告期望的第一条摘要仍然缺失。
+
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux、macOS 和原生 Windows 使用同一次提交。Windows 作业验证 Maildir 客户端的退出码、回复字节、超时和临时队列清理，也用原生进程从 v0.3 历史 WAL 的两个兄弟叶分别分叉两级，核对父文件可达性和选支摘要。用 `--cases <测试方法名> ...` 可以在本地复跑指定用例及其 RFC 断言。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
 Provider 配置用例在 Linux、macOS、原生 Windows 上编译同一个标准库离线驱动，直接保存收到的 stdin 原始字节。16 组输入独立选择 Provider 和模型来自哪一层，核对实际驱动、模型、地址、合成密钥、超时和参数。CLI 字面量用例对照 JSON 与字符串类型，宽整数按十进制精确比较，已发现相邻值在发送前合并的问题。[#149](https://github.com/Luthics/anix/issues/149)
@@ -125,4 +127,4 @@ CC_aarch64_unknown_linux_musl=musl-gcc python3 -B conformance/core-v0.4/check.py
 
 `asub` 用例从真实 Core 工具调用分别启动同步、跨 WAL 分叉和后台子进程。父子使用独立的本地 Provider 请求记录。后台子 Provider 通过套接字暂停，直到父进程已带活跃租约跨过空闲期限才放行，再核对 Maildir 通知、Trace、WAL 和实际日志。生命周期扩展及父会话变量的对外契约分别在 [#91](https://github.com/Luthics/anix/issues/91) 和 [#92](https://github.com/Luthics/anix/issues/92) 跟踪。
 
-尾部折叠由真实 `aclr -t` 经 Core 控制管道发起，并对照手工和自动摘要、工具对齐、检查点范围以及外部压缩器的实际输入与失败反馈。嵌套折叠用已知五字段用量逐项核对累计账目，同一 WAL 重启三次比较原始叶与两次折叠后的历史。会话范围错误的状态，以及同一个工具提交多帧时的顺序，在 [#3](https://github.com/Luthics/anix/issues/3) 和 [#40](https://github.com/Luthics/anix/issues/40) 跟踪。
+尾部折叠由真实 `aclr -t` 经 Core 控制管道发起，并对照手工和自动摘要、工具对齐、检查点范围以及外部压缩器的实际输入与失败反馈。嵌套折叠用已知五字段用量逐项核对累计账目，同一 WAL 重启三次比较原始叶与两次折叠后的历史。同一个 Shell 工具调用还会分别单发和连续写入 t3、t1 两条合法帧，再颠倒顺序。测试保存写入管道的原字节，对照每个实际提交的 WAL 节点、对应 Trace、下一轮模型窗口和独立进程的重放。CI 另列原单期待的两个摘要是否按顺序落盘。[多帧问题 #40](https://github.com/Luthics/anix/issues/40) · [非法范围反馈 #3](https://github.com/Luthics/anix/issues/3)
