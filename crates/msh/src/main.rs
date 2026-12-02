@@ -26,6 +26,19 @@ fn main() -> StdExitCode {
         exec::deliver_reap_notify_once(job_id, exit_code, log_path, inbox_dir, sent_flag, cmd);
         return ExitCode::Success.into();
     }
+    #[cfg(windows)]
+    if args.len() == 9 && args[1] == "--win-watch-job" {
+        let code = exec::run_win_watch_job(
+            &args[2],
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            Path::new(&args[5]),
+            &args[6],
+            Path::new(&args[7]),
+            &args[8],
+        );
+        return StdExitCode::from((code & 0xFF) as u8);
+    }
     if args.len() != 3 || args[1] != "-c" {
         eprintln!("Usage: msh -c \"<command_string>\"");
         return ExitCode::UsageError.into();

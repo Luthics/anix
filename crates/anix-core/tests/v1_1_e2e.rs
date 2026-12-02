@@ -9,6 +9,8 @@
 //! - Orthogonal `output=reply|explicit|none` & `shell=none`, 4-layer explicit `--config` (no `.anix/` upward search)
 //! - Tree WAL `--leaf`, `--lock-wait`, parallel `anix fork`, `anix fsck`, and `anix log`
 
+#![cfg(unix)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;

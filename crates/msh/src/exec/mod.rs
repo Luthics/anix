@@ -18,6 +18,8 @@ use crate::ansi;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 pub const DEFAULT_TIMEOUT_SEC: u64 = 120;
 pub const DEFAULT_HOLD_DEADLINE_SEC: u64 = 3600;
@@ -134,6 +136,25 @@ pub fn run_command_with_options(
     {
         unix::run_command_with_options(command, opts)
     }
+    #[cfg(windows)]
+    {
+        windows::run_command_with_options(command, opts)
+    }
+}
+
+#[cfg(windows)]
+pub fn run_win_watch_job(
+    job_id: &str,
+    exit_file: &Path,
+    bg_flag: &Path,
+    log_path: &Path,
+    inbox_dir: &str,
+    sent_flag: &Path,
+    command: &str,
+) -> i32 {
+    windows::run_win_watch_job(
+        job_id, exit_file, bg_flag, log_path, inbox_dir, sent_flag, command,
+    )
 }
 
 /// Convenience wrapper preserving simple library call signature.
@@ -162,6 +183,7 @@ fn resolve_jobs_dir() -> PathBuf {
     anix_os::default_runtime_dir().join("jobs")
 }
 
+#[cfg(unix)]
 pub(crate) fn ensure_jobs_dir(dir: &Path) -> io::Result<()> {
     anix_os::ensure_dir_mode(dir, 0o700)
 }

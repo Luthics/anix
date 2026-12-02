@@ -20,11 +20,22 @@ mod linux;
 #[cfg(all(unix, not(target_os = "linux")))]
 mod macos;
 
+#[cfg(windows)]
+pub mod windows;
+
 #[cfg(target_os = "linux")]
 pub use linux::{DirWatcher, PreparedSandbox};
 
 #[cfg(all(unix, not(target_os = "linux")))]
 pub use macos::{DirWatcher, PreparedSandbox};
+
+#[cfg(windows)]
+pub use windows::{
+    DirWatcher, InterruptibleLineReader, IsolatedChild, JournalStream, PreparedSandbox,
+    ProcessGroupId, ShellSideChannels, SignalBackend, WakeupHandle, claim_trace_fd,
+    connect_journal_stream, create_shell_side_channels, drain_inherited_extra_fds,
+    probe_side_channel_relay, read_stdin_interruptible, sleep_or_signal, spawn_isolated_child,
+};
 
 #[cfg(unix)]
 pub use posix::{
@@ -109,6 +120,10 @@ pub fn wait_child_until(
     {
         macos::wait_child_until(child, deadline, wakeup)
     }
+    #[cfg(windows)]
+    {
+        windows::wait_child_until(child, deadline, wakeup)
+    }
 }
 
 /// Probe runtime capabilities cleanly without mutating process state.
@@ -120,6 +135,10 @@ pub fn probe_capabilities() -> PlatformCapabilities {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         macos::probe_capabilities()
+    }
+    #[cfg(windows)]
+    {
+        windows::probe_capabilities()
     }
 }
 
@@ -136,6 +155,10 @@ pub fn prepare_sandbox(
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         macos::prepare_sandbox(policy, cwd, runtime_dir)
+    }
+    #[cfg(windows)]
+    {
+        windows::prepare_sandbox(policy, cwd, runtime_dir)
     }
 }
 
@@ -163,20 +186,20 @@ mod tests {
 
     #[test]
     fn probes_platform_capabilities() {
-        let caps = probe_capabilities();
+        let _caps = probe_capabilities();
         #[cfg(unix)]
         assert!(
-            caps.dev_fd_available,
+            _caps.dev_fd_available,
             "/dev/fd must exist on POSIX platforms"
         );
         #[cfg(target_os = "linux")]
         {
             assert!(
-                caps.pidfd_supported,
+                _caps.pidfd_supported,
                 "Linux >= 5.13 should support pidfd_open"
             );
             assert!(
-                caps.landlock_abi.unwrap_or(0) >= 1,
+                _caps.landlock_abi.unwrap_or(0) >= 1,
                 "Expected Landlock ABI >= 1 on Linux test host"
             );
         }

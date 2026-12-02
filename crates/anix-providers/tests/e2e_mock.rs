@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `anix-provider` across all built-in dialects
+﻿//! End-to-end integration tests for `anix-provider` across all built-in dialects
 //! (`openai-responses`, `openai-compat`, `anthropic`), verifying BusyBox `argv[0]`
 //! symlink dispatch against a local loopback mock HTTP server (zero external network calls).
 
@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,9 +61,20 @@ impl TempSymlinkDir {
     }
 
     fn symlink_as(&self, name: &str) -> PathBuf {
-        let link_path = self.dir.join(name);
-        symlink(provider_bin(), &link_path).expect("create busybox symlink");
-        link_path
+        #[cfg(unix)]
+        {
+            let link_path = self.dir.join(name);
+            symlink(provider_bin(), &link_path).expect("create busybox symlink");
+            link_path
+        }
+        #[cfg(windows)]
+        {
+            let link_path = self.dir.join(format!("{name}.exe"));
+            fs::hard_link(provider_bin(), &link_path)
+                .or_else(|_| fs::copy(provider_bin(), &link_path).map(|_| ()))
+                .expect("create busybox exe copy");
+            link_path
+        }
     }
 }
 

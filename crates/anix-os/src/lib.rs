@@ -11,6 +11,8 @@ use time::format_description::well_known::Rfc3339;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 /// Standard OS stdio stream selector for `isatty` checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,16 @@ pub fn timestamp_epoch_ms() -> u128 {
 
 #[cfg(unix)]
 pub use unix::{
+    configure_detached_child, create_tmp_0600, current_ppid, current_uid, default_editor,
+    default_runtime_dir, default_script_ext, discover_home_dir, ensure_dir_mode, exec_or_run,
+    exit_status_code, ignore_sigpipe, is_executable_file, is_hook_masked, isatty,
+    lock_file_exclusive_nonblocking, open_ctl_writer, open_interactive_tty, open_private_file,
+    rename_atomic, resolve_exe_candidate, run_editor_on_tty, set_file_cloexec, temp_dir,
+    verify_dir_private_mode, verify_strict_owner_and_mode, write_atomic_0600,
+};
+
+#[cfg(windows)]
+pub use windows::{
     configure_detached_child, create_tmp_0600, current_ppid, current_uid, default_editor,
     default_runtime_dir, default_script_ext, discover_home_dir, ensure_dir_mode, exec_or_run,
     exit_status_code, ignore_sigpipe, is_executable_file, is_hook_masked, isatty,

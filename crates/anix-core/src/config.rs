@@ -165,6 +165,12 @@ impl AgentPaths {
             return found;
         }
 
+        // Windows fallback for BusyBox multi-call provider binary (`anix-provider-<dialect>` -> `anix-provider.exe`).
+        #[cfg(windows)]
+        if spec.starts_with("anix-provider-") {
+            return self.resolve_component_bin("anix-provider");
+        }
+
         libexec_candidate
     }
 
@@ -180,7 +186,8 @@ impl AgentPaths {
         }
         if let Ok(exe) = env::current_exe()
             && let Some(exe_dir) = exe.parent()
-            && (exe_dir.join("aclr").is_file() || exe_dir.join("aview").is_file())
+            && (anix_os::resolve_exe_candidate(&exe_dir.join("aclr")).is_some()
+                || anix_os::resolve_exe_candidate(&exe_dir.join("aview")).is_some())
         {
             return exe_dir.to_path_buf();
         }

@@ -115,6 +115,9 @@ impl CoprocessHandle {
             .env("ANIX_MODEL", model)
             .env("ANIX_PROVIDER_MODE", ProviderMode::Coprocess.as_str())
             .env("ANIX_SESSION_ID", session_id);
+        if let Some(dialect) = provider_cfg.bin.strip_prefix("anix-provider-") {
+            cmd.env("ANIX_PROVIDER_DIALECT", dialect);
+        }
 
         let mut child = platform::spawn_isolated_child(&mut cmd, None)?;
         let stdin = child.take_stdin();
@@ -1097,6 +1100,9 @@ fn run_oneshot_attempt(
         .env("ANIX_MODEL", model)
         .env("ANIX_PROVIDER_MODE", ProviderMode::Oneshot.as_str())
         .env("ANIX_SESSION_ID", session_id);
+    if let Some(dialect) = provider_cfg.bin.strip_prefix("anix-provider-") {
+        cmd.env("ANIX_PROVIDER_DIALECT", dialect);
+    }
 
     let mut child = match platform::spawn_isolated_child(&mut cmd, None) {
         Ok(c) => c,

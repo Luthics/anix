@@ -142,6 +142,20 @@ fn apply_builtin_posix_runtime(
     tool_name: &str,
     has_inbox: bool,
 ) {
+    #[cfg(windows)]
+    {
+        apply_builtin_windows_runtime(
+            stream,
+            output_mode,
+            shell_enabled,
+            stderr_mode,
+            tool_name,
+            has_inbox,
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
     let inbox_line = if has_inbox && shell_enabled {
         "\n- You are running in persistent `--inbox` mode: `$ANIX_INBOX` points to your Maildir inbox; background jobs or sub-agents can send updates back via `anix send \"$ANIX_INBOX\"`."
     } else {
@@ -219,6 +233,97 @@ You are running inside the Anix POSIX runtime (`output=none`, `stderr=explicit`,
 - Your normal text replies are invisible to humans; write any human-facing status or warnings explicitly via `{tool_name}` to `$ANIX_ERR` (`fd 2`, write-only pipe: redirect into it, never read it).
 - `$ANIX_CTL` is a write-only JSONL side-channel pipe for runtime control frames.{inbox_line}
 </posix_runtime>"
+        ),
+    };
+
+    prepend_to_first_system(stream, &contract);
+    }
+}
+
+#[cfg(windows)]
+fn apply_builtin_windows_runtime(
+    stream: &mut IrStream,
+    output_mode: OutputMode,
+    shell_enabled: bool,
+    stderr_mode: StderrMode,
+    tool_name: &str,
+    has_inbox: bool,
+) {
+    let inbox_line = if has_inbox && shell_enabled {
+        "\n- You are running in persistent `--inbox` mode: `$env:ANIX_INBOX` points to your Maildir inbox; background jobs or sub-agents can send updates back via `anix send $env:ANIX_INBOX`."
+    } else {
+        ""
+    };
+
+    let contract = match (output_mode, shell_enabled, stderr_mode) {
+        (OutputMode::Reply, false, _) => "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=reply`, `shell=none`, pure-text mode).
+- No shell or tools are available.
+- Your response text is streamed directly to `stdout` as the final deliverable. Output only the deliverable requested by your instructions without extraneous preamble.
+</windows_runtime>"
+            .to_owned(),
+        (OutputMode::Reply, true, StderrMode::Auto) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=reply`, `stderr=auto`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- Your FINAL text reply (after all `{tool_name}` tool calls finish) is delivered directly to `stdout`. Intermediate commentary during tool-calling turns goes to `stderr`.
+- `$env:ANIX_OUT` is NOT mounted in `output=reply` mode.
+- You may write progress notes or warnings to `$env:ANIX_ERR` (write-only Named Pipe).
+- `$env:ANIX_CTL` is a write-only Named Pipe for runtime control frames via `aview`/`aclr`/`aplan`/`asub`.{inbox_line}
+</windows_runtime>"
+        ),
+        (OutputMode::Reply, true, StderrMode::Explicit) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=reply`, `stderr=explicit`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- Your FINAL text reply is delivered directly to `stdout`. Intermediate text during tool-calling turns is hidden from humans.
+- Any progress note or warning intended for humans MUST be explicitly written to `$env:ANIX_ERR`.
+- `$env:ANIX_CTL` is a write-only Named Pipe for runtime control frames via `aview`/`aclr`/`aplan`/`asub`.{inbox_line}
+</windows_runtime>"
+        ),
+        (OutputMode::Explicit, _, StderrMode::Auto) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=explicit`, `stderr=auto`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- Normal text replies stream to `stderr`. Final deliverable MUST be written to `$env:ANIX_OUT`.
+- `$env:ANIX_OUT`, `$env:ANIX_ERR`, and `$env:ANIX_CTL` are write-only Named Pipes: write to them, NEVER read them.{inbox_line}
+</windows_runtime>"
+        ),
+        (OutputMode::Explicit, _, StderrMode::Explicit) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=explicit`, `stderr=explicit`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- Normal text replies are internal thoughts ONLY. Write human-facing status to `$env:ANIX_ERR` and final deliverable to `$env:ANIX_OUT`.{inbox_line}
+</windows_runtime>"
+        ),
+        (OutputMode::None, false, _) => "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=none`, `shell=none`).
+- `stdout` is disabled (0 bytes); no tools are available.
+</windows_runtime>"
+            .to_owned(),
+        (OutputMode::None, true, StderrMode::Auto) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=none`, `stderr=auto`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- `stdout` is strictly silent and `$env:ANIX_OUT` is NOT mounted. Deliver results via side effects using `{tool_name}`.
+- Normal text replies and `$env:ANIX_ERR` writes go to `stderr` for human observation.{inbox_line}
+</windows_runtime>"
+        ),
+        (OutputMode::None, true, StderrMode::Explicit) => format!(
+            "\
+<windows_runtime>
+You are running inside the Anix Windows runtime (`output=none`, `stderr=explicit`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
+- Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
+- `stdout` is strictly silent and `$env:ANIX_OUT` is NOT mounted. Deliver results via side effects using `{tool_name}`.
+- Write any human-facing status or warnings explicitly to `$env:ANIX_ERR`.{inbox_line}
+</windows_runtime>"
         ),
     };
 
