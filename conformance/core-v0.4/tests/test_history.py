@@ -51,6 +51,88 @@ class History(OfflineApp):
         compact.chmod(0o700)
         self.configure(extra=f'[compact]\nbin="{compact}"')
 
+    def checkpoint_with_last_turn(self, last_turn):
+        self.script({"shell": "/bin/sh"})
+        self.use_external_compactor("high anchor summary")
+        self.success("-q", "-c", self.wal, "--no-compact", args=("before checkpoint",))
+        old_leaf = self.records(self.wal)[-1]["id"]
+        self.success("-q", "-c", self.wal, "--compact-threshold", "1", args=("make checkpoint",))
+        rows = self.records(self.wal)
+        checkpoint, = [i for i, row in enumerate(rows) if row["type"] == "checkpoint"]
+        # Shift only the active checkpoint section. Node IDs, parents and all
+        # relative turn distances come from Core, including the frozen system.
+        offset = last_turn - rows[-1]["turn_id"]
+        for row in rows[checkpoint:]:
+            row["turn_id"] += offset
+        self.wal.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+        check = subprocess.run([self.binary, "fsck", self.wal], env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        return old_leaf
+
+    # RFC §5.1-30 — 将真实检查点调整到还剩四个 turn_id。用户、工具调用、工具结果和最终回复恰好用完四个锚点。
+    # RFC §8.1-15 — 两次真实请求中的 turn_id 与 WAL 精确相等，工具正文的十进制锚点及关联 ID 也必须相符。
+    # RFC §5.2-03 — 子 WAL 继承父检查点的大编号；向子文件追加不会改写父文件。
+    def test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange(self):
+        maximum = (1 << 64) - 1
+        self.checkpoint_with_last_turn(maximum - 4)
+        parent = self.wal.read_bytes()
+        child = self.root / "high-turn-child.wal"
+        fork = subprocess.run([self.binary, "fork", self.wal, "-o", child], env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(fork.returncode, 0, fork.stderr)
+        (self.root / "responses.json").write_text(json.dumps([
+            tool_frames("printf proof", "high-call"), text_frames("last answer"),
+        ]))
+        out = self.success("-q", "-c", child, "--no-compact", args=("last exchange",))
+        first, second = self.records(self.calls)
+        committed = [row for row in self.records(child) if row["type"] == "message"]
+        expected = list(zip(("user", "assistant", "tool", "assistant"), range(maximum - 3, maximum + 1)))
+        # RFC-ASSERT §5.1-30, §5.2-03
+        self.assertEqual(([(r["role"], r["turn_id"]) for r in committed], self.wal.read_bytes() == parent, out.stdout),
+                         (expected, True, b"last answer"))
+        tool = second["ir"][-1]
+        anchored = f"[t{maximum - 1}] exit=0\nproof"
+        # RFC-ASSERT §8.1-15
+        self.assertEqual((first["ir"][-1]["turn_id"], [(r["role"], r["turn_id"]) for r in second["ir"][-3:]],
+                          tool["tool_call_id"], tool["text"], committed[2]["text"]),
+                         (maximum - 3, expected[:3], "high-call", anchored, anchored))
+
+    # RFC §5.1-31 — MAX 已被普通 assistant 占用时，三种恢复路径都不能继续派发或落下复用锚点的消息。
+    # RFC §5.2-18 — 同文件的较早闭合叶仍能按自己的父链继续分配 turn_id；已耗尽的兄弟不污染它。
+    def test_exhausted_turn_anchor_stops_only_its_selected_lineage(self):
+        maximum = (1 << 64) - 1
+        earlier = self.checkpoint_with_last_turn(maximum)
+        source = self.wal.read_bytes()
+        final_leaf = self.records(self.wal)[-1]["id"]
+        earlier_copy = self.root / "earlier.wal"
+        earlier_copy.write_bytes(source)
+        self.success("-q", "-c", earlier_copy, "--leaf", str(earlier), "--no-compact", args=("earlier branch",))
+        retained = self.records(self.calls)[0]["ir"]
+        exchange = [r for r in retained if r.get("role") in ("user", "assistant")]
+        answer = self.records(earlier_copy)[-1]
+        # RFC-ASSERT §5.2-18
+        self.assertEqual(([r["text"] for r in exchange], [r["turn_id"] for r in exchange[:2]],
+                          2 < exchange[-1]["turn_id"] < answer["turn_id"] <= maximum),
+                         (["before checkpoint", "answer", "earlier branch"], [1, 2], True))
+
+        for mode in ("default", "explicit", "fork"):
+            with self.subTest(mode=mode):
+                path = self.root / (mode + ".wal")
+                if mode == "fork":
+                    fork = subprocess.run([self.binary, "fork", self.wal, "--leaf", str(final_leaf), "-o", path],
+                                          env=self.env, capture_output=True, timeout=5)
+                    self.assertEqual(fork.returncode, 0, fork.stderr)
+                else:
+                    path.write_bytes(source)
+                before = path.read_bytes()
+                options = ("--leaf", str(final_leaf)) if mode == "explicit" else ()
+                result = self.invoke("-q", "-c", path, *options, "--no-compact", args=("out of turn IDs",))
+                after = path.read_bytes()
+                appended = after[len(before):].splitlines()
+                new_turns = [r["turn_id"] for r in map(json.loads, appended) if "turn_id" in r]
+                # RFC-ASSERT §5.1-31
+                self.assertEqual((result.returncode != 0, self.calls.exists(), after.startswith(before), new_turns),
+                                 (True, False, True, []), result.stderr)
+
     # RFC §5.2-49 — 保留真实初始化记录的完整行。可以拒绝或补齐残缺分节，正常请求必须从冻结 system 开始。
     def test_header_only_initialization_cannot_dispatch_without_a_frozen_system(self):
         self.mask_contract_hook()

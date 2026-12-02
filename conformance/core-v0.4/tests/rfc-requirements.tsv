@@ -225,9 +225,11 @@
 5.1-27	全量压缩，写入 `checkpoint` 分节	内置摘要 Provider 在部分输出后拒绝请求，保留旧 WAL 并允许续跑	!test_terminal_builtin_compactor_failure_leaves_the_previous_section_replayable
 5.1-28	工具对闭合对齐后	折叠发起者位于同一工具组的首尾时均检查完整组、单一摘要和范围右界	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 5.1-29	边界校验	零和最大整数两个越界范围不妨碍合法邻帧回挂既有祖先	!test_invalid_fold_frame_does_not_replace_a_valid_neighbor #3
+5.1-30	活跃分支维护单调递增 `turn_id`	检查点之后仅剩四个可用锚点时，子分支能完成一组真实工具调用并用尽这四个值	!test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
+5.1-31	活跃分支维护单调递增 `turn_id`	普通助理消息已占据最大值，默认、显式选叶及跨文件续跑不能复用锚点发起下一轮	!test_exhausted_turn_anchor_stops_only_its_selected_lineage #18
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
-5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks !test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor
+5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks !test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor !test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
 5.2-04	全量校验 UTF-8	只含损坏记录的非空 WAL 必须报错	!test_fsck_rejects_a_file_containing_only_invalid_records #68
 5.2-05	拓扑序 `parent_id < id`	有效前缀后的文本或拓扑损坏必须报错	!test_fsck_rejects_corruption_after_a_valid_prefix
 5.2-06	* 尾行损坏一律 Fail-Closed 退出 `1`；	损坏尾行的两种恢复入口均保留原 WAL 并拒绝推理	!test_corrupt_tail_stops_resume_before_provider_dispatch
@@ -241,7 +243,7 @@
 5.2-15	2. **树节点拓扑与不可变 Prefix**：	实际请求重放冻结前缀及 WAL 对话；在显式选支和更换选中 Provider、脚本正文及参数时保留旧文件字节	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions !test_interleaved_siblings_replay_only_the_selected_lineage !test_provider_specific_params_follow_route_when_resuming_one_wal
 5.2-16	* `anix log <WAL> [--leaf <ID>]`：输出树拓扑或指定分支链路摘要（`id`、`parent_id`、`type`/`role`、`turn_id`、时间与首行摘要）。	在全树与显式选叶两种入口检验所显示时间来自 WAL 节点	!test_log_summaries_expose_node_timestamps_in_both_views #75
 5.2-17	尾行损坏一律	枚举最后一条多字节 JSON 记录内的每个截断点，验证 fsck、恢复及字节保留	!test_every_byte_cut_in_the_final_wal_record_fails_without_mutation
-5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model
+5.2-18	沿 `want_id -> parent_id` 单遍逆读	固定种子生成交错分叉序列，实际重放与独立的祖先路径模型一致	!test_generated_fork_histories_match_independent_parent_path_model !test_exhausted_turn_anchor_stops_only_its_selected_lineage
 5.2-19	* 每个分支拥有独立文件与独立 `flock`，互不阻塞、零全量拷贝。	交错分叉时验证其他 WAL 不变且所有最终文件通过 fsck	!test_generated_fork_histories_match_independent_parent_path_model
 5.2-20	WAL 崩溃落盘	输入落盘后强杀进程，完整旧字节、离线 fsck 与下一轮续写均可用	!test_killed_receiver_reopens_same_history_and_delivers_next_message
 5.2-21	首行写入 `branch_base` 节点	从相对软链分叉，选叶绑定到含空格、UTF-8 与 # 的绝对源路径，源文件保持不变	!test_fork_persists_an_absolute_reference_to_the_selected_leaf
@@ -280,6 +282,8 @@
 5.2-59	未闭合 `tool_calls` 严格退出 `2`	同一末端工具组通过公开命令校验，破坏闭合须拒绝选叶并保留较早的闭合线索	!test_explicit_tool_leaves_have_consistent_verdicts_across_wal_commands
 5.2-60	`parent_id`、`type`/`role`	只改被检查点遮蔽的父引用，选定分支摘要须能反映父 ID 的变化	!test_leaf_log_reports_the_parent_behind_the_checkpoint_boundary #75
 5.2-61	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠的历史叶经公开命令恢复完整旧工具组，冻结 WAL 前缀保持原字节	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
+5.2-62	只读无写锁	父 Provider 尚未终结时创建两个子 WAL，各只有固定到已提交叶的 branch_base，首轮仅继承选中历史	!test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
+5.2-63	每个分支拥有独立文件与独立 `flock`	三个并发写入者按指定顺序独立提交，仅各自文件发生追加；重新开启时精确核对三份完整对话	!test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt !test_ctrl_c_reaps_a_provider_after_stdout_eof_and_restores_the_pipeline #35
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -296,7 +300,7 @@
 5.3-21	向当前活跃子进程组发送 `SIGTERM`	三个阶段的真实钩子均已读取输入，中断 Core 须转发 SIGTERM 并如期完成	!test_sigterm_cancels_an_active_hook_and_releases_the_wal #118
 5.3-22	同 `SIGINT` 优雅清理流程	钩子阶段中断退出 143，发送一次关联通知，随后独立进程可取得 WAL 锁	!test_sigterm_cancels_an_active_hook_and_releases_the_wal
 5.3-23	丢弃未提交半成品 Turn	六次独立审批在提示出现时分别按一次 Ctrl+C，退出 130、投递关联通知并用报告的闭合叶续跑	!test_ctrl_c_during_core_approval_restores_the_terminal_and_a_closed_leaf #128
-5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
+5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success !test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁和推理预算熔断，跨 Maildir 回传退出码 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch !test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call !test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
@@ -374,6 +378,7 @@
 8.1-12	工具调用严格闭合	Responses 自身标记 incomplete 的函数项即使参数合法也不形成执行或 WAL 工具调用	!test_responses_does_not_dispatch_an_incomplete_function_item #125
 8.1-13	工具调用严格闭合	实际自动摘要请求包含同组所有配对结果，后续普通请求仅保留折叠摘要	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 8.1-14	工具调用严格闭合	同一批次的 126 拒绝和后一项成功都形成有正确 ID 的工具对，落盘后从另一个进程回放	!test_pre_tool_denial_and_abort_control_remaining_calls_and_wal
+8.1-15	`turn_id` 非降序	在 uint64 末端交叉比对真实两轮 Provider 请求、WAL 工具结果、十进制锚点及调用关联	!test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
