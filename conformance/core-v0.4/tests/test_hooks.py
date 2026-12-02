@@ -6,9 +6,10 @@ import socket
 import subprocess
 import sys
 import time
+from itertools import product
 
 from offline_app import OfflineApp
-from test_history import tool_frames
+from test_history import text_frames, tool_frames
 from test_maildir import envelope
 
 
@@ -234,6 +235,46 @@ for line in sys.stdin.buffer:
                 # RFC-ASSERT §7.2-01, §8.3-01
                 self.assertEqual((system.endswith("|10-first|30-last"), "20-disabled" in system), (True, False))
 
+    # RFC §4.4-02 — 逐一检查合法的 output、shell、stderr 组合。比对模型收到的契约、实际 tools 和 fd 1。
+    # RFC §4.1-04 — 不经 PTY，从实际 fd 1 读取最终回复、工具原始载荷或零字节。
+    def test_posix_runtime_contract_matches_the_active_shell_and_output_modes(self):
+        output_shell = [("reply", "none"), ("reply", "/bin/sh"), ("explicit", "/bin/sh"),
+                        ("none", "none"), ("none", "/bin/sh")]
+        expected_stdout = {"explicit": b"raw-payload", "reply": b"final answer", "none": b""}
+        tool_name = "fixture_tool-2"
+        for (output, shell), stderr in product(output_shell, ("auto", "explicit")):
+            with self.subTest(output=output, shell=shell, stderr=stderr):
+                shell_enabled = shell != "none"
+                self.script({"output": output, "shell": shell, "stderr": stderr, "tool_name": tool_name})
+                frames = [text_frames("final answer")]
+                if shell_enabled:
+                    command = 'printf raw-payload > "$ANIX_OUT"' if output == "explicit" else ":"
+                    invocation = tool_frames(command, "contract-tool")
+                    invocation[0]["name"] = tool_name
+                    frames.insert(0, invocation)
+                (self.root / "responses.json").write_text(json.dumps(frames))
+                result = self.success()
+                requests = self.records(self.calls)
+                # RFC-ASSERT §4.1-04
+                self.assertEqual((result.stdout, len(requests)), (expected_stdout[output], len(frames)))
+                system, = [row["text"] for row in requests[0]["ir"] if row.get("role") == "system"]
+                _, opened, tail = system.partition("<posix_runtime>")
+                contract, closed, prompt = tail.partition("</posix_runtime>")
+                stderr_matches = f"stderr={stderr}" in contract if shell_enabled else True
+                channels = tuple(name in contract for name in ("$ANIX_OUT", "$ANIX_ERR", "$ANIX_CTL"))
+                tools = [tool["name"] for tool in requests[0]["ir"][0]["tools"]]
+                completed_tools = [(row["tool_call_id"], row["exit_code"]) for row in self.records(self.trace)
+                                   if row["type"] == "tool_end"]
+                # RFC-ASSERT §4.4-02
+                self.assertEqual((opened, closed, prompt.strip(), f"output={output}" in contract,
+                                  "fd 1" in contract, stderr_matches, tool_name in contract,
+                                  channels, "write-only" in contract, "$ANIX_INBOX" in contract,
+                                  tools, completed_tools),
+                                 ("<posix_runtime>", "</posix_runtime>", "prompt", True, True,
+                                  True, shell_enabled, (shell_enabled,) * 3, shell_enabled, False,
+                                  [tool_name] if shell_enabled else [],
+                                  [("contract-tool", 0)] if shell_enabled else []), contract)
+
     # RFC §8.3-02 — 一个 hook 返回非零时，后续 hook 与 Provider 都不运行，父进程退出 1。
     # RFC §8.1-02 — 格式非法或不满足 IR 约束的 hook 输出不得交给 Provider。
     def test_pre_context_failure_and_invalid_ir_stop_dispatch(self):
@@ -353,6 +394,7 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
                 shell_marker.unlink(missing_ok=True)
                 entered.unlink(missing_ok=True)
                 hook = self.install(f"{stage}-tool.d", "10-deadline", """import time
+from itertools import product
 from pathlib import Path
 Path("hook-entered").touch()
 time.sleep(24)

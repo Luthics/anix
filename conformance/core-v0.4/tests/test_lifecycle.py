@@ -711,6 +711,7 @@ for line in sys.stdin:
 
     # RFC §3.4-19 — 已设置错误的父 ANIX_INBOX，工具仍收到实际 --inbox 的绝对路径并能用它回投。
     # RFC §4.3-46 — 独立工具用公共 anix send 回投，常驻 Core 从同一 Maildir 读取该消息。
+    # RFC §4.4-03 — 首次请求的冻结契约声明 ANIX_INBOX。同一个 system 原样写入 WAL，工具回投后仍原样复用。
     def test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli(self):
         self.env["ANIX_INBOX"] = str(self.root / "not-the-inbox")
         self.script({"shell": "/bin/sh"})
@@ -727,16 +728,26 @@ for line in sys.stdin:
         def delivered_input():
             # An inbox message can be picked up at a tool boundary or in a new
             # cycle. In either case only inspect fully written requests.
-            for line in self.calls.read_bytes().split(b"\n")[:-1]:
-                users = [row["text"] for row in json.loads(line)["ir"] if row.get("role") == "user"]
+            requests = [json.loads(line)["ir"] for line in self.calls.read_bytes().split(b"\n")[:-1]]
+            for ir in requests:
+                users = [row["text"] for row in ir if row.get("role") == "user"]
                 if any("from the shell peer" in user for user in users):
-                    return users
+                    return requests[0], ir, users
 
-        users = self.until("child's message in a Provider request", delivered_input)
+        initial, following, users = self.until("child's message in a Provider request", delivered_input)
         count = sum(user.splitlines().count("from the shell peer") for user in users)
         # RFC-ASSERT §3.4-19, §4.3-46
         self.assertEqual(((self.root / "child-inbox").read_text(), count, (self.root / "not-the-inbox").exists()),
                          (str(self.inbox), 1, False))
+        frozen, = [row["text"] for row in initial if row.get("role") == "system"]
+        replayed = [row["text"] for row in following if row.get("role") == "system"]
+        with self.wal.open("rb") as stream:
+            stream.readline()
+            persisted = json.loads(stream.readline())
+        # RFC-ASSERT §4.4-03
+        self.assertEqual(("$ANIX_INBOX" in frozen.partition("<posix_runtime>")[2].partition("</posix_runtime>")[0],
+                          replayed, (persisted["id"], persisted["parent_id"], persisted.get("role"), persisted["text"])),
+                         (True, [frozen], (2, 1, "system", frozen)))
 
     # RFC §4.3-26 — 第一封唤醒已空闲的收件人，另外两封在去抖窗口内独立发布；三个 ID 合成一个 ASCII 有序批次。
     # RFC §3.1-21 — CLI --inbox-debounce-ms 合并不同时间实际到达的信，按文件名排序。
