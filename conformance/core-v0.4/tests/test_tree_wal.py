@@ -141,6 +141,48 @@ class TreeWal(unittest.TestCase):
                                   [p.read_bytes() for p in (self.wal, child, grand)]),
                                  ([b"ROOT", b"CHILD", b"GRAND"], False, False, [*before, grand_prefix]))
 
+    # RFC §5.2-03 — 孙 WAL 继承祖辈选中的历史；fsck 与续跑不改写两份祖先文件。
+    # RFC §5.2-37 — 在每层增加未知可选字段仍应回放；只把祖先头版本改为 2 时，拒绝派发和继续分叉。
+    def test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor(self):
+        child, grand = self.root / "child.wal", self.root / "grand.wal"
+        self.turn(self.wal, "from root")
+        self.success("fork", self.wal, "-o", child)
+        self.turn(child, "from child")
+        self.success("fork", child, "-o", grand)
+        self.turn(grand, "from grandchild")
+
+        paths = (self.wal, child, grand)
+        saved = {}
+        for path in paths:
+            rows = self.records(path)
+            for row in rows:
+                row["future_metadata"] = {"source": path.name, "labels": ["扩展", None, 42]}
+            saved[path] = encode_records(rows)
+            path.write_bytes(saved[path])
+        self.success("fsck", grand)
+        observed = self.turn(grand, "continued")
+        # RFC-ASSERT §5.2-03, §5.2-37
+        self.assertEqual((observed, self.wal.read_bytes(), child.read_bytes(), grand.read_bytes().startswith(saved[grand])),
+                         (["from root", "from child", "from grandchild"], saved[self.wal], saved[child], True))
+
+        for ancestor in (self.wal, child):
+            with self.subTest(future_header=ancestor.name):
+                for path, raw in saved.items():
+                    path.write_bytes(raw)
+                rows = self.records(ancestor)
+                rows[0]["ir_version"] = 2
+                ancestor.write_bytes(encode_records(rows))
+                before = [path.read_bytes() for path in paths]
+                self.request.unlink(missing_ok=True)
+                destination = self.root / (ancestor.name + ".fork")
+                checked = self.cli("fsck", grand)
+                forked = self.cli("fork", grand, "-o", destination)
+                resumed = self.cli("-q", "-c", grand, "case.agent", "--", "should not be sent")
+                # RFC-ASSERT §5.2-37
+                self.assertEqual((checked.returncode != 0, forked.returncode != 0, destination.exists(),
+                                  resumed.returncode, self.request.exists(), [p.read_bytes() for p in paths]),
+                                 (True, True, False, 2, False, before), (checked.stderr, forked.stderr, resumed.stderr))
+
     # RFC §5.2-04 — 分别提交单独的坏 JSON、非法 UTF-8 和无法识别的记录；fsck 必须报告失败并保留输入字节。
     def test_fsck_rejects_a_file_containing_only_invalid_records(self):
         for raw in (b"{broken\n", b"\xff\n", b'{"type":"unrecognized"}\n'):
