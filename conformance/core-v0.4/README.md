@@ -10,7 +10,7 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `RFC-ASSERT` 标记放在独立断言语句的上一行。测试调用局部函数时，函数内的标记归属当前测试。检查器的自测也覆盖把同一个函数交给其他测试调用，以及把不执行的断言和已执行的语句写在同一行。
 
-`Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux、macOS 和原生 Windows 使用同一次提交。Windows 作业执行 Maildir 客户端用例，逐字核对标准退出码、回复正文、超时与临时队列清理。用 `--cases <测试方法名> ...` 可以在本地复跑指定用例及其 RFC 断言。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
+`Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux、macOS 和原生 Windows 使用同一次提交。Windows 作业验证 Maildir 客户端的退出码、回复字节、超时和临时队列清理，也用原生进程从 v0.3 历史 WAL 的两个兄弟叶分别分叉两级，核对父文件可达性和选支摘要。用 `--cases <测试方法名> ...` 可以在本地复跑指定用例及其 RFC 断言。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
 参考 Responses 适配器允许本地免鉴权端点。显式设置 `api_key_env = ""` 和 `api_key = ""` 时，`--doctor` 和实际推理都能通过，发往 `/v1/responses` 的请求省略 `Authorization`。填入合成密钥后，同一端点收到一条 Bearer 授权头。这个用例同时运行 oneshot 和 coprocess。[#4](https://github.com/Luthics/anix/issues/4)
 

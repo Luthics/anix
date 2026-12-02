@@ -298,6 +298,8 @@
 5.2-61	`fold` 通过 `parent_id` 直接回挂祖先节点	折叠的历史叶经公开命令恢复完整旧工具组，冻结 WAL 前缀保持原字节	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 5.2-62	只读无写锁	父 Provider 尚未终结时创建两个子 WAL，各只有固定到已提交叶的 branch_base，首轮仅继承选中历史	!test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
 5.2-63	每个分支拥有独立文件与独立 `flock`	三个并发写入者按指定顺序独立提交，仅各自文件发生追加；重新开启时精确核对三份完整对话	!test_live_parent_and_two_children_commit_independently_from_one_pinned_leaf
+5.2-64	互不阻塞、零全量拷贝	从两个历史兄弟叶多级分叉，逐文件核对唯一节点、绝对源路径及叶 ID，所有文件保持原字节	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
+5.2-65	支持多级 `branch_base` 链	祖先暂时缺失时两个孙文件的 fsck 均失败，恢复后从不同目录检视仅含对应分支历史	!test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt !test_ctrl_c_reaps_a_provider_after_stdout_eof_and_restores_the_pipeline #35
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
