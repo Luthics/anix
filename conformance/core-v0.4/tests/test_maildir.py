@@ -243,6 +243,26 @@ class Maildir(unittest.TestCase):
                 # RFC-ASSERT §4.3-58
                 self.assertEqual((child.returncode, stdout, reply_dir.exists()), (status, expected, False), stderr)
 
+    # RFC §4.3-68 — 独立对端写入信封后，等待方逐字转发正文。覆盖 UTF-8、NUL、非法字节与截断的编码序列。
+    def test_waiter_preserves_arbitrary_reply_bytes_from_an_independent_peer(self):
+        payloads = (
+            ("utf8", "正文\x00\r\n\nAnix-Exit-Code: 75\n".encode()),
+            ("octets", bytes(range(256))),
+            ("short-tail", b"body\n\n\xe4\xb8"),
+        )
+        waiters = {name: self.waiter(name, timeout=12) for name, _ in payloads}
+        requests = self.wait_for_messages(len(waiters))
+        for name, payload in payloads:
+            with self.subTest(payload=name):
+                request = requests[name.encode()]
+                reply_dir = Path(request["Anix-Reply-To"])
+                publish(reply_dir, "from-peer", {"Anix-In-Reply-To": request["Anix-Message-Id"],
+                                                 "Anix-Exit-Code": "0"}, payload)
+                child = waiters[name]
+                stdout, stderr = child.communicate(timeout=6)
+                # RFC-ASSERT §4.3-68
+                self.assertEqual((child.returncode, stdout, reply_dir.exists()), (0, payload, False), stderr)
+
     # RFC §3.1-24 — --timeout 只能用于 --wait，非法秒数在建立同步会话前拒绝。
     # RFC §5.4-06 — 参数校验返回 2，诊断写 stderr，目标和私有回复目录均未创建。
     def test_invalid_send_timeout_stops_before_creating_either_maildir(self):
@@ -476,6 +496,26 @@ class Maildir(unittest.TestCase):
                 self.assertTrue(reply == output == payload,
                                 f"stdout={len(output)}, reply={len(reply)}, tail={reply[-12:]!r}")
 
+    # RFC §4.1-14 — 真实工具只通过 ANIX_OUT 交付全部 256 种八位字节，收件进程 fd 1 必须按原样输出。
+    # RFC §4.3-69 — 独立对端直接读回信文件，关联 ID 与状态正确，信封正文等于已交付的原始字节。
+    def test_maildir_receiver_publishes_the_original_explicit_bytes_to_the_reply_queue(self):
+        self.configure_receiver()
+        (self.root / "tool-command").write_text('cat payload > "$ANIX_OUT"')
+        for index, payload in enumerate(("工件\x00\r\n\n".encode(), bytes(range(256)))):
+            with self.subTest(size=len(payload)):
+                (self.root / "payload").write_bytes(payload)
+                peer = make_maildir(self.root / f"peer-{index}")
+                request_id = f"artifact-{index}"
+                publish(self.inbox, request_id, {"Anix-Message-Id": request_id, "Anix-Reply-To": peer}, b"output artifact")
+                output = self.receive("-o", "explicit", "--shell", "/bin/sh", "--no-compact")
+                # RFC-ASSERT §4.1-14
+                self.assertEqual(output, payload)
+                published, = (peer / "new").iterdir()
+                headers, body = envelope(published)
+                # RFC-ASSERT §4.3-69
+                self.assertEqual((headers["Anix-In-Reply-To"], headers["Anix-Exit-Code"], body),
+                                 (request_id, "0", output))
+
     # RFC §4.3-06 — 故意逆序投递，首轮先提交 CLI 输入；下一轮只出现一条按 ASCII 顺序拼合的用户消息。
     # RFC §4.3-07 — 纯文本与缺失 Message-Id 的头部使用文件名；正文里的 Anix-* 行不应当作头部丢弃。
     # RFC §4.3-41 — 纯文本和带头部的两种格式可在同一批次混用，保留正文和显式或回退 ID。
@@ -572,6 +612,42 @@ class Maildir(unittest.TestCase):
         # RFC-ASSERT §4.3-31
         self.assertEqual([(part.attrib["exit_code"], part.text) for part in (first_part, last_part)],
                          [("-2147483648", f"\n{first}\n"), ("2147483647", f"\n{second}\n")])
+
+    # RFC §4.3-70 — cur 恢复与 new 收件采用相同的首行规则。空行、缺冒号、带空格的前缀都是纯文本。
+    # RFC §4.3-71 — 信封头省略 ID 时也使用文件名，正文里的头形行不能覆盖回退 ID。
+    # RFC §4.3-72 — 两批信件进入 done 后，独立读取每封原始头部及正文，核对归档未改写字节。
+    def test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths(self):
+        self.configure_receiver()
+        messages = (
+            ("A", b"", b"\nAnix-Message-Id: inside-first\r\n\n  keep-indent\n"),
+            ("b", b"", b"Anix-Message-Id\n\nAnix-From: inside-second\n"),
+            ("c", b"", "Anix message: 普通正文\r\n\nAnix-Message-Id: inside-third".encode()),
+            ("d", b"Anix-From: real peer\n\n", b"\nAnix-From: inside-fourth\r\n\n tail"),
+        )
+        for queue in ("cur", "new"):
+            for suffix, framing, body in reversed(messages):
+                name = f"{queue}-{suffix}"
+                publish_raw(self.inbox, name, framing + body)
+                if queue == "cur":
+                    (self.inbox / "new" / name).rename(self.inbox / "cur" / name)
+        self.receive()
+        calls = records(self.calls)
+        users = [node for node in records(self.wal) if node.get("role") == "user"]
+        self.assertEqual((len(calls), len(users)), (2, 2))
+        for queue, call, stored in zip(("cur", "new"), calls, users):
+            with self.subTest(queue=queue):
+                seen = [row["text"] for row in call["request"] if row.get("role") == "user"][-1]
+                sources = [f"{queue}-{suffix}" for suffix, _, _ in messages]
+                expected = []
+                for source, (_, framing, body) in zip(sources, messages):
+                    sender = ' from="real peer"' if framing else ""
+                    expected.append(f'<input source="{source}"{sender}>\n{body.decode()}\n</input>')
+                expected_text = "\n\n".join(expected)
+                # RFC-ASSERT §4.3-70, §4.3-71
+                self.assertEqual((seen, stored["text"], stored["message_ids"]), (expected_text, expected_text, sources))
+                archived = [(self.inbox / "done" / name).read_bytes() for name in sources]
+                # RFC-ASSERT §4.3-72
+                self.assertEqual(archived, [framing + body for _, framing, body in messages])
 
     # RFC §4.3-32 — 两封独立投递仅形成一条按文件名排序的用户消息，保留有图与无图信件的独立 ID。
     # RFC §8.1-07 — 参考实现支持同一封信中的重复媒体头；Canonical IR 和 WAL 仅保留 MIME 与路径。
