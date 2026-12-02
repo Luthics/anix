@@ -46,7 +46,7 @@ const BUILTIN_TIPS: &[(&str, &str, &str)] = &[
     ),
     (
         "how-to-runtime.md",
-        "POSIX FDs, `msh` folding, `aview` (images/PDF), `aclr` (fold/compact), `aplan` (live checklist), Tree WAL",
+        "POSIX FDs, `msh` folding, `aedit` (atomic file edits), `aview` (images/PDF), `aclr` (fold/compact), `aplan` (live checklist), Tree WAL",
         include_str!("../../../../runtime/tips/how-to-runtime.md"),
     ),
     (

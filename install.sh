@@ -262,6 +262,9 @@ fi
 if [ -f "${STAGE}/libexec/anix/tools/asub" ]; then
   install -m 0755 "${STAGE}/libexec/anix/tools/asub" "${PREFIX}/libexec/anix/tools/asub"
 fi
+if [ -f "${STAGE}/libexec/anix/tools/aedit" ]; then
+  install -m 0755 "${STAGE}/libexec/anix/tools/aedit" "${PREFIX}/libexec/anix/tools/aedit"
+fi
 
 mkdir -p "${CONFIG_DIR}" "${AGENTS_DIR}" "${CONFIG_DIR}/hooks/pre-context.d"
 chmod 0755 "${CONFIG_DIR}/hooks" "${CONFIG_DIR}/hooks/pre-context.d"
@@ -330,7 +333,7 @@ fi
 say ""
 say "Installed Anix successfully:"
 say "  $("${PREFIX}/bin/anix" --version)"
-say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider{,-openai-responses,-openai-compat,-anthropic},tools/{aview,aclr,aplan,asub}}"
+say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider{,-openai-responses,-openai-compat,-anthropic},tools/{aview,aclr,aplan,asub,aedit}}"
 say "  Hooks:    ${CONFIG_DIR}/hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}"
 say "  Config:   ${CONFIG_DIR}/config.toml"
 say "  Agents:   ${AGENTS_DIR}/bash.agent"

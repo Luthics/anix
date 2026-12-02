@@ -31,6 +31,12 @@ You are running as a standard POSIX process (`anix` executing a `*.agent` script
   - Summarizes the active window into a `<checkpoint>` section and refreshes the frozen system prefix.
 - **Live Progress Checklist (`aplan`)**:
   - For multi-step tasks (3+ steps), emit live UI progress over `$ANIX_CTL` without adding WAL bloat using Markdown checkboxes on stdin (`aplan <<'EOF'\n- [x] Done\n- [~] Working\n- [ ] Next\nEOF`) or flags (`aplan -d "Done" -i "Working" -p "Next"` / `aplan clear`).
+- **Atomic File Editing (`aedit`)**:
+  - Prefer `aedit` over `sed`/heredoc escaping for clean, cross-platform UTF-8 file edits (preserves CRLF/BOM, validates unique matches fail-fast, prints unified diff):
+    - `aedit write <path> <<'EOF' ... EOF` (create/overwrite; add `--create-only` to prevent overwrite)
+    - `aedit replace <path> --old 'old' --new 'new'` (add `--all` for multiple matches) or pipe `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks on stdin
+    - `aedit patch <<'EOF' ... EOF` (all-or-nothing multi-file `*** Begin Patch` or standard unified diff)
+    - Add `--dry-run` to preview the diff without modifying disk.
 
 ## 4. Budgets & Self-Discipline
 - You run under hard `max_turns` and `max_tokens` limits (hitting either exits `124`).

@@ -1,6 +1,6 @@
 [package]
 name = "anix-tools"
-description = "Layer 2 reference tools (`aview`, `aclr`, `anix-approve`, `anix-hook`)"
+description = "Layer 2 reference tools (`aview`, `aclr`, `aplan`, `asub`, `aedit`, `anix-approve`, `anix-hook`)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,6 +23,10 @@ path = "src/bin/aplan.rs"
 [[bin]]
 name = "asub"
 path = "src/bin/asub.rs"
+
+[[bin]]
+name = "aedit"
+path = "src/bin/aedit.rs"
 
 [[bin]]
 name = "anix-approve"

@@ -1,7 +1,7 @@
 # Anix Runtime（Layer 2 参考发行包）说明文档
 
 **性质**：Informative（非 Core 规范，任何组件均可按 [RFC.md](RFC.md) 独立替换）  
-**适用范围**：`anix-runtime`（Layer 2）默认组合发行包——包含 `anix`（Core）、`msh`（含后台 reaper）、`anix-approve`（Shell 审批包装器）、`anix-provider`、`a*` 工具集（`aview`、`aclr`、`aplan`）、独立前置钩子脚本（`10-agents-md`、`15-memory`、`20-skills`、`30-tips`）以及跨平台安装与自检约定。  
+**适用范围**：`anix-runtime`（Layer 2）默认组合发行包——包含 `anix`（Core）、`msh`（含后台 reaper）、`anix-approve`（Shell 审批包装器）、`anix-provider`、`a*` 工具集（`aview`、`aclr`、`aplan`、`asub`、`aedit`）、独立前置钩子脚本（`10-agents-md`、`15-memory`、`20-skills`、`30-tips`）以及跨平台安装与自检约定。  
 
 ---
 
@@ -24,7 +24,7 @@
 | **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |
 | **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |
 | **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过同目录 BusyBox 软链 `anix-provider-{openai-responses,openai-compat,anthropic}` 自动分流方言。 |
-| **`aview`、`aclr`、`aplan`** | `~/.local/libexec/anix/tools/` | 模型侧显式工具（通过 `$ANIX_CTL` 与 `anix` 通信）；由 `anix` 运行时前置注入子进程 `$PATH`。 |
+| **`aview`、`aclr`、`aplan`、`asub`、`aedit`** | `~/.local/libexec/anix/tools/` | 模型侧显式工具（其中 `aedit` 为纯独立跨平台原子编辑工具，其余通过 `$ANIX_CTL`/Maildir 协同）；由 `anix` 运行时前置注入子进程 `$PATH`。 |
 | **`20-skills`、`30-tips`** | `~/.config/anix/hooks/pre-context.d/` | 独立 `pre-context.d/` 可执行钩子脚本（与内置 `builtin-tips/` 一并安装），遵循 POSIX `StrictModes`。 |
 
 ---
@@ -63,8 +63,9 @@ shell: anix-approve --decider ~/.config/anix/my-policy -- msh
 
 ---
 
-## 5. 参考辅助工具集：`aview`、`aclr` 与 `aplan`
+## 5. 参考辅助工具集：`aedit`、`aview`、`aclr`、`aplan` 与 `asub`
 
+* **`aedit write|replace|patch [--dry-run]`**：纯独立跨平台原子文件编辑工具（零内核/前端耦合，保留原有 CRLF/BOM/权限，唯一匹配 fail-fast 校验，输出标准 unified diff）。
 * **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。
 * **`aclr -s`**：向 `$ANIX_CTL` 写入 `{"op":"compact"}`，触发全量压缩。
 * **`aclr -t <turn_id> ["<summary>"]`**：向 `$ANIX_CTL` 写入 `fold` 帧，执行手工或自动摘要尾部折叠（保留冻结前缀缓存）。
