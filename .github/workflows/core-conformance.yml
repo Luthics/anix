@@ -83,7 +83,7 @@ jobs:
           python3 -B harness/conformance/core-v0.4/check.py application --linux-syscalls
 
   windows-native:
-    name: Native Windows Maildir and Tree WAL
+    name: Native Windows Core conformance
     needs: revision
     runs-on: windows-latest
     steps:
@@ -98,7 +98,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: application
-      - name: Verify Maildir and historical WAL behavior against their RFC assertions
+      - name: Verify native Maildir, Tree WAL and Provider configuration against their RFC assertions
         run: >-
           python -X utf8 -B harness/conformance/core-v0.4/check.py application --cases
           test_invalid_send_timeout_stops_before_creating_either_maildir
@@ -109,6 +109,10 @@ jobs:
           test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
           test_waiter_publishes_during_initial_inference_and_receives_only_the_later_cycle
           test_failed_initial_inference_leaves_the_published_request_for_restart
+          test_provider_and_model_layers_are_independent_at_the_wire
+          test_cli_param_literal_and_string_boundaries_in_both_modes
+          test_wide_integer_params_keep_their_values_at_the_provider_boundary
+          test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup
 
   static:
     name: Static musl (${{ matrix.target }})

@@ -50,6 +50,9 @@
 3.1-23	（默认 `300`；	真实 idle 事件报告默认 300 秒、无租约和无 Provider 调用	!test_unconfigured_inbox_idle_timeout_reports_the_default
 3.1-24	anix send <MAILDIR> [--wait [--timeout <SEC>]]	--timeout 缺少 --wait 或秒数非法时，在创建任何邮件目录前拒绝	!test_invalid_send_timeout_stops_before_creating_either_maildir
 3.1-26	指定秒数超时未获锁以退出码 `124` 退出	超大期限若获准且没有争用，正常加锁和写入；超出实现范围则提前以 2 拒绝	!test_oversized_wal_lock_deadline_does_not_crash_or_create_a_partial_wal #119
+3.1-27	值优先按 JSON 字面量解析，否则作为字符串	以两种传输实读参数，比较合法整数、转义、空值及相似非法字面量的完整类型和值	!test_cli_param_literal_and_string_boundaries_in_both_modes
+3.1-28	`--param <KEY=VALUE>`	宽整数可以保真传递或整段文本回退，若作为无效配置拒绝则不能调度或更改已有 WAL	!test_wide_integer_params_keep_their_values_at_the_provider_boundary #149
+3.1-29	`-q, --quiet`（等价于 `--stderr explicit`）	调整冲突选项顺序后比较两种 quiet 别名、实际 stderr 与请求元数据，也比较拒绝时的外部效果	!test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup #27
 3.2-01	1. **编码与行尾**：文件必须为合法 UTF-8；同时兼容 `\n` 与 `\r\n`。	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	2. **Shebang**：首行以 `#!` 开头时忽略该行。	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	3. **YAML Frontmatter**：Shebang 之后（或首行）若出现独占一行的 `---`，则至下一个独占一行的 `---` 之间作为 YAML 1.2 解析；其余文本（去首尾空行）作为 `agent_prompt`。无 `---` 块时全文作为 `agent_prompt`。	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -77,6 +80,8 @@
 3.3-18	达到上限且任务未完成时以退出码 `124` 退出	同一常驻进程为两个独立批次各提供两次推理预算	!test_each_maildir_cycle_receives_a_fresh_turn_budget
 3.3-19	原样透传至 IR `header.params`	块字符串尾换行按 YAML 1.2 解析后逐字透传，脚本提示词独立	!test_frontmatter_block_chomping_is_independent_of_field_position #23
 3.3-20	原样透传至 IR `header.params`	显式空值和字符串保真，拒绝非有限数与会发生类型冲突的键静默变成另一种 IR，并保留已有 WAL 字节	!test_unrepresentable_provider_params_fail_without_mutating_the_wal #136
+3.3-21	开放键值对透传字典，浅合并后原样透传至 IR `header.params`	16 种独立路由组合均使用相应 Provider 的参数，脚本保留独立键，CLI 整项替换同键对象	!test_provider_and_model_layers_are_independent_at_the_wire
+3.3-22	浅合并后原样透传至 IR `header.params`	使用十进制精确解析实际协议原字节；超出机器整数边界的相邻值不得被替换成其他数值	!test_wide_integer_params_keep_their_values_at_the_provider_boundary #149
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
@@ -109,6 +114,8 @@
 3.4-30	或目标 WAL 为空	显式选叶失败不创建原本不存在的 WAL，已有空文件保持 0 字节	!test_invalid_leaf_does_not_create_missing_wal_or_change_an_empty_one #98
 3.4-31	配置文件 [providers.<name>.params]	四层实际路由变更只读取选中 Provider 的默认参数，高优先级按键整体替换	!test_provider_specific_params_follow_route_when_resuming_one_wal
 3.4-32	主动注入 `ANIX_INBOX=<abs_dir>`	初始 msh 工具在全新及预建队列中均收到正确绝对路径，预建队列允许直接同步并改名发布	!test_initial_msh_tool_publishes_directly_to_an_existing_maildir !test_fresh_maildir_archive_and_history_agree_with_the_first_tools_publication #21
+3.4-33	高覆盖低	分别选取 provider 和 model 的最高有效层，4×4 组合对照实际驱动名和 ANIX_MODEL	!test_provider_and_model_layers_are_independent_at_the_wire
+3.4-34	CLI --param > Frontmatter params	同层重复参数仍高于脚本中的同名键；记录同层裁决，确认获准的请求没有混入较低层的值	!test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup #27
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -436,6 +443,7 @@
 8.2-28	包含式 5 字段 `usage`	HTTP 正文短于 Content-Length 时，已有结束理由仍不能提交失败轮，WAL 保留成功轮的独立用量	!test_short_http_body_retries_despite_a_valid_stop_reason_and_usage_frame
 8.2-29	重试归属契约不变	参考适配器收到不可重试的流内错误，随后附加的成功终结帧不改变本轮结果	!test_nonretryable_upstream_error_ends_the_response_before_trailing_success
 8.2-30	`ANIX_PROVIDER_API_KEY`	参考 Responses 驱动在两种模式下按配置向环回端点省略或携带授权头	!test_responses_doctor_and_inference_agree_on_empty_endpoint_credentials #4
+8.2-31	公共环境变量	核对四个驱动实际得到的地址、合成凭据、超时与传输模式，避免模型与 Provider 来自不同层时串用配置	!test_provider_and_model_layers_are_independent_at_the_wire
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
