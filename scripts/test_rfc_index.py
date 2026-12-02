@@ -219,6 +219,58 @@ class IndexChecks(unittest.TestCase):
         with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "§3.3-01.*assertion did not execute"):
             runner["run_witnesses"](self.root, cases)
 
+    def test_issue_report_requires_complete_passes_even_in_a_failing_suite(self):
+        self.source.unlink()
+        source = self.root / "tests/test_issue_evidence.py"
+        source.write_text(dedent("""\
+            import unittest
+            class Outcomes(unittest.TestCase):
+                # RFC §3.3-01 — 两个条款共享一个通过的用例。
+                # RFC §3.3-02 — 第二个条款还关联另一个 issue。
+                def test_green(self):
+                    # RFC-ASSERT §3.3-01, §3.3-02
+                    self.assertEqual(self.id().split(".")[-1], "test_green")
+
+                # RFC §3.3-01 — 一个成功子测试不能掩盖另一个失败的子测试。
+                def test_partial(self):
+                    for value in (1, 2):
+                        with self.subTest(value=value):
+                            # RFC-ASSERT §3.3-01
+                            self.assertEqual(value, 1)
+
+                # RFC §3.3-01 — 执行过标记断言仍要识别被跳过的子测试。
+                def test_skipped(self):
+                    # RFC-ASSERT §3.3-01
+                    self.assertTrue(self.id())
+                    with self.subTest(stage=2):
+                        self.skipTest("fixture")
+
+                # RFC §3.3-01 — unittest 返回成功但标记断言未执行。
+                def test_missing(self):
+                    return
+                    # RFC-ASSERT §3.3-01
+                    self.assertTrue(self.id())
+            """))
+        self.catalog.write_text("3.3-01\tDefault is reply.\t默认回复\t!test_green !test_partial !test_skipped !test_missing #17\n"
+                                "3.3-02\tInvalid value rejects.\t非法值\t!test_green #17 #42\n")
+        runner = runpy.run_path(str(Path(__file__).with_name("check-rfc-assertions.py")))
+        cases = runner["index"]["read_cases"](self.root)
+        _, requirements = runner["index"]["read_requirements"](self.root, checked_tables={"3.3": "字段"})
+        runner["index"]["reconcile"](cases, requirements)
+        coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / "conformance/core-v0.4/rfc_coverage.py"))
+        summary = StringIO()
+        render = partial(coverage["report_issue_results"], summary, requirements, cases,
+                         repo="https://example.test/r", source="https://example.test/r/blob/harness/suite")
+        with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "assertion did not execute"):
+            runner["run_witnesses"](self.root, cases, on_results=render)
+        rows = [row.split("|") for row in summary.getvalue().splitlines() if row.startswith("| [#")]
+        self.assertEqual([row[2].strip() for row in rows], ["1/4", "1/1"])
+        self.assertTrue(all(row[3].count("[`test_green`]") == 1 for row in rows))
+        self.assertIn("/issues/17)", rows[0][1])
+        self.assertIn(f"/suite/tests/{source.name}#L", rows[0][3])
+        self.assertTrue(all(f"[`test_{name}`]" in rows[0][4] for name in ("partial", "skipped", "missing")))
+        self.assertEqual(rows[1][4].strip(), "—")
+
     def test_local_helper_links_only_count_when_the_owning_test_executes_them(self):
         template = self.source.read_text().replace(
             '        # RFC-ASSERT §3.3-01\n'

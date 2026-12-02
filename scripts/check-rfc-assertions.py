@@ -24,13 +24,13 @@ def code_objects(code):
             yield from code_objects(value)
 
 
-def run_witnesses(root, cases):
+def run_witnesses(root, cases, *, on_results=None):
     strict = {key: case for key, case in cases.items() if case.assertions}
     if not strict:
         raise ValueError("no assertion-linked RFC cases")
     suite = unittest.TestSuite()
     locations = {}
-    selected = set()
+    selected = {}
     for path in sorted({case.path for case in strict.values()}):
         file = root / path
         tests = unittest.TestLoader().discover(str(file.parent), pattern=file.name)
@@ -42,12 +42,12 @@ def run_witnesses(root, cases):
             method = getattr(test, name)
             if Path(method.__code__.co_filename).resolve() != file.resolve() or key in selected:
                 raise ValueError(f"{key}: ambiguous runtime test identity")
-            selected.add(key)
+            selected[key] = test.id()
             for code in code_objects(method.__code__):
                 locations[id(code)] = (method.__code__, strict[key])
             suite.addTest(test)
-    if selected != strict.keys():
-        raise ValueError(f"strict tests absent from unittest discovery: {sorted(strict.keys() - selected)}")
+    if selected.keys() != strict.keys():
+        raise ValueError(f"strict tests absent from unittest discovery: {sorted(strict.keys() - selected.keys())}")
 
     visited = set()
 
@@ -70,17 +70,29 @@ def run_witnesses(root, cases):
 
         return visit
 
+    passed = set()
+
+    class WitnessResult(unittest.TextTestResult):
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            passed.add(test.id())
+
     previous = sys.gettrace()
     try:
         sys.settrace(trace)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        result = unittest.TextTestRunner(verbosity=2, resultclass=WitnessResult).run(suite)
     finally:
         sys.settrace(previous)
     errors = []
+    verified = {key for key, test_id in selected.items() if test_id in passed}
     for key, case in strict.items():
         for id_, lines in case.assertions.items():
-            errors.extend(f"{case.path}:{line} §{id_} {case.name}: assertion did not execute"
-                          for line in lines if (key, line) not in visited)
+            for line in lines:
+                if (key, line) not in visited:
+                    verified.discard(key)
+                    errors.append(f"{case.path}:{line} §{id_} {case.name}: assertion did not execute")
+    if on_results is not None:
+        on_results(verified)
     if errors:
         raise ValueError("\n".join(errors))
     if not result.wasSuccessful() or result.skipped or result.expectedFailures:

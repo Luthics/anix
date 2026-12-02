@@ -12,6 +12,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux 与 macOS 使用同一次提交。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
+每个平台运行结束后，CI 摘要按条款清单中的 issue 编号列出对应的用例和源码链接。只有整个用例通过、所有子测试成功且每条标记断言都执行，才计为通过。同一个 issue 经多个条款关联到同一用例时只计一次。判断能否关单时，还需核对用例是否覆盖原单的复现条件。
+
 §1.3 四层边界、§3.3 Frontmatter、§4.1 外部 FD、§4.2 Shell 子进程 FD、§5.3 信号和 §5.4 退出码的表格以每一行完整原文为锚。即使测试和索引同时漏写，新增表行也会让 CI 失败；现有表行的默认值、类型或约束变更后，也需复核该行断言。字段行为通过实际 Provider 请求、Trace、WAL 或进程输出验证。
 
 §1.2、§1.4 及 Runtime §1 的列表项采用同一检查。隔离部署只复制 Core 二进制，用独立的规则包装器、Shell、Provider、压缩器和钩子，通过真实工具帧触发压缩。前置钩子在两个阶段都变换实际 IR。FD 用例在同一轮验证外部输入、Trace、子进程侧信道及脚本自己的重定向各自独立。

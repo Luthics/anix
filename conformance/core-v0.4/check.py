@@ -7,7 +7,7 @@ import runpy
 import subprocess
 import sys
 
-from rfc_coverage import check_body_witnesses, report_inventory
+from rfc_coverage import check_body_witnesses, report_inventory, report_issue_results
 
 SUITE = Path(__file__).resolve().parent
 runner = runpy.run_path(str(SUITE.parents[1] / "scripts/check-rfc-assertions.py"))
@@ -68,12 +68,14 @@ def main():
         check_body_witnesses(document, all_requirements)
     if args.inventory:
         return
+    report = None
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         repo = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'
         harness = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SUITE, text=True).strip()
         suite_path = suite.relative_to(SUITE.parents[1])
         with open(summary, "a", encoding="utf-8") as out:
             print(f"### {version} · [{revision[:8]}]({repo}/commit/{revision})\n", file=out)
+            print("<details><summary>RFC 条款、用例与断言位置</summary>\n", file=out)
             print("| RFC | Test | Assertions |\n| --- | --- | --- |", file=out)
             for case in cases.values():
                 file = f"{repo}/blob/{harness}/{suite_path}/{case.path}"
@@ -85,6 +87,11 @@ def main():
             print(file=out)
             for document in (index["RFC"], index["RUNTIME"]):
                 report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document}?plain=1")
+            print("\n</details>", file=out)
+
+        def report(verified):
+            with open(summary, "a", encoding="utf-8") as out:
+                report_issue_results(out, requirements, cases, verified, repo, f"{repo}/blob/{harness}/{suite_path}")
     build = ["cargo", "build", "--locked", "--workspace", "--bins", "--message-format=json-render-diagnostics"]
     if args.musl_target:
         build.extend(("--release", "--target", args.musl_target))
@@ -97,7 +104,7 @@ def main():
     os.environ["ANIX_RFC_BINARY"] = binaries["anix"]
     os.environ["ANIX_RFC_PROVIDER"] = binaries["anix-provider"]
     os.environ["ANIX_RFC_ACLR"] = binaries["aclr"]
-    runner["run_witnesses"](suite, cases)
+    runner["run_witnesses"](suite, cases, on_results=report)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,28 @@
-"""Inventory RFC body lines independently from the hand-maintained test catalog."""
+"""Report RFC line coverage and test results for issues linked to those requirements."""
 import re
+
+
+def report_issue_results(out, requirements, cases, verified, repo, source):
+    by_issue = {}
+    for key, case in cases.items():
+        for requirement in case.assertions:
+            for ref in requirements[requirement].refs:
+                if ref.startswith("#"):
+                    by_issue.setdefault(int(ref[1:]), set()).add(key)
+    if not by_issue:
+        return
+    print("\n### Issue 对应的测试结果\n", file=out)
+    print("按本平台清单中的条款归集。同一用例的全部子测试通过且每条标记断言均已执行，才计入通过。\n", file=out)
+    print("| Issue | 通过用例数 | 通过 | 未验证通过 |\n| --- | --- | --- | --- |", file=out)
+    for number, keys in sorted(by_issue.items()):
+        passed, outstanding = [], []
+        for key in sorted(keys):
+            case = cases[key]
+            link = f"[`{case.name}`]({source}/{case.path}#L{case.line})"
+            group = passed if key in verified else outstanding
+            group.append(link)
+        print(f"| [#{number}]({repo}/issues/{number}) | {len(passed)}/{len(keys)} "
+              f"| {', '.join(passed) or '—'} | {', '.join(outstanding) or '—'} |", file=out)
 
 
 # These standalone explanatory lines introduce terminology, a list or an example.
