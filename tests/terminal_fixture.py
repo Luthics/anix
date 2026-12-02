@@ -56,3 +56,43 @@ def read_until_any(master, markers):
 
 def read_until(master, marker):
     return read_until_any(master, (marker,))[1]
+
+
+def interrupt_after_provider_stdout_eof(root, bin_dir, example):
+    """Interrupt the foreground example after its oneshot Provider closes stdout but before it exits."""
+    (root / "bash.agent").symlink_to(example)
+    config = root / ".config/anix"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text("[providers.openai-responses]\nbin='local-provider'\nmode='oneshot'\n")
+    provider = root / "local-provider"
+    provider.write_text("""#!/bin/sh
+/bin/cat > request
+trap 'printf term > stopped; exit 0' TERM
+printf '%s\\n' '{"type":"text_delta","text":"fixture-final"}' '{"type":"done","finish_reason":"stop"}'
+exec 1>&-
+/bin/sleep 0.25
+printf ready > stdout-closed
+/bin/sleep 5
+printf finished > natural-exit
+""")
+    provider.chmod(0o700)
+    prompt = b"RFC-ready> "
+    env = {"HOME": str(root), "PATH": f"{root}:{bin_dir}:/usr/bin:/bin",
+           "TERM": "dumb", "RFC_PROMPT": prompt.decode(), "XDG_RUNTIME_DIR": str(root / "run")}
+    with controlling_terminal(["/bin/bash", "--noprofile", "--norc", "-i"], root, env) as (master, _):
+        os.write(master, b"PS1=$RFC_PROMPT\n")
+        read_until(master, prompt)
+        os.write(master, b'./bash.agent --trace-fd=7 "xxx" 7>trace\n')
+        # Interrupt during child cleanup regardless of how anix formats
+        # the final delta. Allow its pipe reader time to observe EOF.
+        deadline = time.monotonic() + 4
+        while not (root / "stdout-closed").exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError("provider did not close stdout")
+            time.sleep(.01)
+        os.write(master, b"\x03")
+        output = read_until(master, prompt)
+        os.write(master, b'printf "%s" "$?" | cat > result\n')
+        read_until(master, prompt)
+        os.write(master, b"exit\n")
+    return output

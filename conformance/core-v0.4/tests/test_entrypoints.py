@@ -204,6 +204,20 @@ for line in sys.stdin:
             # RFC-ASSERT §2-03
             self.assertEqual(self.success().stdout, b"driver-1")
 
+        # #28 的原场景：配置目录、项目目录和调用者 cwd 各有同名驱动。创建上级
+        # .anix 后，从嵌套目录再次调用，仍应得到 cwd 的回执。
+        nested = self.root / "project/nested"
+        nested.mkdir(parents=True)
+        for folder, source in zip((self.root, nested.parent, nested), paths):
+            (folder / "driver").symlink_to(source / "wire-peer")
+        self.configure()
+        self.config.write_text(self.config.read_text().replace(str(self.root / "first"), "./driver"))
+        for marker in (None, ".anix"):
+            if marker:
+                (nested.parent / marker).mkdir()
+            # RFC-ASSERT §2-03
+            self.assertEqual(self.success(cwd=nested).stdout, b"driver-2")
+
     # RFC §2-05 — Shell 首词和外部压缩器都必须从同一规则选择真实可执行文件，分别观察工具结果与下一次请求。
     # RFC §2-06 — 同一套独立 POSIX 组件可通过公开配置替换发行包的 Shell 与摘要器，Provider 仍交付两轮结果。
     def test_alternate_shell_and_compactor_follow_the_same_component_resolution(self):

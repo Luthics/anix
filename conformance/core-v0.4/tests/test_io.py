@@ -31,6 +31,20 @@ def pty_bytes(master):
 
 
 class PosixIO(OfflineApp):
+    # RFC §1.2-02 — 原 shell 中直接运行发行示例，在 Provider 已关 stdout 后按一次 Ctrl+C，再运行管道读取退出状态。
+    # RFC §5.3-02 — 收到 done 和 EOF 时 Provider 仍可存活；中断必须送达 TERM，两条终止 Trace 均报告 130。
+    def test_ctrl_c_reaps_a_provider_after_stdout_eof_and_restores_the_pipeline(self):
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tests/terminal_fixture.py"))
+        example = Path(os.environ["ANIX_RFC_APPLICATION"]) / "examples/bash.agent"
+        output = fixture["interrupt_after_provider_stdout_eof"](self.root, Path(self.binary).parent, example)
+        # RFC-ASSERT §1.2-02
+        self.assertEqual((self.root / "result").read_bytes(), b"130", output)
+        ends = [(row["type"], row["exit_code"]) for row in self.records(self.root / "trace")
+                if row["type"] in ("cycle_end", "run_end")]
+        # RFC-ASSERT §5.3-02
+        self.assertEqual(((self.root / "stopped").exists(), (self.root / "natural-exit").exists(), ends),
+                         (True, False, [("cycle_end", 130), ("run_end", 130)]), output)
+
     # RFC §4.2-06 — 同一轮使用外部 fd 4、9、Trace fd 与工具三个匿名通道，分别观察输入、Trace 和实际侧信道字节。
     # RFC §1.4-12 — 工具通过公布的环境变量访问通道，普通模式可另用数字 4 打开自己的文件。
     def test_core_input_trace_and_child_sidechannels_have_independent_descriptors(self):

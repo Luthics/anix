@@ -219,7 +219,7 @@ raise SystemExit(13)
                          (1, True, "hold", 24, command, True))
 
     # RFC §6.1-02 — msh 强杀抗 SIGTERM 的真实工具后仍按协议向模型返回 124 并标记工具错误。
-    # RFC §R3-08 — worker 先报告 SIGTERM 但继续占据一个真实 flock。等待期间结束后，锁释放且 worker 未自然运行到末尾。
+    # RFC §R3-08 — 抗 TERM 的 worker 在宽限期内仍持锁；在 worker 内部计时，区分两秒清理和旧文档的三秒。
     def test_msh_kills_a_term_resistant_worker_and_releases_its_lock(self):
         script = self.root / "resistant.py"
         script.write_text("""import fcntl
@@ -229,6 +229,13 @@ import time
 
 def on_term(*_):
     Path("received-term").write_text("SIGTERM")
+    time.sleep(1)
+    Path("inside-grace").touch()
+    # Leave scheduling margin on either side of the two-second deadline.
+    # This marker is reachable with a three-second grace, even if the next
+    # Provider request takes much longer to return to the test process.
+    time.sleep(1.75)
+    Path("outlived-grace").touch()
 
 signal.signal(signal.SIGTERM, on_term)
 with Path("lifetime").open("wb") as lock:
@@ -250,5 +257,6 @@ with Path("lifetime").open("wb") as lock:
             except BlockingIOError:
                 pass
         # RFC-ASSERT §R3-08
-        self.assertEqual(((self.root / "received-term").read_text(), released, (self.root / "natural-exit").exists()),
-                         ("SIGTERM", True, False))
+        self.assertEqual(((self.root / "received-term").read_text(), (self.root / "inside-grace").exists(),
+                          (self.root / "outlived-grace").exists(), released, (self.root / "natural-exit").exists()),
+                         ("SIGTERM", True, False, True, False))

@@ -7,7 +7,7 @@ import unittest
 
 
 RELEASE_PROGRAMS = (
-    "anix", "msh", "anix-approve", "anix-hook", "anix-provider", "aview", "aclr", "aplan", "asub",
+    "anix", "msh", "anix-approve", "anix-hook", "anix-provider", "aview", "aclr", "aplan", "asub", "aedit",
 )
 ELF_MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 

@@ -15,12 +15,11 @@ import unittest
 
 
 PRIVATE = Path("libexec/anix")
+PORTABLE_TOOLS = ("aview", "aclr", "aplan", "asub", "aedit")
 LAYOUT = {"anix": Path("bin"), "msh": PRIVATE, "anix-approve": PRIVATE, "anix-provider": PRIVATE,
-          "anix-hook": PRIVATE, "aview": PRIVATE / "tools", "aclr": PRIVATE / "tools",
-          "aplan": PRIVATE / "tools", "asub": PRIVATE / "tools"}
+          "anix-hook": PRIVATE, **dict.fromkeys(PORTABLE_TOOLS, PRIVATE / "tools")}
 DIALECTS = ("openai-responses", "openai-compat", "anthropic")
 HOOKS = ("10-agents-md", "15-memory", "20-skills", "30-tips")
-PORTABLE_TOOLS = ("aview", "aclr", "aplan")
 
 
 def mode(path):
@@ -118,7 +117,7 @@ esac
     # RFC §R2-02 — msh 可执行文件位于私有 libexec。
     # RFC §R2-03 — anix-approve 可执行包装器位于同一私有目录。
     # RFC §R2-04 — 三个异名软链均指向同一个真实 Provider 二进制。
-    # RFC §R2-05 — aview、aclr、aplan 位于 Core 注入的私有工具目录。
+    # RFC §R2-05 — 两个安装入口都提供 aview、aclr、aplan、asub 和 aedit 五个私有工具。
     # RFC §R2-06 — 20-skills 和 30-tips 的安装链接解析为可执行、不可由 group/world 写入的独立钩子。
     # RFC §R7-10 — 安装脚本发布全部四个前置钩子，实际执行目标权限为 0755。
     # RFC §R8-01 — 两个安装入口都从私有 HOME 启动实际二进制，且安装默认 skills/tips 钩子。

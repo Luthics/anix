@@ -196,6 +196,16 @@ if IS_CONTEXT:
                 self.assertEqual((result.returncode, bool(result.stderr), self.wal.exists(), self.calls.exists()),
                                  (2, True, False, False))
 
+        # #29 / #56 的历史 TOML 键现已退出 Core 配置。逐个核对具体键名和
+        # 退出码，避免把解析失败误判为已经验证了 Shell 对超时上限的裁剪。
+        for key in ("msh_timeout_sec", "max_msh_timeout_sec"):
+            with self.subTest(retired=key):
+                self.config.write_text(base.replace("[defaults]\n", f"[defaults]\n{key}=2\n"))
+                result = self.invoke("-c", self.wal)
+                # RFC-ASSERT §7.1-02
+                self.assertEqual((result.returncode, key.encode() in result.stderr, self.wal.exists(), self.calls.exists()),
+                                 (2, True, False, False), result.stderr)
+
     # RFC §4.4-01 — 默认系统契约、外部同名替换、0 字节和 /dev/null 屏蔽逐一进入实际 Provider 请求。
     # RFC §7.2-01 — 逆序创建两个 hook，最终系统消息仍按 ASCII 顺序变换，未设置 +x 的同级文件被忽略。
     # RFC §8.3-01 — 每个成功 hook 读上一阶段的 Canonical IR 并将自己的输出传到下一阶段。

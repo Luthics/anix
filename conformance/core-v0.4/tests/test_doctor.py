@@ -33,6 +33,27 @@ class Doctor(OfflineApp):
         return subprocess.run([self.binary, "--doctor"], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=8)
 
+    # RFC §2-02 — 默认 Provider 仅在用户 PATH 中可执行；实际启动必须找到它并交付回答。
+    # RFC §R8-03 — 同一配置的自检先通过，移走该程序后失败并点名它；两次自检都不启动驱动。
+    def test_doctor_resolves_a_custom_default_provider_from_path(self):
+        driver_dir = self.root / "user-bin"
+        driver_dir.mkdir()
+        driver = (self.root / "first").rename(driver_dir / "record-provider")
+        self.env["PATH"] = f"{driver_dir}:{self.env['PATH']}"
+        self.config.write_text('[defaults]\nprovider="fixture"\nmodel="offline"\nshell="none"\n'
+                               '[providers.fixture]\nbin="record-provider"\nmode="oneshot"\napi_key_env=""\n')
+        installed = self.doctor()
+        self.assertFalse(self.calls.exists())
+        result = self.success("-q")
+        # RFC-ASSERT §2-02
+        self.assertEqual((result.stdout, [call["provider_bin"] for call in self.records(self.calls)]),
+                         (b"answer", ["record-provider"]))
+        driver.unlink()
+        missing = self.doctor()
+        # RFC-ASSERT §R8-03
+        self.assertEqual((installed.returncode, missing.returncode, b"record-provider" in missing.stderr,
+                          len(self.records(self.calls))), (0, 1, True, 1), (installed.stderr, missing.stderr))
+
     # RFC §3.1-06 — 使用独立 --doctor 入口，确认实际配置和可本地观测的检查成功。
     # RFC §R8-02 — 私有运行目录建立后保持 0700；管道和真实 flock 探测完成，探测文件已清理。
     def test_doctor_checks_valid_configuration_pipe_and_local_locking(self):

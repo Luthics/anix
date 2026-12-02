@@ -1,4 +1,4 @@
-"""Drive the actual aview and aplan binaries through their documented side channel."""
+"""Run the reference tools with real files and their documented I/O channels."""
 import json
 import os
 from pathlib import Path
@@ -30,6 +30,34 @@ def markdown(steps):
 class RuntimeTools(OfflineApp):
     def binary_for(self, name):
         return Path(os.environ["ANIX_RFC_BUILD_DIR"]) / name
+
+    # RFC §1.3-03 — 私有 aedit 独立运行，使用文件和标准流即可完成编辑。
+    # RFC §R5-12 — 比较 dry-run 与实写的 unified diff，检查 BOM、CRLF、权限和歧义替换失败后的原文。
+    def test_aedit_preview_matches_the_applied_edit_and_preserves_file_format(self):
+        target = self.root / "notes.txt"
+        original = b"\xef\xbb\xbfalpha\r\nbeta\r\n"
+        target.write_bytes(original)
+        target.chmod(0o640)
+        edited = original.replace(b"alpha", b"beta")
+
+        def replace(old, new, *flags):
+            argv = [self.binary_for("aedit"), "replace", target.name, "--old", old, "--new", new, *flags]
+            return subprocess.run(argv, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=5)
+
+        preview = replace("alpha", "beta", "--dry-run")
+        # RFC-ASSERT §R5-12
+        self.assertEqual((preview.returncode, target.read_bytes(), b"@@ " in preview.stdout,
+                          b"-alpha" in preview.stdout, b"+beta" in preview.stdout),
+                         (0, original, True, True, True), preview.stderr)
+        applied = replace("alpha", "beta")
+        # RFC-ASSERT §1.3-03, §R5-12
+        self.assertEqual((applied.returncode, applied.stdout, target.read_bytes(), stat.S_IMODE(target.stat().st_mode)),
+                         (0, preview.stdout, edited, 0o640), applied.stderr)
+        ambiguous = replace("beta", "ambiguous")
+        # RFC-ASSERT §R5-12
+        self.assertNotEqual(ambiguous.returncode, 0)
+        self.assertEqual(target.read_bytes(), edited)
 
     def tool(self, name, *args, data=b"", search=None):
         read_fd, write_fd = os.pipe()

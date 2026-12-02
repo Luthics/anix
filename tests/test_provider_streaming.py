@@ -12,7 +12,7 @@ import unittest
 from http.server import HTTPServer
 
 from http_fixture import JsonRequest
-from terminal_fixture import controlling_terminal, read_until
+from terminal_fixture import controlling_terminal, interrupt_after_provider_stdout_eof, read_until
 
 
 def accept_request(http, master):
@@ -550,40 +550,8 @@ printf '%s\\n' '{"type":"text_delta","text":"fixture reply"}' '{"type":"done","f
 
     # RFC §6.4-01 — 在 Provider 已关 stdout、进程仍未退出时中断，原 shell 恢复且状态为 130。
     def test_keyboard_interrupt_reaches_a_provider_that_closed_stdout_before_exit(self):
-        (self.root / "bash.agent").symlink_to(Path(__file__).resolve().parents[1] / "examples/bash.agent")
-        config = self.root / ".config/anix"
-        config.mkdir(parents=True)
-        (config / "config.toml").write_text("[providers.openai-responses]\nbin='local-provider'\nmode='oneshot'\n")
-        provider = self.root / "local-provider"
-        provider.write_text("""#!/bin/sh
-/bin/cat > request
-trap 'printf term > stopped; exit 0' TERM
-printf '%s\\n' '{"type":"text_delta","text":"fixture-final"}' '{"type":"done","finish_reason":"stop"}'
-exec 1>&-
-/bin/sleep 0.25
-printf ready > stdout-closed
-/bin/sleep 5
-printf finished > natural-exit
-""")
-        provider.chmod(0o700)
-        prompt = b"RFC-ready> "
-        env = {"HOME": str(self.root), "PATH": f"{self.root}:{self.bin_dir}:/usr/bin:/bin",
-               "TERM": "dumb", "RFC_PROMPT": prompt.decode(), "XDG_RUNTIME_DIR": str(self.root / "run")}
-        with controlling_terminal(["/bin/bash", "--noprofile", "--norc", "-i"], self.root, env) as (master, _):
-            os.write(master, b"PS1=$RFC_PROMPT\n")
-            read_until(master, prompt)
-            os.write(master, b'./bash.agent --trace-fd=7 "xxx" 7>trace\n')
-            # Interrupt during child cleanup regardless of how anix formats
-            # the final delta. Allow its pipe reader time to observe EOF.
-            deadline = time.monotonic() + 4
-            while not (self.root / "stdout-closed").exists():
-                self.assertLess(time.monotonic(), deadline, "provider did not close stdout")
-                time.sleep(.01)
-            os.write(master, b"\x03")
-            output = read_until(master, prompt)
-            os.write(master, b'printf "%s" "$?" | cat > result\n')
-            read_until(master, prompt)
-            os.write(master, b"exit\n")
+        app = Path(os.environ.get("ANIX_RFC_APPLICATION", Path(__file__).resolve().parents[1]))
+        output = interrupt_after_provider_stdout_eof(self.root, self.bin_dir, app / "examples/bash.agent")
         self.assertEqual(((self.root / "stopped").exists(), (self.root / "natural-exit").exists(),
                           (self.root / "result").read_text()), (True, False, "130"), output)
         self.check_interrupted_cycle("initial", 1)

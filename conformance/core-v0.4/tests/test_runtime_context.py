@@ -38,7 +38,7 @@ def memory(text):
 class RuntimeContext(OfflineApp):
     def install(self, *names):
         directory = self.root / "hooks/pre-context.d"
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(mode=0o755, parents=True, exist_ok=True)
         for name in names:
             (directory / name).symlink_to(Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "anix-hook")
         self.mask_contract_hook()
