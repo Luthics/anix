@@ -642,7 +642,7 @@
 | [`test_executable_script_on_path_and_by_relative_name_obeys_tty_eof_rules`](../tests/test_provider_streaming.py#L445) | [§4.1-02](../docs/RFC.md?plain=1#L171) | 无参数且 stdin 为终端时等待实际 EOF，再将输入交给 Provider。 |
 | [`test_keyboard_interrupt_returns_to_the_same_shell_while_waiting_for_provider`](../tests/test_provider_streaming.py#L495) | [§6.4-01](../docs/RFC.md?plain=1#L409) | 等待 Provider 时中断，原 shell 可继续执行管道。 |
 | [`test_keyboard_interrupt_reaches_a_provider_that_closed_stdout_before_exit`](../tests/test_provider_streaming.py#L552) | [§6.4-01](../docs/RFC.md?plain=1#L409) | 在 Provider 已关 stdout、进程仍未退出时中断，原 shell 恢复且状态为 130。 |
-| [`test_inbox_commits_one_message_then_interrupts_the_next_in_the_same_coprocess`](../tests/test_provider_streaming.py#L592) | [§4.2-02](../docs/RFC.md?plain=1#L202) | 成功消息先提交，下一条被中断时仍可识别已完成的轮次。 |
+| [`test_inbox_commits_one_message_then_interrupts_the_next_in_the_same_coprocess`](../tests/test_provider_streaming.py#L560) | [§4.2-02](../docs/RFC.md?plain=1#L202) | 成功消息先提交，下一条被中断时仍可识别已完成的轮次。 |
 
 ## `tests/test_rfc_tables.py`
 
