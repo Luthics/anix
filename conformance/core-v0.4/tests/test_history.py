@@ -121,6 +121,7 @@ class History(OfflineApp):
         prefix = self.wal.read_bytes()
         self.script(prompt="new prompt must not freeze")
         hook = self.root / "hooks/pre-context.d/20-fail-refresh"
+        hook.parent.chmod(0o700)
         hook.write_text("#!/bin/sh\ncat >/dev/null\n: > hook-ran\nprintf 'refresh failed' >&2\nexit 7\n")
         hook.chmod(0o700)
         result = self.invoke("-q", "-c", self.wal, "--compact-threshold", "1", args=("attempt checkpoint",))
