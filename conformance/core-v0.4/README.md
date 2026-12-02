@@ -34,6 +34,8 @@ Runtime §3 至 §8 的每条列表项也按全文核对。两个安装、普通
 
 §6.1、§7.2、§8.1、§8.2 和 §8.4 的列表也逐行校验。两个 Provider 模式分别读取真实协议记录，比较工具 schema、可选模型参数、四种消息角色、工具配对及轮次。Trace 用例在收到真实运行事件后关闭管道读端，再让 Provider 完成。Linux 检查缺失和空的工具钩子目录都不会创建额外子进程，且存在脚本时在正确的阶段运行。无效 `cmd` 的处理与协进程信封分别见 [#99](https://github.com/Luthics/anix/issues/99) 和 [#100](https://github.com/Luthics/anix/issues/100)。
 
+§8.2 保留的 Provider 契约通过真实线协议检验。用例逐次核对 1、2、4 秒退避和四次调度的 Trace，并对持续存活的协进程验证无关 SIGCHLD 唤醒。失败尝试的正文、工具和状态与成功应答隔离。协进程在终止帧前 EOF 时应换进程重发相同 IR。WAL 续跑检查同一 Provider 原样接收自己的 `opaque`，换路由时只保留可移植正文。[v0.3.0 §9.2](https://github.com/Luthics/anix/blob/8efec3e9d15fe3967bf6c59d2d898de70bb98893/docs/RFC.md?plain=1#L629) [#45](https://github.com/Luthics/anix/issues/45) [#6](https://github.com/Luthics/anix/issues/6)
+
 Maildir §4.3 的提交顺序用例在本地 Mock Provider 收到请求后、输出第一个响应前记录队列和 WAL。它能捕获推理完成前误移入 `done/` 的行为。Linux 的附加用例用 `strace` 直接观察同一批次的暂存文件同步、关闭、改名和 WAL 两次同步。运行命令如下。
 
 ```sh

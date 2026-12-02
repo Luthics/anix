@@ -106,6 +106,8 @@
 4.1-07	凡可读者阻塞读至 EOF	额外动态 FD 的写端保持在线，新字节须在本轮一次送给 Provider	!test_main_and_static_input_wait_for_both_live_writers_to_close
 4.1-08	实时流式直出	先观察 Core 接收首段的 Trace，确认纯文本即时输出而工具模式等待 done	!test_reply_commits_before_done_only_in_pure_text_mode
 4.1-09	ANSI 重置必须在	原始 stderr PTY 核对阶段换行、ANSI usage 重置及最终答复只走 stdout	!test_auto_stderr_finishes_terminal_phases_without_repeating_the_reply
+4.1-10	仅输出本轮周期成功结束	两个 Provider 模式均只将重试成功的最终回答交付到 reply 模式 stdout	!test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume
+4.1-11	无 `tool_calls` 正常 `done`	协进程提前 EOF 的半截响应不交付；新进程返回 done 后交付最终答案	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -213,6 +215,7 @@
 5.2-38	* 首轮写入 `session_init`（`id: 1`）与冻结 `role: "system"`（`id: 2, parent_id: 1`）；Config Drift 在当前分支尾部追加 `runtime_update`；`fold` 通过 `parent_id` 直接回挂祖先节点；`checkpoint` 作为分支上的压缩屏障，跨 `checkpoint` 仍可通过 `--leaf` 回到旧分支。	首条初始化事件和冻结系统消息分别为 id 1 和 2，冻结内容进入实际 Provider	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-39	4. **WAL 检查与检视工具链（`anix fsck` / `anix log`）**：	fsck 验证实际多分支 WAL，两次 log 各显示选中叶而排除兄弟分支	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-40	缺失 `id` 的历史线性 WAL	三个历史二进制的原始格式可连续重启续写，旧树选择不同父链	!test_historical_anix_wals_keep_their_prefix_session_and_selected_history
+5.2-41	**Append-Only 树状 JSONL（Tree WAL）**	从原叶选择不同 Provider 时，旧记录及原 opaque 字节保持不变	!test_switching_providers_keeps_transcript_without_foreign_opaque
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock
@@ -293,6 +296,12 @@
 8.2-12	上游不支持多模态输入时	实际 HTTP 415 针对有效图片，参考驱动不会发起另一请求	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.2-13	包含式 5 字段	手工和自动多层折叠的五项用量按已知离线响应相加	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
 8.2-14	两种模式、公共环境变量	常驻 Provider 以单个进程处理初始输入与下一批 Maildir，再观察标准输入 EOF	!test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal
+8.2-15	重试归属契约不变	两种适配模式都对同一 IR 最多重试三次，逐次验证 1、2、4 秒等待及最终错误	!test_retry_budget_and_each_backoff_match_in_both_adapter_modes #45
+8.2-16	重试归属契约不变	重试基于同一 IR，失败尝试的工具不执行、正文不追加到 WAL	!test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume
+8.2-17	`opaque` 状态透传	失败的 opaque 不落盘；成功数据经 WAL 和同 Provider 续跑精确往返	!test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume
+8.2-18	`opaque` 状态透传	同一 WAL 叶子选用原 Provider 时保留其 opaque；换 Provider 时保留正文，清除旧路由的 opaque	!test_switching_providers_keeps_transcript_without_foreign_opaque #6
+8.2-19	重试归属契约不变	协进程持续存活时单独注入 SIGCHLD，已开始的四秒退避不能提前结束	!test_unrelated_wakeup_does_not_shorten_coprocess_backoff #45
+8.2-20	保持 `coprocess`（默认）与 `oneshot` 两种模式	协进程没有终止帧即 EOF 后换进程，重发相同 IR 和同会话已提交的 opaque	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history #100
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
@@ -318,6 +327,9 @@
 8.4-21	* 显式激活、非阻塞、遇 `EPIPE` 静默关闭；公共信封含 `v`、`ts`、`pid`、`ppid`、`agent`、`type`。	读端收到运行与推理的真实公共信封后关闭，Provider 仍正常完成且无 EPIPE 诊断	!test_trace_consumer_can_disconnect_after_observing_live_events
 8.4-22	* 核心事件：`run_start`（含 `session_id`/`provider`/`model`/`shell`/`output`/`fresh_session`/`inbox_mode`/`leaf_id?`）、`cycle_start`（含 `cycle_id`/`source`/`message_ids?`/`start_turn_id`）、`llm_request_start`、`llm_response`、`provider_error`、`tool_start`、`tool_end`、`hold_started`、`hold_released`、`hold_expired`、`compact`（含 `checkpoint_node_id?`/`leaf_id?`）、`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）、`cycle_end`（严格提交屏障，含 `leaf_id?`/`message_ids?`）、`idle`（含 `active_holds`）、`warning`、`error`、`run_end`（含 `leaf_id?`）。	实际两次推理和两个工具的事件边界可排序，周期先开始后结束	!test_trace_brackets_two_real_tools_between_provider_requests
 8.4-23	`hold_started`、`hold_released`、`hold_expired`	真实 Trace 按注册、到期及释放区分不同 ID，空闲时的 active_holds 随状态变化	!test_staggered_hold_expiry_and_late_reply_preserve_the_other_lease
+8.4-24	`provider_error`	三次重试与最终失败一一对应四条 Trace，期间不发成功响应	!test_retry_budget_and_each_backoff_match_in_both_adapter_modes
+8.4-25	`provider_error`	失败的部分正文只属失败事件，随后只有成功响应且没有工具启动	!test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume
+8.4-26	`provider_error`	协进程断流时报告缺少终止帧与半截正文，新实例随后记录唯一正常响应	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history
 R1-01	* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。	Cargo 工作区正常与构建依赖证明两个 Core 包不可达参考实现	!test_layer_one_cannot_reach_reference_runtime_crates
 R1-02	* **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：	隔离部署以独立工具链完成实际带工具及压缩的会话	!test_core_only_binary_composes_independent_posix_strategies
 R1-03	* 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；	替换 Shell 通过公开环境变量写出实际交付和压缩控制帧	!test_core_only_binary_composes_independent_posix_strategies

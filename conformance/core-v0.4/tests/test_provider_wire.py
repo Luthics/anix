@@ -1,7 +1,10 @@
 """Test Core's external adapter protocol using synthetic credentials, local processes and JSONL."""
+from datetime import datetime
 import json
 import os
+import signal
 import subprocess
+import time
 
 from offline_app import OfflineApp
 
@@ -15,6 +18,17 @@ class ProviderWire(OfflineApp):
         self.config.write_text(original.replace('mode="oneshot"\n', fields, 1))
         self.env["FIXTURE_KEY"] = "offline-test-value"
         self.script({"shell": "/bin/sh"})
+
+    def make_oneshot_errors_exit_nonzero(self):
+        with (self.root / "first").open("a") as provider:
+            provider.write('''
+if os.environ["ANIX_PROVIDER_MODE"] == "oneshot" and frames[-1]["type"] == "error":
+    raise SystemExit(1)
+''')
+
+    @staticmethod
+    def trace_time(event):
+        return datetime.fromisoformat(event["ts"].replace("Z", "+00:00"))
 
     # RFC §6.1-07 — 实际发出的通用工具定义只有 cmd 必填，超时和终止选项分别声明为整数与布尔值。
     # RFC §8.1-08 — 对照 JSONL 首行与协进程请求解出的 header 字段，检查版本、可选模型参数和 meta。
@@ -125,6 +139,195 @@ class ProviderWire(OfflineApp):
                 # RFC-ASSERT §8.2-03
                 self.assertEqual(([r["provider_opaque"] for r in call["ir"] if "provider_opaque" in r],
                                   call["env"]["ANIX_SESSION_ID"]), ([opaque], session_id))
+
+    # RFC §8.2-15 — v0.4 §8.2 保留上版退避契约。两种模式都应发四次语义相同的 IR，并依次等足 1、2、4 秒。
+    # RFC §8.4-24 — 每次失败须先于下一次调度记录，最后一次也须有 provider_error 而没有成功事件。
+    def test_retry_budget_and_each_backoff_match_in_both_adapter_modes(self):
+        self.make_oneshot_errors_exit_nonzero()
+        (self.root / "responses.json").write_text(json.dumps([
+            [{"type": "error", "code": "busy", "message": f"backoff attempt {i}", "retryable": True}]
+            for i in range(1, 6)
+        ]))
+        for mode in ("coprocess", "oneshot"):
+            with self.subTest(mode=mode):
+                self.configure_mode(mode)
+                self.wal.unlink(missing_ok=True)
+                result = self.invoke("-q", "-c", self.wal, timeout=16)
+                calls = self.records(self.calls)
+                attempts = [e for e in self.records(self.trace)
+                            if e["type"] in {"llm_request_start", "provider_error", "llm_response"}]
+                # RFC-ASSERT §8.4-24
+                self.assertEqual([(e["type"], e.get("attempt"), e.get("code"), e.get("retryable")) for e in attempts],
+                                 [frame for i in range(1, 5) for frame in
+                                  (("llm_request_start", i, None, None), ("provider_error", i, "busy", True))])
+                first = calls[0]["ir"]
+                rows = self.records(self.wal)
+                # RFC-ASSERT §8.2-15
+                self.assertEqual((result.returncode, result.stdout, b"backoff attempt 4" in result.stderr,
+                                  [call["ir"] for call in calls],
+                                  len({call["pid"] for call in calls}), any(row.get("role") == "assistant" for row in rows)),
+                                 (1, b"", True, [first] * 4, 1 if mode == "coprocess" else 4, False))
+                times = [self.trace_time(e) for e in attempts]
+                delays = [(times[i + 1] - times[i]).total_seconds() for i in (1, 3, 5)]
+                # Leave a small margin for Trace timestamp precision.
+                # RFC-ASSERT §8.2-15
+                self.assertTrue(all(observed >= due - 0.025 for observed, due in zip(delays, (1, 2, 4))), delays)
+
+    # RFC §8.2-19 — 常驻 Provider 保持存活。第三次失败后，向 Core 发非终止的 SIGCHLD，四秒退避仍须走完。
+    def test_unrelated_wakeup_does_not_shorten_coprocess_backoff(self):
+        self.configure_mode("coprocess")
+        failure = {"type": "error", "code": "busy", "message": "keep the retry deadline", "retryable": True}
+        final = [{"type": "text_delta", "text": "normal finish"}, {"type": "done", "finish_reason": "stop"}]
+        (self.root / "responses.json").write_text(json.dumps([[failure]] * 3 + [final]))
+        with self.trace.open("wb") as trace:
+            argv = [self.binary, "-q", f"--trace-fd={trace.fileno()}", self.agent, "--", "same input"]
+            with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  pass_fds=(trace.fileno(),)) as child:
+                try:
+                    deadline = time.monotonic() + 9
+                    while True:
+                        observed = [json.loads(line) for line in self.trace.read_bytes().split(b"\n")[:-1]]
+                        errors = [e for e in observed if e["type"] == "provider_error"]
+                        if len(errors) == 3:
+                            break
+                        self.assertIsNone(child.poll(), "Core exited before the last scheduled backoff")
+                        self.assertLess(time.monotonic(), deadline, "waiting for the third retryable error")
+                        time.sleep(0.01)
+                    self.assertFalse(any(e["type"] == "llm_request_start" and e["attempt"] == 4 for e in observed))
+                    child.send_signal(signal.SIGCHLD)
+                    stdout, stderr = child.communicate(timeout=8)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate(timeout=5)
+
+        attempts = [e for e in self.records(self.trace) if e["type"] == "llm_request_start"]
+        calls = self.records(self.calls)
+        # RFC-ASSERT §8.2-19
+        self.assertEqual((child.returncode, stdout, [e["attempt"] for e in attempts], len(calls),
+                          len({c["pid"] for c in calls})), (0, b"normal finish", [1, 2, 3, 4], 4, 1), stderr)
+        delay = (self.trace_time(attempts[-1]) - self.trace_time(errors[-1])).total_seconds()
+        # RFC-ASSERT §8.2-19
+        self.assertGreaterEqual(delay, 3.975, f"last retry started after {delay:.3f} seconds")
+
+    # RFC §4.1-10 — 有 Shell 的 reply 模式只交付合法 done 的最后一次回答，失败前缓冲的内容不进入 stdout。
+    # RFC §8.2-16 — 第一轮失败前已收到临时工具、正文和 opaque；重试收到相同请求，工具不应执行。
+    # RFC §8.2-17 — 重试成功后重新启动 Core，只回放成功回答的 opaque，并使用原有会话。
+    # RFC §8.4-25 — Trace 将失败的部分文本和随后成功的响应分开，二者之间没有工具调度。
+    def test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume(self):
+        self.make_oneshot_errors_exit_nonzero()
+        committed = {"state": [True, "winning attempt", None]}
+        discarded = {"state": ["losing attempt"]}
+        failed = [{"type": "text_delta", "text": "losing text"},
+                  {"type": "opaque", "data": discarded},
+                  {"type": "tool_call", "id": "losing-tool", "name": "shell",
+                   "arguments": {"cmd": "touch failed-tool-ran"}},
+                  {"type": "error", "code": "busy", "message": "retry independently", "retryable": True}]
+        success = [{"type": "text_delta", "text": "winning text"},
+                   {"type": "opaque", "data": committed}, {"type": "done", "finish_reason": "stop"}]
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_mode(mode)
+                self.wal.unlink(missing_ok=True)
+                responses = self.root / "responses.json"
+                responses.write_text(json.dumps([failed, success]))
+                result = self.success("-q", "-c", self.wal)
+                # RFC-ASSERT §4.1-10
+                self.assertEqual(result.stdout, b"winning text")
+                calls = self.records(self.calls)
+                rows = self.records(self.wal)
+                history = [r for r in rows if r.get("role") in ("assistant", "tool")]
+                # RFC-ASSERT §8.2-16
+                self.assertEqual(([c["ir"] for c in calls], [(r["role"], r["text"]) for r in history],
+                                  (self.root / "failed-tool-ran").exists()),
+                                 ([calls[0]["ir"]] * 2, [("assistant", "winning text")], False))
+                events = [e for e in self.records(self.trace)
+                          if e["type"] in ("provider_error", "llm_response", "tool_start")]
+                # RFC-ASSERT §8.4-25
+                self.assertEqual([(e["type"], e.get("partial_text"), e.get("finish_reason")) for e in events],
+                                 [("provider_error", "losing text", None), ("llm_response", None, "stop")])
+
+                responses.unlink()
+                self.success("-q", "-c", self.wal, args=("fresh process",))
+                resumed, = self.records(self.calls)
+                assistant = [r for r in resumed["ir"] if r.get("role") == "assistant"]
+                # RFC-ASSERT §8.2-17
+                self.assertEqual(([r.get("provider_opaque") for r in history],
+                                  [(r["text"], r.get("provider_opaque")) for r in assistant],
+                                  resumed["env"]["ANIX_SESSION_ID"]),
+                                 ([committed], [("winning text", committed)], rows[0]["session_id"]))
+
+    # RFC §8.2-20 — 协进程在新请求发了正文和 opaque 后提前 EOF，不带终止帧。新实例应重发同一 IR。
+    # RFC §4.1-11 — stdout 只交付重启后收到正常 done 的回答。断开的半截正文及 opaque 不进入 WAL。
+    # RFC §8.4-26 — 先记录未收到终止帧的失败，再记录新进程正常回答。
+    def test_coprocess_recovers_from_eof_before_done_using_the_committed_history(self):
+        self.configure_mode("coprocess")
+        earlier = {"detail": "closed turn"}
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([[
+            {"type": "text_delta", "text": "seed response"},
+            {"type": "opaque", "data": earlier}, {"type": "done", "finish_reason": "stop"},
+        ]]))
+        self.success("-q", "-c", self.wal, args=("seed input",))
+        prefix = self.wal.read_bytes()
+        session_id = self.records(self.wal)[0]["session_id"]
+        with (self.root / "first").open("a") as provider:
+            # The fixture's request loop exits after writing the first partial response.
+            provider.write("    if index == 1:\n        raise SystemExit(0)\n")
+        responses.write_text(json.dumps([
+            [{"type": "text_delta", "text": "abandoned EOF text"},
+             {"type": "opaque", "data": {"detail": "abandoned EOF state"}}],
+            [{"type": "text_delta", "text": "restored after EOF"}, {"type": "done", "finish_reason": "stop"}],
+        ]))
+        result = self.success("-q", "-c", self.wal, args=("resume after seed",))
+        dropped, recovered = self.records(self.calls)
+        assistants = [r for r in recovered["ir"] if r.get("role") == "assistant"]
+        # RFC-ASSERT §8.2-20
+        self.assertEqual((dropped["pid"] != recovered["pid"], dropped["ir"], recovered["env"]["ANIX_SESSION_ID"],
+                          [(r["text"], r.get("provider_opaque")) for r in assistants]),
+                         (True, recovered["ir"], session_id, [("seed response", earlier)]))
+        rows = [r for r in self.records(self.wal) if r.get("role") == "assistant"]
+        # RFC-ASSERT §4.1-11
+        self.assertEqual((result.stdout, self.wal.read_bytes().startswith(prefix),
+                          [(r["text"], r.get("provider_opaque")) for r in rows]),
+                         (b"restored after EOF", True, [("seed response", earlier), ("restored after EOF", None)]))
+        events = [e for e in self.records(self.trace)
+                  if e["type"] in ("provider_error", "llm_response")]
+        # RFC-ASSERT §8.4-26
+        self.assertEqual([(e["type"], e.get("code"), e.get("partial_text")) for e in events],
+                         [("provider_error", "missing_done_event", "abandoned EOF text"), ("llm_response", None, None)])
+
+    # RFC §8.2-18 — v0.4 §8.2 保留 opaque 归属。对同一叶先续跑原 Provider，再换独立 Provider；正文仍须可见。
+    # RFC §5.2-41 — 新 Provider 的分叉续跑与原日志前缀隔离，旧助理节点的原始不透明对象保持不变。
+    def test_switching_providers_keeps_transcript_without_foreign_opaque(self):
+        opaque = {"opaque_origin": "first", "nested": [42, {"synthetic": "A"}]}
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([[
+            {"type": "text_delta", "text": "portable assistant text"},
+            {"type": "opaque", "data": opaque}, {"type": "done", "finish_reason": "stop"},
+        ]]))
+        self.success("-q", "-c", self.wal, args=("historical input",))
+        responses.unlink()
+        seed = self.records(self.wal)
+        original, = [r for r in seed if r.get("role") == "assistant"]
+        self.success("-q", "-c", self.wal, "--provider", "first", args=("same provider",))
+        same, = self.records(self.calls)
+        prefix = self.wal.read_bytes()
+        self.success("-q", "-c", self.wal, "--leaf", str(original["id"]), "--provider", "second",
+                     args=("other provider",))
+        switched, = self.records(self.calls)
+        current = self.records(self.wal)
+        # RFC-ASSERT §5.2-41
+        self.assertEqual((self.wal.read_bytes().startswith(prefix),
+                          [r.get("provider_opaque") for r in current if r["id"] == original["id"]]), (True, [opaque]))
+        histories = [[(r["text"], r.get("provider_opaque")) for r in call["ir"] if r.get("role") == "assistant"]
+                     for call in (same, switched)]
+        # RFC-ASSERT §8.2-18
+        self.assertEqual(([call["provider_bin"] for call in (same, switched)],
+                          [call["env"]["ANIX_SESSION_ID"] for call in (same, switched)], histories),
+                         (["first", "second"], [seed[0]["session_id"]] * 2,
+                          [[("portable assistant text", opaque)], [("portable assistant text", None)]]))
 
     # RFC §6.2-05 — 外部工具附加 image/png 后，内核将 mime、path 送入同一 tool 消息，保留延迟读盘语义。
     # RFC §8.1-03 — 从最终请求核对 MediaAttachment 仅含 mime 和 path；Core 在调度前不要求图像文件存在。
