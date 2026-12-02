@@ -113,6 +113,7 @@ jobs:
           test_cli_param_literal_and_string_boundaries_in_both_modes
           test_wide_integer_params_keep_their_values_at_the_provider_boundary
           test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup
+          test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
 
   static:
     name: Static musl (${{ matrix.target }})

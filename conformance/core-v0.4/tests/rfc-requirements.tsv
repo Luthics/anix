@@ -53,6 +53,7 @@
 3.1-27	值优先按 JSON 字面量解析，否则作为字符串	以两种传输实读参数，比较合法整数、转义、空值及相似非法字面量的完整类型和值	!test_cli_param_literal_and_string_boundaries_in_both_modes
 3.1-28	`--param <KEY=VALUE>`	宽整数可以保真传递或整段文本回退，若作为无效配置拒绝则不能调度或更改已有 WAL	!test_wide_integer_params_keep_their_values_at_the_provider_boundary #149
 3.1-29	`-q, --quiet`（等价于 `--stderr explicit`）	调整冲突选项顺序后比较两种 quiet 别名、实际 stderr 与请求元数据，也比较拒绝时的外部效果	!test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup #27
+3.1-30	`--param <KEY=VALUE>`	合法项前后放置缺等号或缺键的参数，验证整次请求退出 2 且不创建或改变 WAL	!test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
 3.2-01	1. **编码与行尾**：文件必须为合法 UTF-8；同时兼容 `\n` 与 `\r\n`。	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	2. **Shebang**：首行以 `#!` 开头时忽略该行。	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	3. **YAML Frontmatter**：Shebang 之后（或首行）若出现独占一行的 `---`，则至下一个独占一行的 `---` 之间作为 YAML 1.2 解析；其余文本（去首尾空行）作为 `agent_prompt`。无 `---` 块时全文作为 `agent_prompt`。	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -82,6 +83,7 @@
 3.3-20	原样透传至 IR `header.params`	显式空值和字符串保真，拒绝非有限数与会发生类型冲突的键静默变成另一种 IR，并保留已有 WAL 字节	!test_unrepresentable_provider_params_fail_without_mutating_the_wal #136
 3.3-21	开放键值对透传字典，浅合并后原样透传至 IR `header.params`	16 种独立路由组合均使用相应 Provider 的参数，脚本保留独立键，CLI 整项替换同键对象	!test_provider_and_model_layers_are_independent_at_the_wire
 3.3-22	浅合并后原样透传至 IR `header.params`	使用十进制精确解析实际协议原字节；超出机器整数边界的相邻值不得被替换成其他数值	!test_wide_integer_params_keep_their_values_at_the_provider_boundary #149
+3.3-23	必须匹配配置文件中已定义的	低层 Provider/模型有效，CLI 的未知 Provider 或空模型仍必须在 dispatch 和落盘前退出	!test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides

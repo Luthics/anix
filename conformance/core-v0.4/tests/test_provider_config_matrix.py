@@ -198,3 +198,30 @@ class ProviderConfigMatrix(unittest.TestCase):
             # RFC-ASSERT §3.1-29
             self.assertEqual((aliases["q-first"], aliases["q-last"]), (aliases["quiet-first"], aliases["quiet-last"]))
             print(f"duplicate CLI observations ({source}) " + json.dumps(observations, sort_keys=True), flush=True)
+
+    # RFC §3.1-30 — 参数列表中只有一项缺少等号或键，交换它与合法项的位置；整次配置应在调用驱动前失败。
+    # RFC §3.3-23 — CLI 选中未定义 Provider 或空模型时，即使较低层可用也应报错；新 WAL 不创建，已有历史不改变。
+    def test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation(self):
+        self.agent.write_text("---\nprovider: script\nmodel: valid-script-model\n---\nfixture")
+        seed = self.run_cli("seed", "-q", "-c", self.wal)
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        original = self.wal.read_bytes()
+        malformed = {
+            "missing-equals-first": ["--param", "broken", "--param", "kept=2"],
+            "missing-equals-last": ["--param", "kept=2", "--param", "broken"],
+            "empty-key-first": ["--param", "=2", "--param", "kept=2"],
+            "empty-key-last": ["--param", "kept=2", "--param", "=2"],
+        }
+        for label, options in {**malformed, "unknown-provider": ["--provider", "absent"],
+                               "empty-model": ["--model", ""]}.items():
+            for existing in (False, True):
+                with self.subTest(label=label, existing=existing):
+                    run = f"{label}-{existing}"
+                    wal = self.wal if existing else self.root / (run + ".wal")
+                    result = self.run_cli(run, "-c", wal, *options)
+                    evidence = self.root / run
+                    # RFC-ASSERT §3.1-30, §3.3-23
+                    self.assertEqual((result.returncode, bool(result.stderr), result.stdout,
+                                      (evidence / "driver").exists(), (evidence / "wire").exists(),
+                                      wal.read_bytes() if wal.exists() else None),
+                                     (2, True, b"", False, False, original if existing else None), result.stderr)
