@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 
 
@@ -17,6 +18,7 @@ def requests():
 calls = Path("provider.jsonl")
 index = len(calls.read_bytes().splitlines()) if calls.exists() else 0
 script = Path("responses.json")
+barrier = Path("before-terminal.sock")
 for ir, wire in requests():
     record = {"ir": ir, "model": os.environ["ANIX_MODEL"], "provider_bin": Path(__file__).name,
               "pid": os.getpid(), "wire": wire,
@@ -31,5 +33,12 @@ for ir, wire in requests():
         {"type": "done", "finish_reason": "stop"},
     ]
     for frame in frames:
+        if index == 0 and barrier.exists() and isinstance(frame, dict) and frame.get("type") in ("done", "error"):
+            with socket.socket(socket.AF_UNIX) as gate:
+                gate.settimeout(8)
+                gate.connect(str(barrier))
+                gate.sendall(b"R")
+                if gate.recv(1) != b"G":
+                    sys.exit(0)
         print(json.dumps(frame), flush=True)
     index += 1

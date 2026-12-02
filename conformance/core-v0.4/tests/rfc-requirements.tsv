@@ -280,6 +280,7 @@
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	非法脚本、沙箱配置或发送参数返回 2，并在相应操作前拒绝	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting !test_invalid_send_timeout_stops_before_creating_either_maildir
 5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
+5.4-12	Provider 超时	oneshot 进程带合法终结帧仍非零退出时，非超时错误映射为 1，超时状态映射为 124	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
 6.1-01	1. **调用形式**：`<program> <prefix_args...> -c "<cmd>"`，工作目录为当前 `cwd`，独立进程组（`setpgid(0, 0)`）。	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	* 若 Shell 包装器返回 `75`（`EX_TEMPFAIL`），由包装器策略决定是否透传为工具错误或由外部包装器自身拦截；若子进程返回 `124` 则置 `is_error = true`。	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock #77
 6.1-03	2. **环境与 FD 映射**：严格遵循 §3.4 与 §4.2（清空 `ANIX_*`，注入白名单、`$ANIX_INBOX`（若常驻）、`$ANIX_OUT`（若 `output=explicit`）、`$ANIX_ERR`、`$ANIX_CTL`、`$ANIX_TOOL_ARGS` 与可选 `$ANIX_EXEC_TIMEOUT_SEC`/`$ANIX_EXEC_KILL_ON_TIMEOUT`）。	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
@@ -289,6 +290,7 @@
 6.1-07	当 `shell != "none"` 时，内核向模型暴露单一通用工具（名称由 `tool_name` 指定，默认 `"shell"`；参数 `cmd` 必填，可选 `timeout_sec` / `kill_on_timeout` 等透传参数），并将 `shell` 拆分为 `<program> <prefix_args...>` 按以下契约执行：	Provider 实际看见一个自定义工具名，唯一必填项 cmd 为字符串，两个控制字段可选	!test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes #99
 6.1-08	3. **退出码映射**：	不同工具退出状态进入对应工具结果的轮次锚点，并关联 Core 的实际工具结束事件	!test_trace_brackets_two_real_tools_between_provider_requests
 6.1-09	调用形式	包装器放行后实际启动的下游收到原工作目录、固定参数和原始 Unicode 命令	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
+6.1-10	内核向模型暴露单一通用工具	与公开工具名不匹配或禁用 Shell 时，离线 Provider 不能调度本地 Shell	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
 6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -331,6 +333,8 @@
 8.1-07	仅传 `{mime, path}` 延迟读盘	通过重复参考 Maildir 媒体头收到两张 PNG，只将原 MIME 和路径写入用户 IR 与 WAL	!test_maildir_media_references_survive_the_batched_canonical_ir #88
 8.1-08	* **第 1 行 `header`**：`ir_version`、`type: "header"`、`tools: ToolDef[]`、`max_output_tokens?`、`params?`、`meta: {stderr_mode, output_mode?, cwd, turn_budget?}`。	比对两个传输入口的版本化信封、模型参数、工具列表及四项 meta，首轮与后续轮保持一致	!test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes #100
 8.1-09	* **第 2..N 行消息**：`system` / `user` / `assistant` / `tool`；`MediaAttachment` 仅传 `{mime, path}` 延迟读盘；发送前强校验三项不变量（头行+非空、工具调用严格闭合、`turn_id` 非降序）。	实际第二份 IR 具有四种角色、正确顺序和闭合工具对，两种模式共享同一规范内容	!test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes
+8.1-10	工具调用严格闭合	无效工具若以工具反馈继续，下一次发给 Provider 的调用 ID 和反馈必须配对	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
+8.1-11	工具调用严格闭合	两个合法助理回合各自使用相同调用 ID，实际 IR 和 WAL 保留两对独立结果	!test_tool_call_identity_is_scoped_to_each_completed_assistant_turn
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
@@ -353,6 +357,9 @@
 8.2-20	保持 `coprocess`（默认）与 `oneshot` 两种模式	协进程没有终止帧即 EOF 后换进程，重发相同 IR 和同会话已提交的 opaque	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history #100
 8.2-21	包含式 5 字段 `usage`	同一次运行中失败尝试已上报的五项使用量都应计入运行账本，无论重试成功或最终失败	!test_retry_usage_counts_both_attempts_without_inflating_the_context #8
 8.2-22	`opaque` 状态透传	原 Provider 摘要保留可用状态，独立 Provider 摘要只收到可移植历史且 WAL 中原状态保留	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
+8.2-23	保持 `coprocess`（默认）与 `oneshot` 两种模式	两种传输的完整工具组均在收到终结帧前暂存，WAL 无助理或工具记录	!test_tool_group_waits_for_its_terminal_frame_in_both_adapter_modes
+8.2-24	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot 的首个终结帧结束该轮，异常的附加工具帧不会进入执行计划	!test_oneshot_never_executes_tool_frames_after_its_first_terminal #123
+8.2-25	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot Provider 写出完整工具帧和 done 后非零退出，整个尝试仍失败且不提交	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
@@ -384,6 +391,8 @@
 8.4-26	`provider_error`	协进程断流时报告缺少终止帧与半截正文，新实例随后记录唯一正常响应	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history
 8.4-27	`llm_response`、`provider_error`	每个尝试保留自己实际报告的五项计数，成功或终止失败均只调度两次	!test_retry_usage_counts_both_attempts_without_inflating_the_context
 8.4-30	`provider_error`	内置压缩的部分摘要被后续错误丢弃，Trace 有 Provider 失败且没有 compact 提交	!test_terminal_builtin_compactor_failure_leaves_the_previous_section_replayable
+8.4-31	`tool_start`、`tool_end`	暂停终结帧后以 Trace 确认两个工具调用已到；done 释放后执行两次，error 释放后不执行	!test_tool_group_waits_for_its_terminal_frame_in_both_adapter_modes
+8.4-32	`tool_start`	首个终结帧后的未知归属工具不能在 Trace、WAL 或真实 Shell 执行中出现	!test_oneshot_never_executes_tool_frames_after_its_first_terminal #123
 R1-01	* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。	Cargo 工作区正常与构建依赖证明两个 Core 包不可达参考实现	!test_layer_one_cannot_reach_reference_runtime_crates
 R1-02	* **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：	隔离部署以独立工具链完成实际带工具及压缩的会话	!test_core_only_binary_composes_independent_posix_strategies
 R1-03	* 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；	替换 Shell 通过公开环境变量写出实际交付和压缩控制帧	!test_core_only_binary_composes_independent_posix_strategies

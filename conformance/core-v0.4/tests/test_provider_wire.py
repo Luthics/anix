@@ -3,10 +3,15 @@ from datetime import datetime
 import json
 import os
 import signal
+import socket
 import subprocess
 import time
 
 from offline_app import OfflineApp
+
+
+def wire_tool(call_id, command):
+    return {"type": "tool_call", "id": call_id, "name": "shell", "arguments": {"cmd": command}}
 
 
 class ProviderWire(OfflineApp):
@@ -29,6 +34,169 @@ if os.environ["ANIX_PROVIDER_MODE"] == "oneshot" and frames[-1]["type"] == "erro
     @staticmethod
     def trace_time(event):
         return datetime.fromisoformat(event["ts"].replace("Z", "+00:00"))
+
+    # RFC §8.2-23 — 两种传输都由本地 Provider 暂停终结帧；已收两条完整调用时，WAL 尚无助理或工具记录。
+    # RFC §8.4-31 — Trace 证明 Core 已读到两条调用；放行 done 后恰好执行两次，放行非重试 error 后一次也不执行。
+    def test_tool_group_waits_for_its_terminal_frame_in_both_adapter_modes(self):
+        gate_path = self.root / "before-terminal.sock"
+        marker = self.root / "invoked"
+        calls = [wire_tool(label, f"printf '%s\\n' '{label}' >> invoked; printf 'result {label}'") for label in ("a", "b")]
+        done = {"type": "done", "finish_reason": "tool_calls"}
+        failure = {"type": "error", "code": "rejected", "message": "abandoned tool group", "retryable": False}
+        final = [{"type": "text_delta", "text": "closed group"}, {"type": "done", "finish_reason": "stop"}]
+        for mode in ("oneshot", "coprocess"):
+            for terminal in (done, failure):
+                with self.subTest(mode=mode, last_frame=terminal["type"]):
+                    self.configure_mode(mode)
+                    self.env["ANIX_TRACE_LEVEL"] = "wire"
+                    for path in (self.wal, self.calls, marker, gate_path):
+                        path.unlink(missing_ok=True)
+                    (self.root / "responses.json").write_text(json.dumps([[*calls, terminal], final]))
+                    with socket.socket(socket.AF_UNIX) as listener, self.trace.open("wb") as trace:
+                        listener.bind(str(gate_path))
+                        listener.listen()
+                        listener.settimeout(6)
+                        argv = [self.binary, "-q", "-c", self.wal, "--no-compact", f"--trace-fd={trace.fileno()}",
+                                self.agent, "--", "tool boundary"]
+                        with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                              pass_fds=(trace.fileno(),)) as child:
+                            try:
+                                peer, _ = listener.accept()
+                                with peer:
+                                    peer.settimeout(6)
+                                    self.assertEqual(peer.recv(1), b"R")
+                                    deadline = time.monotonic() + 4
+                                    while True:
+                                        events = [json.loads(row) for row in self.trace.read_bytes().split(b"\n")[:-1]]
+                                        frames = [json.loads(e["line"]) for e in events if e["type"] == "wire_provider_frame"]
+                                        received = [f["id"] for f in frames if f["type"] == "tool_call"]
+                                        if received == ["a", "b"]:
+                                            break
+                                        self.assertIsNone(child.poll())
+                                        self.assertLess(time.monotonic(), deadline, received)
+                                        time.sleep(0.01)
+                                    before = [r["role"] for r in self.records(self.wal) if "role" in r]
+                                    # RFC-ASSERT §8.2-23
+                                    self.assertEqual((received, before, marker.exists(), len(self.records(self.calls))),
+                                                     (["a", "b"], ["system", "user"], False, 1))
+                                    peer.sendall(b"G")
+                                    stdout, stderr = child.communicate(timeout=8)
+                            finally:
+                                if child.poll() is None:
+                                    child.kill()
+                                    child.communicate(timeout=5)
+                    events = self.records(self.trace)
+                    applied = [e["tool_call_id"] for e in events if e["type"] == "tool_start"]
+                    rows = self.records(self.wal)
+                    saved_calls = [call["id"] for row in rows for call in row.get("tool_calls", [])]
+                    saved_results = [r["tool_call_id"] for r in rows if r.get("role") == "tool"]
+                    commands = marker.read_text().splitlines() if marker.exists() else []
+                    ordered = ["a", "b"]
+                    expected = ((0, b"closed group", ordered, ordered, ordered, ordered, 2) if terminal is done
+                                else (1, b"", [], [], [], [], 1))
+                    # RFC-ASSERT §8.4-31
+                    self.assertEqual((child.returncode, stdout, applied, saved_calls, saved_results, commands,
+                                      len(self.records(self.calls))), expected, stderr)
+
+    # RFC §8.2-24 — 终结帧后的额外调用没有任何已开放的请求。异常的额外帧允许拒绝或丢弃，不能执行。
+    # RFC §8.4-32 — 在真实工具标记、WAL 和 Trace 中都不允许出现终结帧之后的调用。
+    def test_oneshot_never_executes_tool_frames_after_its_first_terminal(self):
+        self.configure_mode("oneshot")
+        stale = wire_tool("after-terminal", "printf stale-call > after-terminal")
+        later_done = {"type": "done", "finish_reason": "tool_calls"}
+        answer = [{"type": "text_delta", "text": "finished first terminal"}, {"type": "done", "finish_reason": "stop"}]
+        rejected = [{"type": "error", "code": "reject", "message": "first terminal was an error", "retryable": False}]
+        for name, starting in (("done", answer), ("error", rejected)):
+            with self.subTest(first_terminal=name):
+                marker = self.root / "after-terminal"
+                marker.unlink(missing_ok=True)
+                self.wal.unlink(missing_ok=True)
+                (self.root / "responses.json").write_text(json.dumps([[*starting, stale, later_done], answer]))
+                result = self.invoke("-q", "-c", self.wal, "--max-turns", "2", "--no-compact")
+                events = self.records(self.trace)
+                rows = self.records(self.wal)
+                dispatched = [e["tool_call_id"] for e in events if e["type"] == "tool_start"]
+                saved_calls = [call["id"] for r in rows for call in r.get("tool_calls", [])]
+                outcome = (result.returncode, result.stdout)
+                clean = outcome == (1, b"") or (name == "done" and outcome == (0, b"finished first terminal"))
+                # RFC-ASSERT §8.2-24, §8.4-32
+                self.assertEqual((clean, marker.exists(), dispatched, saved_calls), (True, False, [], []),
+                                 (*outcome, result.stderr))
+
+    # RFC §6.1-10 — 自定义工具名启用时只接受所声明工具；纯文本模式不允许执行任何外部工具。
+    # RFC §8.1-10 — 若 Core 返回可恢复的无效工具反馈，下一份 IR 保持调用 ID 闭合。
+    def test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode(self):
+        self.configure_mode("coprocess")
+        command = wire_tool("unknown", "printf unavailable > unavailable-tool")
+        final = [{"type": "text_delta", "text": "reported unavailable"}, {"type": "done", "finish_reason": "stop"}]
+        (self.root / "responses.json").write_text(json.dumps([[command, {"type": "done", "finish_reason": "tool_calls"}], final]))
+        for shell, published in (("/bin/sh", ["renamed_tool"]), ("none", [])):
+            with self.subTest(shell=shell):
+                self.script({"shell": shell, "tool_name": "renamed_tool"})
+                self.wal.unlink(missing_ok=True)
+                result = self.invoke("-q", "-c", self.wal, "--no-compact")
+                requests = self.records(self.calls)
+                events = self.records(self.trace)
+                # RFC-ASSERT §6.1-10
+                self.assertEqual(([tool["name"] for tool in requests[0]["ir"][0]["tools"]],
+                                  (self.root / "unavailable-tool").exists(),
+                                  any(e["type"] == "tool_start" for e in events)), (published, False, False))
+                tool_feedback = [row["tool_call_id"] for r in requests[1:] for row in r["ir"] if row.get("role") == "tool"]
+                # RFC-ASSERT §8.1-10
+                self.assertTrue((result.returncode, len(requests), tool_feedback) == (1, 1, []) or
+                                (result.returncode, len(requests), tool_feedback) == (0, 2, ["unknown"]),
+                                (result.returncode, tool_feedback, result.stderr))
+
+    # RFC §8.1-11 — 两个已闭合回合复用同一调用 ID。两份工具结果独立匹配各自助理回合，顺序和文本均保持。
+    def test_tool_call_identity_is_scoped_to_each_completed_assistant_turn(self):
+        done = {"type": "done", "finish_reason": "tool_calls"}
+        final = [{"type": "text_delta", "text": "both turns complete"}, {"type": "done", "finish_reason": "stop"}]
+        marker = self.root / "repeated-id"
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_mode(mode)
+                self.wal.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                groups = [[wire_tool("shared", f"printf '%s\\n' '{value}' >> repeated-id; printf '%s' '{value}'"), done]
+                          for value in ("first result", "second result")]
+                (self.root / "responses.json").write_text(json.dumps([*groups, final]))
+                result = self.success("-q", "-c", self.wal, "--no-compact")
+                requests = self.records(self.calls)
+                last = requests[-1]["ir"]
+                groups_and_results = [(r["role"], ([call["id"] for call in r["tool_calls"]] if r.get("tool_calls") else
+                                                  (r["tool_call_id"], r["text"].splitlines()[-1])))
+                                      for r in last if r.get("tool_calls") or r.get("role") == "tool"]
+                tools = [r for r in self.records(self.wal) if r.get("role") == "tool"]
+                # RFC-ASSERT §8.1-11
+                self.assertEqual((len(requests), result.stdout, marker.read_text().splitlines(), groups_and_results,
+                                  [r["tool_call_id"] for r in tools]),
+                                 (3, b"both turns complete", ["first result", "second result"],
+                                  [("assistant", ["shared"]), ("tool", ("shared", "first result")),
+                                   ("assistant", ["shared"]), ("tool", ("shared", "second result"))], ["shared", "shared"]))
+
+    # RFC §8.2-25 — oneshot 即使先给出合法工具组和 done，随后非零退出仍不得调度工具或提交该轮。
+    # RFC §5.4-12 — 实际退出 7 或 124 的离线 Provider 分别形成协议失败 1 和超时 124。
+    def test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero(self):
+        self.configure_mode("oneshot")
+        fixture_status = self.root / "exit-status"
+        with (self.root / "first").open("a") as provider:
+            provider.write('\nraise SystemExit(int(Path("exit-status").read_text()))\n')
+        request = wire_tool("uncommitted", "printf disallowed > exit-failed-tool")
+        (self.root / "responses.json").write_text(json.dumps([[request, {"type": "done", "finish_reason": "tool_calls"}]]))
+        for adapter_code, core_code in ((7, 1), (124, 124)):
+            with self.subTest(adapter_status=adapter_code):
+                fixture_status.write_text(str(adapter_code))
+                self.wal.unlink(missing_ok=True)
+                result = self.invoke("-q", "-c", self.wal, "--no-compact")
+                events = self.records(self.trace)
+                rows = self.records(self.wal)
+                # RFC-ASSERT §8.2-25, §5.4-12
+                self.assertEqual((result.returncode, result.stdout, len(self.records(self.calls)),
+                                  (self.root / "exit-failed-tool").exists(),
+                                  any(r.get("role") in ("assistant", "tool") for r in rows),
+                                  [e["type"] for e in events if e["type"] in ("provider_error", "llm_response", "tool_start")]),
+                                 (core_code, b"", 1, False, False, ["provider_error"]), result.stderr)
 
     # RFC §6.1-07 — 实际发出的通用工具定义只有 cmd 必填，超时和终止选项分别声明为整数与布尔值。
     # RFC §8.1-08 — 对照 JSONL 首行与协进程请求解出的 header 字段，检查版本、可选模型参数和 meta。
