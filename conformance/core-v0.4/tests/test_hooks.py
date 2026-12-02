@@ -383,6 +383,156 @@ Path(env["ANIX_HOOK_EVENT"]).write_text(json.dumps([wire.decode(), env]))
                 finally:
                     hook.unlink()
 
+    # RFC §7.2-19 — 两个前置钩子均能拒绝首项调用。126 只结束该调用，75 停止整轮推理。
+    # RFC §8.1-14 — 软拒绝仍生成对应工具结果，后一项成功结果与拒绝结果成对落盘并可复用。
+    def test_pre_tool_denial_and_abort_control_remaining_calls_and_wal(self):
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, args=("seed",))
+        prefix = self.wal.read_bytes()
+        hook_log = self.root / "pre-gates"
+        shell_log = self.root / "shell-ran"
+        post_log = self.root / "post-ran"
+        rejected = "printf blocked >> shell-ran"
+        allowed = "printf allowed >> shell-ran; printf tool-result"
+        gates = '''import json, os, sys
+from pathlib import Path
+cmd = json.load(sys.stdin)["cmd"]
+with Path("pre-gates").open("a") as log:
+    print(cmd, file=log)
+if cmd.startswith("printf blocked"):
+    print("fixture denied")
+    sys.exit(int(os.environ["FIXTURE_GATE_STATUS"]))
+'''
+        self.install("pre-tool.d", "20-gate", gates)
+        self.install("pre-tool.d", "10-gate", gates)
+        self.install("post-tool.d", "00-observe", 'printf "%s\\n" "$ANIX_TOOL_CMD" >> post-ran', shell=True)
+        response_path = self.root / "responses.json"
+        initial_tools = [tool_frames(rejected, "denied")[0], *tool_frames(allowed, "allowed")]
+
+        for code in (126, 75):
+            with self.subTest(gate_status=code):
+                self.wal.write_bytes(prefix)
+                for path in (hook_log, shell_log, post_log):
+                    path.unlink(missing_ok=True)
+                self.env["FIXTURE_GATE_STATUS"] = str(code)
+                response_path.write_text(json.dumps([initial_tools, text_frames("after tools")]))
+                result = self.invoke("-q", "-c", self.wal, "--no-compact", args=("batch",))
+                calls = self.records(self.calls)
+                observed = (result.returncode, result.stdout, len(calls), hook_log.read_text().splitlines(),
+                            shell_log.read_bytes() if shell_log.exists() else None,
+                            post_log.read_text().splitlines() if post_log.exists() else [])
+                # RFC-ASSERT §7.2-19
+                self.assertEqual(observed, (0, b"after tools", 2, [rejected, allowed, allowed], b"allowed", [allowed])
+                                 if code == 126 else (75, b"", 1, [rejected], None, []), result.stderr)
+                stored = [row for row in self.records(self.wal) if row.get("role") == "tool"]
+                if code == 126:
+                    results = [row for row in calls[-1]["ir"] if row.get("role") == "tool"]
+                    response_path.write_text(json.dumps([text_frames("resumed")]))
+                    saved = self.wal.read_bytes()
+                    self.success("-q", "-c", self.wal, "--no-compact", args=("resume",))
+                    replayed = [row for row in self.records(self.calls)[0]["ir"] if row.get("role") == "tool"]
+                    # RFC-ASSERT §8.1-14
+                    self.assertEqual(([(row["tool_call_id"], row.get("is_error", False), row["text"].splitlines()[-1])
+                                       for row in results], [row["text"] for row in stored], replayed,
+                                      self.wal.read_bytes().startswith(saved)),
+                                     ([("denied", True, "fixture denied"), ("allowed", False, "tool-result")],
+                                      [row["text"] for row in results], results, True))
+                else:
+                    # RFC-ASSERT §7.2-19
+                    self.assertEqual(stored, [])
+
+    # RFC §7.2-20 — 一个后置钩子失败时，其余钩子仍观察真实退出码与工具输出，失败输出只用于 warning。
+    # RFC §6.1-14 — 有反馈的工具结果保留真实退出状态，Provider 读取的结果与 WAL 中的持久化正文一致。
+    def test_post_tool_failure_keeps_other_feedback_and_original_tool_result(self):
+        self.prepare_tool("printf original-output; exit 7")
+        observer = '''import json, os, sys
+from pathlib import Path
+frame = json.load(sys.stdin)
+Path(LABEL + ".json").write_text(json.dumps([frame["exit_code"], frame["output"], os.environ["ANIX_TOOL_EXIT"]]))
+print(LABEL)
+sys.exit(STATUS)
+'''
+        for name, label, status in (("30-last", "last-note", 0), ("20-broken", "failed-note", 4),
+                                    ("10-first", "first-note", 0)):
+            self.install("post-tool.d", name, f"LABEL = {label!r}\nSTATUS = {status}\n" + observer)
+        self.success("-q", "-c", self.wal)
+        tool, = [row for row in self.records(self.calls)[-1]["ir"] if row.get("role") == "tool"]
+        stored, = [row for row in self.records(self.wal) if row.get("role") == "tool"]
+        warnings = [row["message"] for row in self.records(self.trace) if row["type"] == "warning"]
+        inputs = [json.loads((self.root / f"{label}.json").read_bytes())
+                  for label in ("first-note", "failed-note", "last-note")]
+        # RFC-ASSERT §7.2-20
+        self.assertEqual([(status, "original-output" in output, env_code) for status, output, env_code in inputs],
+                         [(7, True, "7")] * 3)
+        feedback = tool["text"].splitlines()
+        # RFC-ASSERT §7.2-20
+        self.assertEqual((feedback.count("first-note"), feedback.count("last-note"), feedback.count("failed-note"),
+                          sum("20-broken" in warning and "failed-note" in warning for warning in warnings)),
+                         (1, 1, 0, 1))
+        # RFC-ASSERT §6.1-14
+        self.assertEqual((feedback[:2], tool["text"], tool["tool_call_id"]),
+                         ([f'[t{tool["turn_id"]}] exit=7', "original-output"], stored["text"], stored["tool_call_id"]))
+
+    # RFC §7.2-21 — 配置的期限约束整个工具钩子。辅助进程持有 stdout 或 stderr 时也必须按时应用该阶段的超时策略。
+    def test_tool_hook_timeout_does_not_wait_for_inherited_output_handles(self):
+        self.env["ANIX_HOOK_TIMEOUT_SEC"] = "1"
+        socket_path = self.root / "hook-pipe.sock"
+        helper = self.root / "hold-pipe.py"
+        helper.write_text('''import os, socket, sys
+with open(os.devnull, "wb") as discard:
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if sys.argv[1] != name:
+            os.dup2(discard.fileno(), fd)
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.settimeout(12)
+    peer.connect("hook-pipe.sock")
+    peer.recv(1)
+''')
+        marker = self.root / "tool-ran"
+        for stage, stream in product(("pre", "post"), ("closed", "stdout", "stderr")):
+            with self.subTest(stage=stage, inherited=stream):
+                self.prepare_tool(": > tool-ran; printf shell-result")
+                for path in (marker, self.calls, self.wal, socket_path):
+                    path.unlink(missing_ok=True)
+                hook = self.install(f"{stage}-tool.d", "10-timeout", f"STREAM = {stream!r}\n" + '''
+import subprocess, sys, time
+sys.stdin.buffer.read()
+subprocess.Popen([sys.executable, "hold-pipe.py", STREAM], stdin=subprocess.DEVNULL)
+time.sleep(20)
+''')
+                try:
+                    with socket.socket(socket.AF_UNIX) as listener, self.trace.open("wb") as trace:
+                        listener.bind(str(socket_path))
+                        listener.listen()
+                        listener.settimeout(6)
+                        argv = [self.binary, "-q", "-c", self.wal, f"--trace-fd={trace.fileno()}", self.agent, "--", "input"]
+                        with subprocess.Popen(argv, cwd=self.root, env=self.env, pass_fds=(trace.fileno(),),
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as core:
+                            try:
+                                peer, _ = listener.accept()
+                                with peer:
+                                    try:
+                                        stdout, stderr = core.communicate(timeout=3)
+                                        before_release = True
+                                    except subprocess.TimeoutExpired:
+                                        before_release = False
+                                if not before_release:
+                                    stdout, stderr = core.communicate(timeout=6)
+                            finally:
+                                if core.poll() is None:
+                                    core.kill()
+                                    core.communicate(timeout=5)
+                finally:
+                    hook.unlink()
+                pre = stage == "pre"
+                warnings = [row["message"] for row in self.records(self.trace) if row["type"] == "warning"]
+                noted = b"timed out" in stderr if pre else any("timed out" in message for message in warnings)
+                # RFC-ASSERT §7.2-21
+                self.assertEqual((core.returncode, stdout, marker.exists(), len(self.records(self.calls)), noted),
+                                 (75, b"", False, 1, True) if pre else (0, b"final", True, 2, True), (stderr, warnings))
+                # RFC-ASSERT §7.2-21
+                self.assertTrue(before_release, f"{stage}-tool timeout remained blocked while a helper held {stream}")
+
     # RFC §7.2-18 — 前后置钩子都运行真实阻塞程序。省略覆盖变量时必须耗尽默认十秒并停止该钩子。
     def test_tool_hooks_use_the_default_ten_second_deadline(self):
         self.prepare_tool(": > shell-completed; printf shell-output")

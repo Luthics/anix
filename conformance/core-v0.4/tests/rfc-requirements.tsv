@@ -319,6 +319,7 @@
 6.1-11	`<program> <prefix_args...> -c "<cmd>"`	前台管道中真实审批通过后才向下游发送原 argv，人工拒绝的原因按工具结果回喂	!test_manual_approval_accepts_input_under_core_job_control #127
 6.1-12	捕获输出拼接	裁决进程的退出状态实际控制工具执行、Provider 反馈和门禁通知	!test_completed_decider_does_not_wait_for_inherited_diagnostic_handles #129
 6.1-13	捕获输出拼接	控制管道丢弃坏帧时，实际捕获的工具输出和正常 stdout 原样交付	!test_malformed_control_lines_do_not_consume_the_following_valid_frames
+6.1-14	捕获输出拼接 `[t<turn_id>] exit=<code>\n` 返回模型	多个后置钩子成功和失败混合时，实际退出码、原始输出及工具调用 ID 在 Provider 与 WAL 一致	!test_post_tool_failure_keeps_other_feedback_and_original_tool_result
 6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -355,6 +356,9 @@
 7.2-10	截断至 32 KiB	字节上限前后与多字节字符不会破坏 post-tool 输入 JSON	!test_post_tool_output_limit_is_measured_in_utf8_bytes
 7.2-11	* 内核提供精简的三阶段生命周期目录，均位于 `$ANIX_HOOKS_DIR/`（未设时取生效配置文件同级 `hooks/`）：	显式钩子目录覆盖当前有效配置的同级路径	!test_hook_root_follows_selected_config_until_environment_overrides
 7.2-18	工具钩子默认超时 `10s`	默认值实际限制两个阶段的阻塞钩子，并保留不同的失败策略	!test_tool_hooks_use_the_default_ten_second_deadline
+7.2-19	退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）	同批两个工具调用分别观察 126 与 75，核对剩余前置钩子、Shell、后置钩子和 Provider 的执行边界	!test_pre_tool_denial_and_abort_control_remaining_calls_and_wal
+7.2-20	非零或超时 Fail-Open 记 `warning`（不中止会话）	成功和失败钩子混合时都见到工具运行结果，两个成功反馈各一次，失败输出只进入警告	!test_post_tool_failure_keeps_other_feedback_and_original_tool_result
+7.2-21	可设 `ANIX_HOOK_TIMEOUT_SEC`	两阶段的辅助进程分别保留或关闭输出管道，确认配置期限在辅助进程仍存活时也能应用，且前置中止、后置继续	!test_tool_hook_timeout_does_not_wait_for_inherited_output_handles #139
 8.1-01	保持 `ir_version = 1` 不变：	检查实际 oneshot IR 首行的版本、类型、工具与 cwd	!test_shell_capability_changes_canonical_header
 8.1-02	发送前强校验三项不变量	检查实际调度边界拒绝缺头、倒序或未闭合工具消息，实际请求非空	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.1-03	仅传 `{mime, path}` 延迟读盘	核对 Provider 端真实附件结构及延迟读取	!test_media_reference_reaches_adapter_and_minimal_unsupported_error_survives
@@ -368,6 +372,7 @@
 8.1-11	工具调用严格闭合	两个合法助理回合各自使用相同调用 ID，实际 IR 和 WAL 保留两对独立结果	!test_tool_call_identity_is_scoped_to_each_completed_assistant_turn
 8.1-12	工具调用严格闭合	Responses 自身标记 incomplete 的函数项即使参数合法也不形成执行或 WAL 工具调用	!test_responses_does_not_dispatch_an_incomplete_function_item #125
 8.1-13	工具调用严格闭合	实际自动摘要请求包含同组所有配对结果，后续普通请求仅保留折叠摘要	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
+8.1-14	工具调用严格闭合	同一批次的 126 拒绝和后一项成功都形成有正确 ID 的工具对，落盘后从另一个进程回放	!test_pre_tool_denial_and_abort_control_remaining_calls_and_wal
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
