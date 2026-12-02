@@ -139,6 +139,43 @@ class Maildir(unittest.TestCase):
         publish(self.inbox, "peer-request", {"Anix-Message-Id": "peer-budget", "Anix-Reply-To": peer}, b"second request")
         return waiter, Path(sent["Anix-Reply-To"]), peer
 
+    def queue_bad_reply_target(self):
+        peer = make_maildir(self.root / "broken-peer")
+        member = peer / "new"
+        member.rmdir()
+        member.write_bytes(b"occupied reply path")
+        member.chmod(0o700)
+        # This name sorts before the generated request names and the other independent peer.
+        publish(self.inbox, "!broken", {"Anix-Message-Id": "bad-target", "Anix-Reply-To": peer}, b"broken route")
+        return peer
+
+    # RFC §4.3-64 — Maildir 根路径和四个子项必须为目录。已有普通文件的类型、字节和权限保持原样。
+    # RFC §4.3-65 — 普通和同步发送都须在发布前拒绝坏布局。不得留下投递文件或私有回复队列。
+    # RFC §5.4-15 — 目录布局遇到文件是发送 I/O 错误，两种入口均以 1 退出。
+    def test_send_rejects_a_file_instead_of_any_required_maildir_directory(self):
+        original = b"ordinary fixture file\n"
+        for component in ("root", *QUEUES):
+            for wait in (False, True):
+                with self.subTest(component=component, wait=wait):
+                    target = self.root / f"{component}-{wait}"
+                    if component == "root":
+                        existing = target
+                    else:
+                        make_maildir(target)
+                        existing = target / component
+                        existing.rmdir()
+                    existing.write_bytes(original)
+                    existing.chmod(0o640)
+                    options = ("--wait", "--timeout", "1") if wait else ()
+                    result = self.command("send", target, *options, "should not be published")
+                    state = existing.lstat()
+                    files = {queue: entries(target / queue) for queue in ("tmp", "new") if (target / queue).is_dir()}
+                    private = list((self.root / "run/anix").glob("reply-*"))
+                    observed_file = (stat.S_ISREG(state.st_mode), stat.S_IMODE(state.st_mode), existing.read_bytes())
+                    # RFC-ASSERT §4.3-64, §4.3-65, §5.4-15
+                    self.assertEqual((observed_file, result.returncode, result.stdout, any(files.values()), private),
+                                     ((True, 0o640, original), 1, b"", False, []), (files, result.stderr))
+
     # RFC §4.3-01 — 空目录启动八个独立发送进程；所有子目录均为 0700，退出后完整消息只在 new 可见。
     # RFC §4.3-02 — 逐字节核对每份正文、头部分隔、可选来源与独立消息 ID，含空行、中文及尾换行。
     def test_concurrent_senders_publish_complete_distinct_envelopes(self):
@@ -297,6 +334,43 @@ class Maildir(unittest.TestCase):
         self.assertEqual((live.returncode, stdout, delivered, live_dir.exists(), expired_dir.exists()),
                          (0, ANSWER.encode(), ANSWER.encode(), False, False), stderr)
 
+    # RFC §4.3-66 — 第一封回信的 new 路径不可用。后续真实等待者和独立对端仍分别获得当轮正文与状态。
+    # RFC §8.4-36 — 与故障路径对应的 warning 先于 cycle_end，成功周期的消息 ID、叶和 WAL 保持一致。
+    def test_bad_reply_target_leaves_the_rest_of_the_committed_batch_deliverable(self):
+        self.configure_receiver()
+        broken = self.queue_bad_reply_target()
+        client = self.waiter("live waiter", timeout=10)
+        sent = self.wait_for_messages(2)[b"live waiter"]
+        observer = make_maildir(self.root / "peer-observer")
+        publish(self.inbox, "~observer", {"Anix-Message-Id": "observer", "Anix-Reply-To": observer}, b"independent peer")
+        claimed_names = entries(self.inbox / "new")
+        trace = self.root / "trace.jsonl"
+        with trace.open("wb") as sink:
+            options = self.receiver_args(f"--trace-fd={sink.fileno()}")
+            receiver = subprocess.run([self.binary, *options], cwd=self.root, env=self.env, input=b"",
+                                      capture_output=True, pass_fds=(sink.fileno(),), timeout=12)
+        delivered, stderr = client.communicate(timeout=6)
+        reply, = (observer / "new").iterdir()
+        headers, body = envelope(reply)
+        # RFC-ASSERT §4.3-66
+        self.assertEqual((receiver.returncode, receiver.stdout, client.returncode, delivered,
+                          Path(sent["Anix-Reply-To"]).exists(), headers.get("Anix-In-Reply-To"),
+                          headers.get("Anix-Exit-Code"), body, (broken / "new").read_bytes(), entries(broken / "tmp")),
+                         (0, ANSWER.encode(), 0, ANSWER.encode(), False, "observer", "0", ANSWER.encode(),
+                          b"occupied reply path", []), (receiver.stderr, stderr))
+        events = records(trace)
+        warning = [i for i, row in enumerate(events)
+                   if row["type"] == "warning" and str(broken) in row.get("message", "")]
+        (end_index, end), = [(i, row) for i, row in enumerate(events) if row["type"] == "cycle_end"]
+        wal = records(self.wal)
+        user, = [row for row in wal if row.get("message_ids")]
+        assistant, = [row for row in wal if row.get("role") == "assistant"]
+        expected_ids = ["bad-target", sent["Anix-Message-Id"], "observer"]
+        # RFC-ASSERT §8.4-36
+        self.assertEqual((len(warning), all(i < end_index for i in warning), end["exit_code"], end["message_ids"],
+                          end["leaf_id"], user["message_ids"], assistant["text"], entries(self.inbox / "done")),
+                         (1, True, 0, expected_ids, assistant["id"], expected_ids, ANSWER, claimed_names))
+
     # RFC §5.4-03 — 发布后等答复时发送 SIGINT 或 SIGTERM，分别以 130 或 143 退出。
     # RFC §4.3-28 — 被打断的等待不会撤回原始独立投递，且回复目录在进程退出时清理。
     def test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request(self):
@@ -345,19 +419,22 @@ class Maildir(unittest.TestCase):
 
     # RFC §5.1-23 — 禁用压缩的批次超过上下文硬上限时，真实 Provider 不接到任何请求。
     # RFC §4.3-53 — 无推理的失败批次仍答复所有等待方，独立对端取得正确的请求 ID 与状态。
+    # RFC §4.3-67 — 同批第一个回信目标损坏时，剩余真实等待者和独立对端仍得到预算耗尽的状态。
     # RFC §5.4-02 — 同步客户端取得对端的 124，另一独立邮箱中的回信证明该状态来自收件端。
     def test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call(self):
         self.configure_receiver()
         waiter, reply_dir, peer = self.queue_budget_batch("字" * 1200)
+        broken = self.queue_bad_reply_target()
         rejected = self.command(*self.receiver_args("--max-tokens", "1024", "--no-compact"))
         reply, stderr = waiter.communicate(timeout=6)
         response, = list((peer / "new").iterdir())
         headers, body = envelope(response)
         # RFC-ASSERT §5.1-23, §5.4-02
         self.assertEqual((rejected.returncode, self.calls.exists(), rejected.stdout), (124, False, b""), rejected.stderr)
-        # RFC-ASSERT §4.3-53, §5.4-02
+        # RFC-ASSERT §4.3-53, §4.3-67, §5.4-02
         self.assertEqual((waiter.returncode, reply, reply_dir.exists(), headers["Anix-In-Reply-To"],
-                          headers["Anix-Exit-Code"], body), (124, b"", False, "peer-budget", "124", b""), stderr)
+                          headers["Anix-Exit-Code"], body, (broken / "new").read_bytes(), entries(broken / "tmp")),
+                         (124, b"", False, "peer-budget", "124", b"", b"occupied reply path", []), stderr)
 
     # RFC §4.3-54 — 工具已经向 explicit stdout 交付多字节正文；随后轮数耗尽的同步应答仍须逐字携带该轮交付。
     # RFC §5.4-02 — 确认只调用一次 Provider，两个同步对端均收到收件端报告的预算退出码。
