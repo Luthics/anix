@@ -8,6 +8,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let executable = env::current_exe()?;
     let driver = executable.file_stem().ok_or("missing executable name")?;
     fs::write("driver", driver.to_string_lossy().as_bytes())?;
+    let mut invocations = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("driver-invocations")?;
+    writeln!(invocations, "{}", driver.to_string_lossy())?;
     let mode = env::var("ANIX_PROVIDER_MODE")?;
     let mut fields = File::create("provider-env")?;
     for key in [

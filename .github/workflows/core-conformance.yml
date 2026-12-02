@@ -114,6 +114,7 @@ jobs:
           test_wide_integer_params_keep_their_values_at_the_provider_boundary
           test_duplicate_cli_options_report_their_actual_resolution_without_partial_startup
           test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
+          test_native_compaction_routes_the_file_prompt_only_to_its_selected_transport
           test_aclr_distinguishes_omitted_summary_from_explicit_cli_arguments
 
   static:

@@ -84,6 +84,7 @@
 3.3-21	开放键值对透传字典，浅合并后原样透传至 IR `header.params`	16 种独立路由组合均使用相应 Provider 的参数，脚本保留独立键，CLI 整项替换同键对象	!test_provider_and_model_layers_are_independent_at_the_wire
 3.3-22	浅合并后原样透传至 IR `header.params`	使用十进制精确解析实际协议原字节；超出机器整数边界的相邻值不得被替换成其他数值	!test_wide_integer_params_keep_their_values_at_the_provider_boundary #149
 3.3-23	必须匹配配置文件中已定义的	低层 Provider/模型有效，CLI 的未知 Provider 或空模型仍必须在 dispatch 和落盘前退出	!test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation
+3.3-24	`--no-compact` 禁用自动压缩	相同阈值下先禁用再启用自动压缩，对照真实调用和 WAL 中的 checkpoint	!test_native_compaction_routes_the_file_prompt_only_to_its_selected_transport
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
@@ -396,6 +397,7 @@
 7.1-06	# prompt_file = "~/.config/anix/compact.prompt.md"	HOME 下的摘要提示文件与同内容的内联提示产生等价摘要请求	!test_builtin_compactor_uses_inline_and_home_file_prompts_only_for_the_summary
 7.1-07	# prompt_file = "~/.config/anix/compact.prompt.md"	分别配置内联、存在或缺失的文件与二者并存；记录拒绝阶段和程序实际收到的提示，并验证启动失败无副作用	!test_full_compaction_prompt_sources_report_validation_and_wire_delivery #116
 7.1-08	# prompt_file = "~/.config/anix/compact.prompt.md"	从缺失或目录状态修复成实际文件，摘要请求须取得完整新提示且普通请求不携带该文本	!test_repaired_compaction_prompt_resumes_the_failed_wal_and_preserves_its_old_leaf
+7.1-09	# prompt_file = "~/.config/anix/compact.prompt.md"	摘要和普通推理的传输模式对调时，含非 ASCII 的文件提示仍只进入所选摘要驱动	!test_native_compaction_routes_the_file_prompt_only_to_its_selected_transport
 7.2-01	1. **`pre-context.d/`**（核心）：会话启动与全量 `compact` 重建系统前缀前执行；按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内 `+x` 外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽。	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 7.2-02	2. **`pre-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：调用 `shell` 包装链之前执行，通过单行 JSON `stdin` 与环境变量（`ANIX_HOOK_EVENT`/`ANIX_TOOL_CMD`/`ANIX_TURN_ID`/`ANIX_MODEL`/`ANIX_PROVIDER`/`ANIX_SESSION_ID`/`ANIX_WAL`）传入上下文；退出 `0` 放行（非空 `stdout` 可改写命令），退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）。	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
 7.2-03	3. **`post-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：`shell` 执行完成后执行，额外注入 `ANIX_TOOL_EXIT` 与截断至 32 KiB 的 `output`；退出 `0` 且非空 `stdout` 以 `<hook_feedback>` 追加回喂模型；非零或超时 Fail-Open 记 `warning`（不中止会话）。工具钩子默认超时 `10s`（可设 `ANIX_HOOK_TIMEOUT_SEC`）。	核实后置钩子的输入、退出码和反馈在下一轮的实际内容	!test_pre_and_post_tool_json_env_rewrite_and_feedback

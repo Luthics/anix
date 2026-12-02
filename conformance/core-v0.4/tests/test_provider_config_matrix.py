@@ -205,6 +205,58 @@ class ProviderConfigMatrix(unittest.TestCase):
         self.issue_observations = {27: "同层冲突规则待 RFC 明确。 " + "。 ".join(
             source + " " + ", ".join(f"{k}={v}" for k, v in observed.items()) for source, observed in by_source.items())}
 
+    # RFC §3.3-24 — 在同一份配置和阈值 1 下分别禁用和启用自动压缩；核对真实驱动调用顺序、WAL 中 checkpoint 数量及原字节前缀。
+    # RFC §7.1-09 — 摘要和正常推理各用独立驱动并互换传输模式。逐字读取含空格和非 ASCII 文件名中的提示，检查其只出现在摘要请求中。
+    def test_native_compaction_routes_the_file_prompt_only_to_its_selected_transport(self):
+        original = self.config.read_text()
+        prompt = "  只供摘要\n保留这里的空白\t"
+        filename = "summary 提示.txt"
+        (self.root / filename).write_bytes(prompt.encode())
+        hook = self.root / "hooks/pre-context.d"
+        hook.mkdir(parents=True)
+        (hook / "00-posix-runtime").touch()
+        for normal, compact in (("file", "script"), ("script", "file")):
+            with self.subTest(normal_driver=normal, compact_driver=compact):
+                self.config.write_text(original + f'[compact]\nprovider="{compact}"\nprompt_file="~/{filename}"\n',
+                                       encoding="utf-8")
+                wal = self.root / (normal + ".wal")
+                options = ("-q", "-c", wal, "--provider", normal, "--compact-threshold", "1")
+                seed = "disabled-" + normal
+                disabled = self.run_cli(seed, *options, "--no-compact")
+                self.assertEqual(disabled.returncode, 0, disabled.stderr)
+                before = wal.read_bytes()
+                first_wire = [json.loads(line) for line in (self.root / seed / "wire").read_bytes().splitlines()]
+                initial = first_wire[0]["messages"] if normal == "script" else first_wire[1:]
+                # RFC-ASSERT §3.3-24
+                self.assertEqual(((self.root / seed / "driver-invocations").read_text().splitlines(), [m["text"] for m in initial],
+                                  [r for r in map(json.loads, before.splitlines()) if r["type"] == "checkpoint"]),
+                                 ([normal], ["fixture", "input"], []))
+                label = "enabled-" + normal
+                enabled = self.run_cli(label, *options)
+                self.assertEqual(enabled.returncode, 0, enabled.stderr)
+                captured = [json.loads(line) for line in (self.root / label / "wire").read_bytes().splitlines()]
+                # Each process serves one request. The coprocess writes a single envelope to
+                # the wire log, while the oneshot contributes a header and one line per message.
+                if compact == "script":
+                    envelope, oneshot = captured[0], captured[1:]
+                else:
+                    envelope, oneshot = captured[-1], captured[:-1]
+                self.assertEqual((envelope["type"], envelope["ir_version"], oneshot[0]["type"], oneshot[0]["ir_version"]),
+                                 ("request", 1, "header", 1))
+                coprocess = [envelope["header"], *envelope["messages"]]
+                summary, ordinary = (coprocess, oneshot) if compact == "script" else (oneshot, coprocess)
+                records = [json.loads(line) for line in wal.read_bytes().splitlines()]
+                checkpoints = [r for r in records if r["type"] == "checkpoint"]
+                # RFC-ASSERT §3.3-24
+                self.assertEqual(((self.root / label / "driver-invocations").read_text().splitlines(),
+                                  len(checkpoints), wal.read_bytes().startswith(before)), ([compact, normal], 1, True))
+                # RFC-ASSERT §7.1-09
+                self.assertEqual((summary[0]["tools"], summary[-1]["role"], summary[-1]["text"],
+                                  [m["text"] for m in ordinary[1:]], enabled.stdout),
+                                 ([], "user", prompt, ["fixture", "<checkpoint>\nfixture reply\n</checkpoint>"],
+                                  b"fixture reply"))
+                self.assertNotIn(prompt, [r.get("text") for r in records])
+
     # RFC §3.1-30 — 参数列表中只有一项缺少等号或键，交换它与合法项的位置；整次配置应在调用驱动前失败。
     # RFC §3.3-23 — CLI 选中未定义 Provider 或空模型时，即使较低层可用也应报错；新 WAL 不创建，已有历史不改变。
     def test_invalid_winning_options_stop_before_provider_dispatch_or_wal_creation(self):
