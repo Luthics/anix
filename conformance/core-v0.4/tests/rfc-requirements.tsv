@@ -125,6 +125,7 @@
 4.1-16	严禁写入模型文本、日志或自动补换行	共享外部文件偏移只按实际交付的两轮原始字节推进	!test_reopening_shell_channels_preserves_redirected_files_and_offsets
 4.1-17	仅输出 `$ANIX_ERR` 与致命错误	-q 下同一或相邻工具轮写入不带尾换行的诊断时，外部 stderr 仍逐字节等于实际写入内容	!test_quiet_diagnostics_keep_byte_boundaries_between_tool_rounds #146
 4.1-18	仅转发子进程写入 `$ANIX_OUT` 的原始字节流	调用者输出套接字已满，立即或延后恢复读取都完整交付相同的 Shell 原始字节	!test_explicit_output_survives_a_temporarily_full_downstream #145
+4.1-19	仅当 `isatty(1)` 为真	真实 Maildir 周期在 pipe 和 raw PTY 上交付的字节分别符合终端补 LF 条件	!test_maildir_reply_matches_the_bytes_delivered_to_the_receivers_terminal
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -200,6 +201,11 @@
 4.3-71	省略时回退文件名	两个批次的纯文本和省略 ID 的合法信封均采用文件名，正文里的 ID 头形文本保持不变	!test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths
 4.3-72	执行推理并提交 WAL `fsync` → 移入 `done/`	实际恢复与新信处理后从 done 逐封核对原始文件字节	!test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths
 4.3-73	否则将其作为待处理消息进入首轮恢复批次	同一 cur 内容与 done 副本分别在无状态和持久化 WAL 恢复：前者合批重放，后者仅处理未提交 ID	!test_cur_recovery_uses_only_the_active_wal_even_with_an_archived_copy #2
+4.3-74	发送方事件驱动等待 `<reply_dir>/new/`	只有 tmp、cur、done 内的回信时等待方持续等待至超时，另一等待方的草稿保持可发布	!test_waiters_only_consume_published_replies_and_clean_their_own_queue
+4.3-75	清理 `<reply_dir>`	相邻等待者超时后，存活等待者接收自己原子发布的完整回复，传递远端 75 并清理私有目录	!test_waiters_only_consume_published_replies_and_clean_their_own_queue
+4.3-76	收到回复后将正文原样写入自身 `stdout`	独立对端回复后，核对客户端文件中成功交付的字节、受限写入的前缀和临时目录清理	!test_waiter_reports_an_io_error_when_its_output_file_cannot_fit_the_reply
+4.3-77	将本轮 `fd 1` 交付内容及退出码原子投递	终端补 LF 与已有 LF、非终端形成对照，独立回信和实际等待者均匹配收件方 fd 1	!test_maildir_reply_matches_the_bytes_delivered_to_the_receivers_terminal
+4.3-78	本轮 `fd 1` 交付内容及退出码	同一和相邻 Provider 请求分别调度两个工具，跨工具边界的 UTF-8 以及合计超过 1 MiB 的正文均完整回送	!test_explicit_reply_combines_tool_fragments_before_decoding_the_cycle_body #111
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 4.4-02	按 `(output, shell, stderr, tool_name)`	十种有效组合分别核对首次系统契约、公开工具以及实际输出	!test_posix_runtime_contract_matches_the_active_shell_and_output_modes #64
 4.4-03	如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址	实际回投前后复用同一个系统契约，且与 WAL 的冻结系统节点一致	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
@@ -318,6 +324,7 @@
 5.4-13	Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入	实际审批器的硬拒绝和无控制终端都使 Core 只调用一次 Provider 并投递 75	!test_hard_approval_denial_stops_core_before_the_next_provider_request #77
 5.4-14	返回退出码 `75` 请求挂起/外部介入	外部裁决程序达到期限被回收，Core 以 75 退出且 Provider 只有一次请求	!test_hard_approval_denial_stops_core_before_the_next_provider_request
 5.4-15	I/O 异常	目标目录被普通文件阻挡时，两种 send 入口均在投递前报告通用 I/O 错误 1	!test_send_rejects_a_file_instead_of_any_required_maildir_directory #131
+5.4-16	I/O 异常	有效普通文件达到输出上限，send --wait 遇到短写或刷新失败都应报告 1，完全交付时透传对端状态	!test_waiter_reports_an_io_error_when_its_output_file_cannot_fit_the_reply
 6.1-01	1. **调用形式**：`<program> <prefix_args...> -c "<cmd>"`，工作目录为当前 `cwd`，独立进程组（`setpgid(0, 0)`）。	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	* 若 Shell 包装器返回 `75`（`EX_TEMPFAIL`），由包装器策略决定是否透传为工具错误或由外部包装器自身拦截；若子进程返回 `124` 则置 `is_error = true`。	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock #77
 6.1-03	2. **环境与 FD 映射**：严格遵循 §3.4 与 §4.2（清空 `ANIX_*`，注入白名单、`$ANIX_INBOX`（若常驻）、`$ANIX_OUT`（若 `output=explicit`）、`$ANIX_ERR`、`$ANIX_CTL`、`$ANIX_TOOL_ARGS` 与可选 `$ANIX_EXEC_TIMEOUT_SEC`/`$ANIX_EXEC_KILL_ON_TIMEOUT`）。	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args

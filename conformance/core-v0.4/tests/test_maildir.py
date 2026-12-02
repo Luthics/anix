@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import socket
 import stat
@@ -10,9 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import tty
 import unittest
 from xml.etree import ElementTree
 
+from test_history import text_frames, tool_frames
+from test_io import pty_bytes
 from tool_png import solid_png
 
 
@@ -79,10 +83,10 @@ class Maildir(unittest.TestCase):
         return subprocess.run([self.binary, *args], cwd=self.root, env=self.env, input=data,
                               capture_output=True, timeout=12)
 
-    def waiter(self, body, timeout=8):
-        child = subprocess.Popen([self.binary, "send", self.inbox, "--wait", "--timeout", str(timeout), body],
+    def waiter(self, body, timeout=8, *, stdout=subprocess.PIPE, launcher=()):
+        child = subprocess.Popen([*launcher, self.binary, "send", self.inbox, "--wait", "--timeout", str(timeout), body],
                                  cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 stdout=stdout, stderr=subprocess.PIPE)
 
         def reap():
             if child.poll() is None:
@@ -217,6 +221,75 @@ class Maildir(unittest.TestCase):
             stdout, stderr = child.communicate(timeout=6)
             # RFC-ASSERT §4.3-04
             self.assertEqual((stdout, child.returncode, path.exists()), (body, code, False), stderr)
+
+    # RFC §4.3-74 — 两位等待者各有私有队列。相同关联 ID 的草稿、cur 和 done 文件都不能当作新回信。
+    # RFC §4.3-75 — 一位超时只清理自己的目录；另一位草稿补全并原子改名后，交付完整正文、对端状态并独立清理。
+    def test_waiters_only_consume_published_replies_and_clean_their_own_queue(self):
+        live = self.waiter("will publish", timeout=12)
+        self.wait_for_messages(1)
+        expiring = self.waiter("leave staged", timeout=2)
+        requests = self.wait_for_messages(2)
+        reply_dirs = {}
+        for body, request in requests.items():
+            reply = Path(request["Anix-Reply-To"])
+            reply_dirs[body] = reply
+            header = f'Anix-In-Reply-To: {request["Anix-Message-Id"]}\nAnix-Exit-Code: 75\n\n'.encode()
+            (reply / "tmp/draft").write_bytes(header + b"first part")
+            for directory in ("cur", "done"):
+                (reply / directory / "other").write_bytes(header + directory.encode())
+
+        active = reply_dirs[b"will publish"]
+        timed_out = reply_dirs[b"leave staged"]
+        stdout, stderr = expiring.communicate(timeout=6)
+        # RFC-ASSERT §4.3-74
+        self.assertEqual((expiring.returncode, stdout, timed_out.exists(), live.poll(),
+                          entries(active / "new"), entries(active / "tmp")), (124, b"", False, None, [], ["draft"]), stderr)
+        draft = active / "tmp/draft"
+        tail = "\n第二段\n".encode()
+        with draft.open("ab") as staged:
+            staged.write(tail)
+            staged.flush()
+            os.fsync(staged.fileno())
+        draft.rename(active / "new/published")
+        output, diagnostic = live.communicate(timeout=6)
+        # RFC-ASSERT §4.3-75
+        self.assertEqual((live.returncode, output, active.exists(), len(entries(self.inbox / "new"))),
+                         (75, b"first part" + tail, False, 2), diagnostic)
+
+    # RFC §5.4-16 — 对端返回 0 时，本地复制遇到 EFBIG 应退出 1。空回复可在满文件上成功，恰好写满时仍透传远端 75。
+    # RFC §4.3-76 — 查看外部实际写入的字节和私有目录；短写允许保留已写前缀，部分交付不能报告成功。
+    def test_waiter_reports_an_io_error_when_its_output_file_cannot_fit_the_reply(self):
+        limit = 8192
+        # Limit only the client. Its small request can be published normally; the independent peer can send any reply.
+        setup = ("import os, resource, signal, sys\n"
+                 f"resource.setrlimit(resource.RLIMIT_FSIZE, ({limit}, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))\n"
+                 "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                 "os.execv(sys.argv[1], sys.argv[1:])\n")
+        cases = (("exact fit", b"P" * (limit - 4), b"tail", 75),
+                 ("empty at limit", b"P" * limit, b"", 0),
+                 ("partial write", b"", b"W" * (limit + 17), 0),
+                 ("flush at limit", b"P" * limit, b"tail", 0))
+        for n, (name, prefix, body, code) in enumerate(cases, 1):
+            with self.subTest(case=name):
+                output = self.root / "waiter-output"
+                output.write_bytes(prefix)
+                with output.open("ab") as sink:
+                    child = self.waiter(name, stdout=sink, launcher=(sys.executable, "-c", setup))
+                    request = self.wait_for_messages(n)[name.encode()]
+                    directory = Path(request["Anix-Reply-To"])
+                    publish(directory, "remote", {"Anix-In-Reply-To": request["Anix-Message-Id"],
+                                                  "Anix-Exit-Code": str(code)}, body)
+                    _, stderr = child.communicate(timeout=6)
+                complete = len(prefix) + len(body) <= limit
+                actual = output.read_bytes()
+                # RFC-ASSERT §4.3-76
+                self.assertTrue(not directory.exists() and actual.startswith(prefix) and
+                                (actual == prefix + body if complete else
+                                 len(actual) <= limit and body.startswith(actual[len(prefix):])),
+                                (name, directory.exists(), len(actual)))
+                # RFC-ASSERT §5.4-16
+                self.assertEqual(child.returncode, code if complete else 1,
+                                 (name, len(body), len(actual) - len(prefix), stderr))
 
     # RFC §4.3-58 — 七个并发等待方逐个收到标准退出码和原始正文；核对空正文、首尾空白、CRLF、头样文本与 U+0000。
     def test_waiters_forward_every_standard_remote_exit_code_and_preserve_reply_bytes(self):
@@ -436,6 +509,76 @@ class Maildir(unittest.TestCase):
                 user = [node for node in records(self.wal) if node.get("message_ids")][-1]
                 # RFC-ASSERT §4.3-29
                 self.assertEqual(user["message_ids"], [headers["Anix-Message-Id"]])
+
+    # RFC §4.1-19 — pipe 与 raw PTY 对比，直接流式和按轮缓冲两种 reply 路径都只在非空且无 LF 的终端输出补 LF。
+    # RFC §4.3-77 — 同一批次的独立回信文件和真实 send --wait stdout 都应等于收件进程实际 fd 1 的字节。
+    def test_maildir_reply_matches_the_bytes_delivered_to_the_receivers_terminal(self):
+        self.configure_receiver()
+        peer = make_maildir(self.root / "peer-terminal")
+        for shell in ("none", "/bin/sh"):
+            for terminal, answer in ((False, "末行"), (True, "末行\n"), (True, "末行")):
+                with self.subTest(shell=shell, tty=terminal, answer=answer):
+                    (self.root / "answer").write_text(answer)
+                    waiter = self.waiter("check terminal delivery")
+                    request = self.wait_for_messages(1)[b"check terminal delivery"]
+                    request_id = request["Anix-Message-Id"]
+                    publish(self.inbox, request_id, {"Anix-Message-Id": "peer-" + request_id, "Anix-Reply-To": peer},
+                            b"independent observer")
+                    argv = self.receiver_args("--shell", shell, context="")
+                    if terminal:
+                        master, slave = pty.openpty()
+                        with os.fdopen(master, "rb", buffering=0) as reader, os.fdopen(slave, "wb", buffering=0) as writer:
+                            tty.setraw(writer.fileno())
+                            result = subprocess.run([self.binary, *argv], cwd=self.root, env=self.env,
+                                                    stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE, timeout=8)
+                            delivered = pty_bytes(reader.fileno())
+                    else:
+                        result = self.command(*argv)
+                        delivered = result.stdout
+                    wait_output, stderr = waiter.communicate(timeout=6)
+                    reply, = (peer / "new").iterdir()
+                    header, body = envelope(reply)
+                    reply.unlink()
+                    expected = answer.encode()
+                    if terminal and expected and not expected.endswith(b"\n"):
+                        expected += b"\n"
+                    # RFC-ASSERT §4.1-19
+                    self.assertEqual((result.returncode, delivered), (0, expected), result.stderr)
+                    # RFC-ASSERT §4.3-77
+                    self.assertEqual((header["Anix-In-Reply-To"], header["Anix-Exit-Code"], body, wait_output,
+                                      waiter.returncode, Path(request["Anix-Reply-To"]).exists()),
+                                     ("peer-" + request_id, "0", delivered, delivered, 0, False), stderr)
+
+    # RFC §4.3-78 — 合法 UTF-8 正文跨工具拆开一个汉字，总计超过 1 MiB；同轮及跨轮的多个工具都须按序为该批次产生一份完整回信。
+    def test_explicit_reply_combines_tool_fragments_before_decoding_the_cycle_body(self):
+        self.configure_receiver()
+        provider = self.root / "provider"
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/ir_provider.py"
+        provider.write_text(f"#!{sys.executable}\n" + fixture.read_text())
+        snow = "雪".encode()
+        left, right = b"A" * 600_000 + snow[:1], snow[1:] + b"B" * 600_000 + b"END"
+        (self.root / "left").write_bytes(left)
+        (self.root / "right").write_bytes(right)
+        expected = left + right
+        for same_round in (True, False):
+            with self.subTest(same_provider_round=same_round):
+                calls = self.root / "provider.jsonl"
+                calls.unlink(missing_ok=True)
+                first = tool_frames('cat left > "$ANIX_OUT"', "left-tool")
+                second = tool_frames('cat right > "$ANIX_OUT"', "right-tool")
+                rounds = [[first[0], *second]] if same_round else [first, second]
+                rounds.append(text_frames("final assistant reply"))
+                (self.root / "responses.json").write_text(json.dumps(rounds))
+                waiter = self.waiter("split output")
+                request = self.wait_for_messages(1)[b"split output"]
+                stdout = self.receive("-o", "explicit", "--shell", "/bin/sh", "--no-compact", context="")
+                reply, stderr = waiter.communicate(timeout=6)
+                observed = records(calls)
+                tool_ids = [row["tool_call_id"] for row in observed[-1]["ir"] if row.get("role") == "tool"]
+                self.assertEqual((len(observed), tool_ids), (len(rounds), ["left-tool", "right-tool"]))
+                # RFC-ASSERT §4.3-78
+                self.assertEqual((stdout == expected, reply == stdout, waiter.returncode, Path(request["Anix-Reply-To"]).exists()),
+                                 (True, True, 0, False), (len(stdout), len(reply), stderr))
 
     # RFC §5.1-23 — 禁用压缩的批次超过上下文硬上限时，真实 Provider 不接到任何请求。
     # RFC §4.3-53 — 无推理的失败批次仍答复所有等待方，独立对端取得正确的请求 ID 与状态。
