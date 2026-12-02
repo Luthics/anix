@@ -64,6 +64,8 @@ WAL 恢复用例对含 UTF-8、引号和转义符的真实尾记录枚举每个�
 
 §5.1 与 §5.2 的每条列表项均以完整原文为锚。恢复用例把实际运行的三工具轮分别截在四个完整记录边界，核对显式选叶、默认回退、下一条记录的父指针和历史前缀。另对有效叶之前的兄弟节点注入拓扑错误，验证全量 `fsck`，并对真实 `branch_base` 和 `checkpoint` 核对未来协议版本的拒绝行为。Linux 通过系统调用偏移核对旧叶回放方向和区间重叠。显式选叶失败仍创建 WAL 的回归见 [#98](https://github.com/Luthics/anix/issues/98)。
 
+大整数用例从超过 2^53 以及接近 uint64 上界的相邻叶分别分叉，再验证原文件能精确追加至最后一个可用 ID。ID 耗尽用例比较默认续跑、显式选旧叶和跨文件 fork。另对混合树状与线性记录、带非法父指针的两种树根检验全量检查与回放。[#106](https://github.com/Luthics/anix/issues/106) [#108](https://github.com/Luthics/anix/issues/108) [#107](https://github.com/Luthics/anix/issues/107)
+
 [历史 WAL 夹具](fixtures/wal-history/) 来自真实旧二进制与离线 Mock Provider。对应源码为 [v0.1.2（当时文档标为 v1.1.2）](https://github.com/Luthics/anix/tree/1fe40b8f8996bb06a93f660c22f504e27a023f09)、[v0.2.0](https://github.com/Luthics/anix/tree/b51376e7a7e4de620d8c295543b8e65bf6d2abd3) 和 [v0.3.0](https://github.com/Luthics/anix/tree/5403a58af7e1bd182b055030166087cdc078e8aa)。各版本以仓库锁定依赖离线构建，使用 `anix -q -c history.jsonl --no-compact historic.agent -- 'old user input'` 写出初始历史。v0.3 的旧二进制另从 `--leaf 4` 各续写一次以生成兄弟分支。仅将 v0.1.2 冻结提示中的夹具 HOME 替换为固定占位路径。当前 Core 在原有字节后连续续写两次，核对冻结提示、会话标识和活动父链。
 
 崩溃用例在本地 Provider 读完整个请求后通过独立 Unix socket 等待。此时测试强杀接收进程，再对同一 WAL 执行 `fsck` 和续跑，核对崩溃前后两个已完成请求的应答。中途请求的判重与应答边界在 [#69](https://github.com/Luthics/anix/issues/69) 跟踪。Trace 用例同时覆盖读端关闭与读端仍在线但管道已满。后者只要求推理独立结束；丢帧、重连等语义见 [#11](https://github.com/Luthics/anix/issues/11)。
@@ -89,6 +91,8 @@ CI 对 §3.4 的每个嵌套列表项核对完整原文及关联断言。用例�
 前置钩子用例以发行名称链接实际 `anix-hook`，用私有 HOME 观察 Provider 收到的首条系统消息。检查四个钩子的运行顺序和开关、项目规则的去重与字节上限、真实 Git worktree 共享的记忆与截断边界、八处技能目录的优先级和六份内置指南的索引。技能路径重新打开及共享记忆目录的约定分别见 [#62](https://github.com/Luthics/anix/issues/62) 和 [#86](https://github.com/Luthics/anix/issues/86)。
 
 跨文件 WAL 用例覆盖路径中含 `#` 的真实分叉、同名目标争用、多文件与软链环、从旧叶续跑以及分支上的配置变化。工具配对用例对照同一份合成 WAL 的显式选叶与全量检查，跟踪旧分支工具 ID 错配漏报。[#87](https://github.com/Luthics/anix/issues/87)
+
+分叉失败用例还检查目标已被文件、目录或链接占用，以及显式选中非法源节点时的字节保留。祖先尾行损坏时，已有子文件的检查、检视、推理及二次分叉均须失败。恢复祖先原始字节后，子文件继续使用原来固定的较早叶。
 
 Maildir 用例通过独立对端检查取消等待后的目录清理、三种 stdout 契约下的同步答复，以及发送者、关联 ID 和退出值是否进入各自分段。媒体头用例将两张本地 PNG 和一封纯文本信合并成一个用户轮，在 WAL 和实际 Canonical IR 中比较路径引用。[#88](https://github.com/Luthics/anix/issues/88)
 

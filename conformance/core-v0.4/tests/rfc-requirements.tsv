@@ -217,6 +217,13 @@
 5.2-39	4. **WAL 检查与检视工具链（`anix fsck` / `anix log`）**：	fsck 验证实际多分支 WAL，两次 log 各显示选中叶而排除兄弟分支	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-40	缺失 `id` 的历史线性 WAL	三个历史二进制的原始格式可连续重启续写，旧树选择不同父链	!test_historical_anix_wals_keep_their_prefix_session_and_selected_history
 5.2-41	**Append-Only 树状 JSONL（Tree WAL）**	从原叶选择不同 Provider 时，旧记录及原 opaque 字节保持不变	!test_switching_providers_keeps_transcript_without_foreign_opaque
+5.2-42	文件级严格单调递增	从 2^53 与 uint64 上界附近的相邻叶分别建立可重放的子分支，原文件按全局最大 ID 追加	!test_large_node_ids_are_exact_in_explicit_forks_and_appends
+5.2-43	`id`（`uint64 >= 1`）	文件 ID 到达上界后，原文件须拒绝任何不能分配新 ID 的续写；子文件仍可 fork 和续跑	!test_exhausted_node_ids_do_not_corrupt_a_valid_wal #106
+5.2-44	缺失 `id` 的历史线性 WAL 自动回退旧版线性回放	接受真实线性格式的对照，拒绝混合文件被降级回放或改写	!test_mixed_wal_does_not_downgrade_to_legacy_on_an_idless_tail #108
+5.2-45	显式 `--leaf <ID>` 对缺失/旧线性格式/分节头/未闭合 `tool_calls` 严格退出 `2`	各类无效选叶均拒绝 fork，保留源文件并且不创建目标目录；关闭工具组前的有效叶仍可分叉	!test_fork_rejects_non_branchable_leaves_before_creating_a_destination
+5.2-46	创建新 WAL 文件	已有文件、目录、同 inode 硬链接及实体或悬空软链均不能被 fork 覆写	!test_fork_refuses_occupied_destinations_and_preserves_links_and_bytes
+5.2-47	尾行损坏一律 Fail-Closed 退出 `1`	固定到较早合法叶的子文件须受祖先尾行损坏阻挡，修复后恢复且不含较晚的父文件历史	!test_corrupt_parent_tail_stops_existing_child_and_new_fork_without_writes
+5.2-48	根节点省略	fsck 拒绝只多出非法 parent_id 的 session_init 或 branch_base 根节点	!test_fsck_rejects_parent_pointers_on_both_root_types #107
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock

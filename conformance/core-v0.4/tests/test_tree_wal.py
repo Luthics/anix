@@ -12,6 +12,10 @@ import time
 import unittest
 
 
+def encode_records(rows):
+    return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+
 class TreeWal(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -172,6 +176,116 @@ class TreeWal(unittest.TestCase):
                 self.assertEqual((checked.returncode == 0, self.wal.read_bytes()), (valid, raw),
                                  (checked.stdout, checked.stderr))
 
+    # RFC §5.2-48 — 普通 session_init 和跨文件 branch_base 都是无父节点的根；仅给根添加 parent_id 后 fsck 必须失败。
+    def test_fsck_rejects_parent_pointers_on_both_root_types(self):
+        self.turn(self.wal, "valid root")
+        child = self.root / "child.wal"
+        self.success("fork", self.wal, "-o", child)
+        parent_bytes = self.wal.read_bytes()
+        for source in (self.wal, child):
+            with self.subTest(source=source.name):
+                self.success("fsck", source)
+                root, *history = self.records(source)
+                self.assertNotIn("parent_id", root)
+                raw = encode_records([dict(root, parent_id=root["id"]), *history])
+                malformed = self.root / f"bad-{source.name}"
+                malformed.write_bytes(raw)
+                verdict = self.cli("fsck", malformed)
+                # RFC-ASSERT §5.2-48
+                self.assertEqual((verdict.returncode != 0, malformed.read_bytes() == raw,
+                                  self.wal.read_bytes() == parent_bytes),
+                                 (True, True, True), (verdict.stdout, verdict.stderr))
+
+    # RFC §5.2-44 — 全部无 id 的历史文件可续跑；Tree WAL 中间或最后一条缺 id 则须拒绝回放并保留原始字节。
+    def test_mixed_wal_does_not_downgrade_to_legacy_on_an_idless_tail(self):
+        self.turn(self.wal, "original tree answer")
+        seed = self.records(self.wal)
+        legacy = self.root / "legacy.wal"
+
+        def without_identity(row):
+            return {key: value for key, value in row.items() if key not in ("id", "parent_id")}
+
+        legacy.write_bytes(encode_records(map(without_identity, seed)))
+        self.success("fsck", legacy)
+        # RFC-ASSERT §5.2-44
+        self.assertEqual(self.turn(legacy, "legacy still works"), ["original tree answer"])
+
+        for offset in (1, len(seed) - 1):
+            with self.subTest(idless_record=offset):
+                records = seed.copy()
+                records[offset] = without_identity(records[offset])
+                malformed = encode_records(records)
+                self.wal.write_bytes(malformed)
+                self.request.unlink(missing_ok=True)
+                checked = self.cli("fsck", self.wal)
+                replayed = self.cli("-q", "-c", self.wal, "case.agent", "--", "must not linearize")
+                # RFC-ASSERT §5.2-44
+                self.assertEqual((checked.returncode != 0, replayed.returncode != 0,
+                                  self.request.exists(), self.wal.read_bytes() == malformed),
+                                 (True, True, False, True), (checked.stderr, replayed.stderr))
+
+    # RFC §5.2-42 — 相邻的大整数叶必须各自精确定位；跨文件引用保留整数，原文件按文件级最大 ID 继续单调追加。
+    def test_large_node_ids_are_exact_in_explicit_forks_and_appends(self):
+        self.turn(self.wal, "shared root")
+        prefix = self.wal.read_bytes()
+        ancestor = self.records(self.wal)[-1]
+        for high in ((1 << 53) + 1, (1 << 64) - 3):
+            with self.subTest(high=high):
+                shared = dict(type="message", role="user", ts=ancestor["ts"], turn_id=ancestor["turn_id"] + 1,
+                              id=high - 2, parent_id=ancestor["id"], text="common question")
+                low = high - 1
+                distinct = [(low, "lower adjacent leaf"), (high, "upper adjacent leaf")]
+                branch = [dict(shared, id=leaf, parent_id=shared["id"], role="assistant",
+                               turn_id=shared["turn_id"] + 1, text=text) for leaf, text in distinct]
+                original = prefix + encode_records([shared, *branch])
+                self.wal.write_bytes(original)
+                self.success("fsck", self.wal)
+                for leaf, text in distinct:
+                    with self.subTest(leaf=leaf):
+                        fork = self.root / f"exact-{leaf}.wal"
+                        self.success("fork", self.wal, "--leaf", str(leaf), "-o", fork)
+                        base, = self.records(fork)
+                        history = self.turn(fork, "fork answer")
+                        new_ids = [row["id"] for row in self.records(fork)]
+                        # RFC-ASSERT §5.2-42
+                        self.assertEqual((base["base"], history, new_ids, self.wal.read_bytes()),
+                                         (f"{self.wal}#{leaf}", ["shared root", text], [1, 2, 3], original))
+                history = self.turn(self.wal, "last in original", low)
+                appended = self.records(self.wal)[-2:]
+                after = self.cli("fsck", self.wal)
+                # RFC-ASSERT §5.2-42
+                self.assertEqual((history, self.wal.read_bytes().startswith(original),
+                                  [(row["id"], row["parent_id"]) for row in appended], after.returncode),
+                                 (["shared root", distinct[0][1]], True, [(high + 1, low), (high + 2, high + 1)], 0),
+                                 after.stderr)
+
+    # RFC §5.2-43 — 已用尽文件级 uint64 ID 时，无论默认选叶还是显式选旧叶，都不得复用编号或追加非法记录。
+    def test_exhausted_node_ids_do_not_corrupt_a_valid_wal(self):
+        self.turn(self.wal, "original ancestor")
+        seed = self.records(self.wal)
+        raw = self.wal.read_bytes()
+        self.turn(self.wal, "last valid id")
+        user, assistant = self.records(self.wal)[-2:]
+        limit = (1 << 64) - 1
+        full = raw + encode_records([dict(user, id=limit - 1), dict(assistant, id=limit, parent_id=limit - 1)])
+        self.wal.write_bytes(full)
+        self.success("fsck", self.wal)
+        child = self.root / "new-id-space.wal"
+        self.success("fork", self.wal, "--leaf", str(limit), "-o", child)
+        # RFC-ASSERT §5.2-43
+        self.assertEqual((self.turn(child, "independent child ID space"), self.wal.read_bytes()),
+                         (["original ancestor", "last valid id"], full))
+
+        for selection in ([], ["--leaf", str(seed[-1]["id"])]):
+            with self.subTest(selection=selection):
+                self.wal.write_bytes(full)
+                self.request.unlink(missing_ok=True)
+                result = self.cli("-q", "-c", self.wal, *selection, "case.agent", "--", "no larger ID exists")
+                remains_valid = self.cli("fsck", self.wal)
+                # RFC-ASSERT §5.2-43
+                self.assertEqual((result.returncode != 0, self.wal.read_bytes() == full, remains_valid.returncode),
+                                 (True, True, 0), (result.stderr, remains_valid.stderr, self.request.exists()))
+
     # RFC §5.2-06 — 损坏尾行时默认续跑和显式选择较早叶子都应退出 1，Provider 没有收到请求且 WAL 字节不变。
     def test_corrupt_tail_stops_resume_before_provider_dispatch(self):
         self.turn(self.wal, "ROOT")
@@ -305,6 +419,97 @@ class TreeWal(unittest.TestCase):
                                   self.request.exists(), dest.exists(), [file.read_bytes() for file in (left, right)],
                                   self.wal.read_bytes()),
                                  ([True] * 4, False, False, originals, parent_bytes))
+
+    # RFC §5.2-47 — 子文件引用的是祖先较早的合法叶；祖先尾行损坏仍阻止 fsck、选叶检视、回放与二次 fork。
+    def test_corrupt_parent_tail_stops_existing_child_and_new_fork_without_writes(self):
+        self.turn(self.wal, "pinned parent")
+        pinned = self.records(self.wal)[-1]["id"]
+        child = self.root / "existing child.wal"
+        self.success("fork", self.wal, "--leaf", str(pinned), "-o", child)
+        self.turn(child, "valid child")
+        tip = self.records(child)[-1]["id"]
+        self.turn(self.wal, "later parent sibling")
+        parent_bytes, child_bytes = self.wal.read_bytes(), child.read_bytes()
+        extra = self.root / "no fork of broken lineage.wal"
+        self.request.unlink(missing_ok=True)
+        for tail in (b'{"type":', b"\xff\n"):
+            with self.subTest(tail=tail):
+                damaged = parent_bytes + tail
+                self.wal.write_bytes(damaged)
+                verification = self.cli("fsck", child)
+                inspection = self.cli("log", child, "--leaf", str(tip))
+                replay = self.cli("-q", "-c", child, "case.agent", "--", "must not run")
+                fork = self.cli("fork", child, "--leaf", str(tip), "-o", extra)
+                # RFC-ASSERT §5.2-47
+                self.assertEqual(([p.returncode for p in (verification, inspection, replay, fork)],
+                                  self.request.exists(), extra.exists(), self.wal.read_bytes(), child.read_bytes()),
+                                 ([1, 1, 1, 1], False, False, damaged, child_bytes),
+                                 [p.stderr for p in (verification, inspection, replay, fork)])
+        self.wal.write_bytes(parent_bytes)
+        self.success("fsck", child)
+        # RFC-ASSERT §5.2-47
+        self.assertEqual((self.turn(child, "continued child"), self.wal.read_bytes()),
+                         (["pinned parent", "valid child"], parent_bytes))
+
+    # RFC §5.2-45 — fork 的显式叶子和启动一致，拒绝缺号、分节头、线性历史和未闭合工具请求，不创建输出目录。
+    def test_fork_rejects_non_branchable_leaves_before_creating_a_destination(self):
+        self.turn(self.wal, "last closed message")
+        valid = self.wal.read_bytes()
+        root, *history = self.records(self.wal)
+        closed = history[-1]
+        linear = self.root / "legacy.wal"
+        linear.write_bytes(encode_records({k: v for k, v in r.items() if k not in ("id", "parent_id")}
+                                          for r in (root, *history)))
+        section = self.root / "checkpoint.wal"
+        checkpoint = dict(root, type="checkpoint", id=closed["id"] + 1, parent_id=closed["id"],
+                          turn_id=closed["turn_id"] + 1)
+        section.write_bytes(valid + encode_records([checkpoint]))
+        unfinished = dict(type="message", id=closed["id"] + 1, parent_id=closed["id"], ts=closed["ts"],
+                          turn_id=closed["turn_id"] + 1, role="assistant",
+                          tool_calls=[{"id": "pending", "name": "shell", "arguments": {"cmd": "printf pending"}}])
+        self.wal.write_bytes(valid + encode_records([unfinished]))
+        forbidden = self.root / "must not exist" / "branch.wal"
+        selections = [(self.wal, 0), (self.wal, root["id"]), (self.wal, unfinished["id"] + 1),
+                      (self.wal, unfinished["id"]), (section, checkpoint["id"]), (linear, closed["id"])]
+        for source, leaf in selections:
+            with self.subTest(source=source.name, leaf=leaf):
+                before = source.read_bytes()
+                result = self.cli("fork", source, "--leaf", str(leaf), "-o", forbidden)
+                # RFC-ASSERT §5.2-45
+                self.assertEqual((result.returncode, forbidden.parent.exists(), source.read_bytes()),
+                                 (2, False, before), result.stderr)
+        happy = self.root / "closed branch.wal"
+        self.success("fork", self.wal, "--leaf", str(closed["id"]), "-o", happy)
+        # RFC-ASSERT §5.2-45
+        self.assertEqual(self.turn(happy, "child answer"), ["last closed message"])
+
+    # RFC §5.2-46 — fork 只能创建新 WAL。已存在的文件、目录、软链与硬链接目标都保持原样。
+    def test_fork_refuses_occupied_destinations_and_preserves_links_and_bytes(self):
+        self.turn(self.wal, "safe source")
+        original = self.wal.read_bytes()
+        ordinary = self.root / "occupied.wal"
+        ordinary.write_bytes(b"independent file\n")
+        alias = self.root / "source symlink"
+        alias.symlink_to(self.wal.name)
+        hardlink = self.root / "source hardlink"
+        os.link(self.wal, hardlink)
+        dangling = self.root / "dangling symlink"
+        absent = self.root / "missing link target"
+        dangling.symlink_to(absent.name)
+        directory = self.root / "existing directory"
+        directory.mkdir()
+        marker = directory / "keep"
+        marker.write_bytes(b"keep\n")
+        verdicts = [self.cli("fork", self.wal, "-o", target)
+                    for target in (self.wal, ordinary, alias, hardlink, dangling, directory)]
+        # RFC-ASSERT §5.2-46
+        self.assertEqual(([p.returncode != 0 for p in verdicts], self.wal.read_bytes(), ordinary.read_bytes(),
+                          alias.is_symlink(), os.readlink(alias), hardlink.samefile(self.wal),
+                          dangling.is_symlink(), os.readlink(dangling), absent.exists(),
+                          sorted(p.name for p in directory.iterdir()), marker.read_bytes()),
+                         ([True] * 6, original, b"independent file\n", True, self.wal.name, True,
+                          True, absent.name, False, ["keep"], b"keep\n"),
+                         [p.stderr for p in verdicts])
 
     # RFC §5.2-23 — 多个进程向同一输出 fork 时仅成功一次；新的独立目标均可续跑，源 WAL 保持原样。
     def test_concurrent_forks_create_one_complete_file_per_destination(self):
