@@ -114,6 +114,8 @@
 4.1-09	ANSI 重置必须在	原始 stderr PTY 核对阶段换行、ANSI usage 重置及最终答复只走 stdout	!test_auto_stderr_finishes_terminal_phases_without_repeating_the_reply
 4.1-10	仅输出本轮周期成功结束	重试或全量压缩后的最终回答才交付到 reply 模式 stdout	!test_failed_attempt_cannot_contaminate_the_retry_or_wal_resume !test_builtin_compactor_routes_the_full_window_to_the_configured_provider
 4.1-11	无 `tool_calls` 正常 `done`	协进程提前 EOF 的半截响应不交付；新进程返回 done 后交付最终答案	!test_coprocess_recovers_from_eof_before_done_using_the_committed_history
+4.1-12	非 TTY 字节级原样输出	暂停 Trace 后 stdout 仍实时完整交付大增量和尾段，WAL 正文逐字一致	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
+4.1-13	并输出 JSONL	Trace 读端恢复后，以 LF 结束的每行仍是独立 JSON 对象	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
@@ -422,6 +424,9 @@
 8.4-34	`llm_response`、`provider_error`	HTTP 截断和成功重试各自成帧，run_end 用量与这两次实际收到的 5 字段计数一致	!test_short_http_body_retries_despite_a_valid_stop_reason_and_usage_frame #126
 8.4-35	`provider_error`	不可重试的上游流错误只触发一次 HTTP 请求和一次失败事件，既不执行工具也不产生成功 Trace	!test_nonretryable_upstream_error_ends_the_response_before_trailing_success
 8.4-36	`cycle_end`（严格提交屏障	回信失败发出诊断后，提交事件仍标识成功周期和 WAL 中的同一批次及叶	!test_bad_reply_target_leaves_the_rest_of_the_committed_batch_deliverable
+8.4-37	显式激活、非阻塞	真实 journal 监听队列满后，Core 启动、工具执行与完成不依赖监听者接入	!test_full_journal_accept_queue_does_not_hold_core_startup_open #78
+8.4-38	遇 `EPIPE` 静默关闭	在真实工具存活时关 journal 连接，后续 Provider、WAL 和最终交付保持一致	!test_journal_disconnect_does_not_abort_a_real_tool_or_wal_commit
+8.4-39	非阻塞、遇 `EPIPE` 静默关闭	有限缓冲下的半条大 Trace 事件不能破坏随后写出的一整行	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
 R1-01	* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。	Cargo 工作区正常与构建依赖证明两个 Core 包不可达参考实现	!test_layer_one_cannot_reach_reference_runtime_crates
 R1-02	* **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：	隔离部署以独立工具链完成实际带工具及压缩的会话	!test_core_only_binary_composes_independent_posix_strategies
 R1-03	* 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；	替换 Shell 通过公开环境变量写出实际交付和压缩控制帧	!test_core_only_binary_composes_independent_posix_strategies
