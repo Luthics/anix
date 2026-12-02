@@ -136,8 +136,8 @@
 4.3-07	* 若消息首行不以 `Anix-` 头开头，整个文件内容直接视作纯文本正文，`message_id` 取文件名。	缺省 ID 回退文件名，保留纯文本里的类头部行	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-08	2. 目标常驻 Agent 完成包含该消息的推理循环后，将本轮 `fd 1` 交付内容及退出码原子投递至 `<reply_dir>/new/`（携带 `Anix-In-Reply-To` 与 `Anix-Exit-Code`）；	每个同步收件人均收到完整的本轮交付与关联 ID	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-09	执行推理并提交 WAL	Provider 响应前 WAL 中已经有输入且文件仍在 cur，done 与回复为空	!test_claimed_message_stays_in_cur_until_inference_commits #69
-4.3-10	* 若某消息的 `message_id` 已存在于当前 WAL 活跃分支（已提交落盘），直接原子移入 `done/`（不重复执行）；	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch
-4.3-11	2. **启动崩溃去重（`cur/` 恢复）**：进入主循环前，先按 ASCII 序扫描 `cur/`：	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch
+4.3-10	* 若某消息的 `message_id` 已存在于当前 WAL 活跃分支（已提交落盘），直接原子移入 `done/`（不重复执行）；	已提交 ID 仅在当前祖先路径上去重，重启补移 done	!test_recovery_deduplicates_only_ids_on_the_selected_branch #2
+4.3-11	2. **启动崩溃去重（`cur/` 恢复）**：进入主循环前，先按 ASCII 序扫描 `cur/`：	同批恢复未提交的 cur 文件只触发一轮推理	!test_recovery_deduplicates_only_ids_on_the_selected_branch #2
 4.3-12	先将其作为首轮推理执行并提交 WAL	先处理位置参数并落盘回复，再处理预置的收件批次	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-13	退出前（无论	信号退出后有且仅有一份带正确状态及关联标识的通知	!test_interrupt_and_terminate_notify_and_release_writer_lock
 4.3-14	指定 `--notify <MAILDIR>` 时，进程在退出前（无论 `0`、`1`、`75`、`124`、`130`、`143`）必须向 `<MAILDIR>` 原子投递一条通知消息（携带 `Anix-Exit-Code`、可选 `Anix-In-Reply-To`（来自 `--notify-id`）、`Anix-From` 及本轮最终回复/错误摘要）。	成功、冲突、超时及钩子中止的状态均投递到指定目录	!test_notify_for_success_runtime_failure_gate_and_timeout
@@ -160,9 +160,9 @@
 4.3-35	含 rescan 兜底	等待方在私有 new 目录被替换后发现真实应答并保留正文和退出状态	!test_waiter_rescans_replaced_reply_new_directory
 4.3-36	1. **初始输入共存**：若启动时同时提供了位置参数 / `fd 0` / `fd 4..=9` 非空输入，先将其作为首轮推理执行并提交 WAL，再进入 Maildir 循环。	位置参数、标准输入和两个额外描述符合并推理并提交，然后才处理 cur 与 new	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
 4.3-37	* 否则将其作为待处理消息进入首轮恢复批次。	两封未提交的 cur 消息按 ASCII 序合为一轮，new 独立运行	!test_initial_multiplexed_input_commits_before_cur_recovery_and_new_mail
-4.3-38	已存在于当前 WAL 活跃分支	跨文件选叶的已提交祖先跳过恢复，排除在父链外的消息允许重新消费	!test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage
+4.3-38	已存在于当前 WAL 活跃分支	跨文件选叶的已提交祖先跳过恢复，排除在父链外的消息允许重新消费	!test_child_maildir_recovery_deduplicates_only_the_selected_parent_lineage #2
 4.3-39	* **`--idle-timeout <SEC>` 计时规则**：仅当本轮推理结束、`new/` 为空且**当前无任何未到期 `hold` 租约**时开始计时（有 `hold` 时绝不空闲退出）；若超时仍无新消息，优雅关闭 Provider、释放锁并以 `0` 退出（`0` 表示永不因闲置退出）。	空队列的期限到达后 Provider 收到 EOF、WAL 解锁，进程返回 0	!test_idle_exit_gracefully_closes_the_coprocess_and_releases_the_wal !test_zero_idle_timeout_remains_live_with_no_pending_hold !test_explicit_and_correlated_releases_only_remove_the_matching_lease
-4.3-40	已存在于当前 WAL 活跃分支	checkpoint 前仍位于父链上的已提交消息不应重新执行或改写 WAL	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #96
+4.3-40	已存在于当前 WAL 活跃分支	checkpoint 前仍位于父链上的已提交消息不应重新执行或改写 WAL	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #2 #96
 4.3-41	3. **可选头部信封（纯文本完全兼容）**：	纯文本和带头部消息同批输入，回退文件名并保留形似头部的正文	!test_initial_turn_then_one_sorted_batch_with_replies_to_each_peer
 4.3-42	* `Anix-Message-Id: <id>`：全局唯一消息 ID（用于崩溃去重与 `hold` 匹配；省略时回退文件名）；	独立消息的显式 Message-Id 与文件名回退以输入顺序落盘	!test_received_envelope_fields_reach_the_corresponding_provider_segments
 4.3-43	* `Anix-Reply-To: <maildir_path>`：同步应答目标目录（`anix send --wait` 使用）；	两个等待者各在 Anix-Reply-To 头声明独立且可投递的私有目录	!test_waiters_receive_independent_replies_in_reverse_order
@@ -306,7 +306,7 @@
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	非法脚本、沙箱配置或发送参数返回 2，并在相应操作前拒绝	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting !test_invalid_send_timeout_stops_before_creating_either_maildir
-5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
+5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool #33
 5.4-12	Provider 超时	oneshot 进程带合法终结帧仍非零退出时，非超时错误映射为 1，超时状态映射为 124	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
 5.4-13	Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入	实际审批器的硬拒绝和无控制终端都使 Core 只调用一次 Provider 并投递 75	!test_hard_approval_denial_stops_core_before_the_next_provider_request #77
 5.4-14	返回退出码 `75` 请求挂起/外部介入	外部裁决程序达到期限被回收，Core 以 75 退出且 Provider 只有一次请求	!test_hard_approval_denial_stops_core_before_the_next_provider_request
@@ -325,6 +325,8 @@
 6.1-12	捕获输出拼接	裁决进程的退出状态实际控制工具执行、Provider 反馈和门禁通知	!test_completed_decider_does_not_wait_for_inherited_diagnostic_handles #129
 6.1-13	捕获输出拼接	控制管道丢弃坏帧时，实际捕获的工具输出和正常 stdout 原样交付	!test_malformed_control_lines_do_not_consume_the_following_valid_frames
 6.1-14	捕获输出拼接 `[t<turn_id>] exit=<code>\n` 返回模型	多个后置钩子成功和失败混合时，实际退出码、原始输出及工具调用 ID 在 Provider 与 WAL 一致	!test_post_tool_failure_keeps_other_feedback_and_original_tool_result
+6.1-15	调用形式	多词白名单经真实包装链放行时转发完整命令，拒绝时只反馈工具诊断	!test_two_word_allowlist_matches_the_configured_subcommand_in_ask_and_deny #9
+6.1-16	捕获输出拼接	中文管道的工具 ID 与实际成功或失败退出码一起返回模型	!test_chinese_pipeline_preserves_model_text_and_full_folded_log #67
 6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -425,7 +427,7 @@
 8.4-12	`provider_error`	终止性 Provider 错误有独立 Trace，且不会产生成功响应或再次推理	!test_trace_brackets_terminal_provider_error_without_success_event
 8.4-13	`tool_start`	没有终止 SSE 帧时工具尚未执行，终止后出现一次实际执行记录	!test_responses_tool_argument_progress_outlives_the_provider_idle_timeout
 8.4-14	`provider_error`	真实失败的先后关系和重试次数同时可从 HTTP 与 Trace 读出	!test_reference_adapter_failure_is_reported_and_retried_once_by_core
-8.4-15	`provider_error`	空闲超时标记不可重试，尚未闭合的工具未执行	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
+8.4-15	`provider_error`	空闲超时标记不可重试，尚未闭合的工具未执行	!test_responses_idle_stream_times_out_without_dispatching_pending_tool #33
 8.4-16	公共信封含	计划出现及清空事件都在同一工具调用之内，并遵循真实 Trace 信封字段	!test_live_plan_updates_are_ephemeral_across_tool_execution_and_wal_resume #85
 8.4-17	`provider_error`	真实媒体不支持错误作为单次不可重试错误被 Trace 记录	!test_reference_http_rejection_of_a_real_image_is_never_retried
 8.4-18	公共信封含	同步启动和结束关联同一真实子 PID，位于工具起止之间，具备公共字段	!test_asub_sync_captures_position_or_pipe_input_and_reports_lifecycle #91
@@ -473,6 +475,7 @@ R3-10	* 默认 `kill_on_timeout=false` 转后台时：	省略终止开关并指�
 R3-11	* 向 `$ANIX_CTL` 写入标准租约帧 `{"op":"hold","id":"<job_id>","deadline_sec":...,"label":"<cmd>"}`；	读取标准 hold 帧原文，匹配期限、完整标签及后台任务 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
 R3-12	`msh` 面向非人类模型优化，作为默认 `shell = "msh"`（或组合 `shell = "anix-approve -- msh"`）：	缺省选择 msh，实际 Trace 与首次模型调用的工具声明一致	!test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
 R3-13	剥离转义序列并将进度条 `\r` 折叠为末帧	后台任务日志保留原始 OSC 与 CR，完成信、Provider 输入、WAL 及重启回放保留最终可见行	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once #60
+R3-14	探测输出前 8 KB	可打印中文过管道时正文完整；探测边界位于多字节字符内部时仍按文本折叠并保留全部字节	!test_chinese_pipeline_preserves_model_text_and_full_folded_log #67
 R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并向模型交付输出	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-03	* **决策顺序**：`auto` 直接 `exec` 转发；`deny` 仅放行白名单（被拒时输出拒绝信息并按 `--fail-on-deny` 退出 `75`）；`ask` 先查白名单与可选 `--decider`（退出 `0`=放行、`1`=拒绝、`2`=回退人工），最后以 `O_RDWR` 打开 `/dev/tty` 提供 `[y/n/e]` 交互（无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`）。	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal
@@ -482,6 +485,7 @@ R4-06	审批策略已从 Layer 1 内核移出，作为独立的可组合 POSIX �
 R4-07	打开 `/dev/tty` 提供 `[y/n/e]` 交互	通过 Core 包装链的前台终端能接收 y 和 n 并正确交回终端	!test_manual_approval_accepts_input_under_core_job_control #127
 R4-08	无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`	硬拒绝与没有控制终端的 ask 都阻止被包装的 Shell 启动	!test_hard_approval_denial_stops_core_before_the_next_provider_request
 R4-09	[--decider-timeout <SEC>]	裁决程序已经退出时，限制对助手仍持有的 stdout 或 stderr 的等待	!test_completed_decider_does_not_wait_for_inherited_diagnostic_handles #129
+R4-10	[--safe-cmd <PREFIX>]	ask 与 deny 对 git status 多词前缀及其带参数变体放行，其他子命令走对应的拒绝分支	!test_two_word_allowlist_matches_the_configured_subcommand_in_ask_and_deny #9
 R5-01	* **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
 R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
 R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
@@ -504,6 +508,7 @@ R6-04	* **OpenAI Responses（`/v1/responses`）**：冻结首条 `system` 映射
 R6-05	顶层 `instructions` 保留给	真实 HTTP 请求中单轮 instructions 与冻结 developer 前缀独立	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 R6-06	`session_id` 请求头	按照 Runtime 原文检查 HTTP 路由请求头名称和值	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage #84
 R6-07	**OpenAI Responses（`/v1/responses`）**	已完成函数项应正常执行；两个参考协议翻译入口均不能把 incomplete 函数项交给工具	!test_responses_does_not_dispatch_an_incomplete_function_item #125
+R6-08	支持 `coprocess`（HTTP/2 连接复用）与 `oneshot` 模式	参考 Responses 在持续接收参数时，两种模式的私有 wire Trace 均能在完成前观察到活动心跳	!test_responses_tool_argument_progress_outlives_the_provider_idle_timeout #33
 R7-01	* 用户随时可用 0 字节文件或 `/dev/null` 软链屏蔽任意脚本，无需重新编译内核。	空掩码、软链掩码及配置重装后保留，实际跳过两个独立钩子	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R7-02	仅在启用工具/Shell 时生效	四个真实发行钩子在无工具时停止注入，两个开关及两种掩码可独立控制	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 R7-03	* **`10-agents-md`**：按广到窄顺序（`~/.config/anix/` → git root 沿途至 `cwd`）收集 `AGENTS.md`、`AGENTS.local.md`、`CLAUDE.md` 与 `CLAUDE.local.md`（路径与同内容自动去重，单文件 16 KiB / 总计 48 KiB 截断上限，遇不可读/非 UTF-8 文件 fail-open 跳过），以 `<project_instructions>` 包裹 `<agents_md>` / `<claude_md>` 块追加到首条 `system`（可设 `ANIX_AGENTS_MD=0` 或 mask 禁用）。	核对四类文件、从全局到工作目录的顺序和非 UTF-8 文件跳过	!test_project_instructions_follow_git_ancestors_and_deduplicate

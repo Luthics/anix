@@ -109,42 +109,58 @@ class ReferenceDialects(ReferenceHTTPApp):
 
     # RFC §8.2-07 — 持续传输超过配置的 Provider 超时时间，分片仍应交齐，实际 msh 只执行一次。
     # RFC §8.4-13 — 最后分片和 tool_call 已到，完成帧尚未发送，工具继续等待。完成帧后 Trace 只出现一次实际工具执行。
+    # RFC §R6-08 — 两种参考传输在参数流未结束时，私有 wire Trace 已记录心跳，可观察到适配器仍有活动。
     def test_responses_tool_argument_progress_outlives_the_provider_idle_timeout(self):
-        self.configure_adapter("openai-responses", timeout=2, shell=self.shell_command())
-        phase = self.root / "terminal-frame-ready"
-        marker = self.root / "first-execution"
-        command = "# " + "雪" * 12000 + "\nif test -f terminal-frame-ready; then printf complete; else printf early; fi >> first-execution"
-        wire = json.dumps({"cmd": command}, ensure_ascii=False)
-        parts = [wire[i:i + 400] for i in range(0, len(wire), 400)]
-        preterminal = []
-        send_times = []
+        self.env["ANIX_TRACE_LEVEL"] = "wire"
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_adapter("openai-responses", timeout=2, mode=mode, shell=self.shell_command())
+                phase = self.root / "terminal-frame-ready"
+                marker = self.root / "first-execution"
+                command = "# " + "雪" * 12000 + "\nif test -f terminal-frame-ready; then printf complete; else printf early; fi >> first-execution"
+                wire = json.dumps({"cmd": command}, ensure_ascii=False)
+                parts = [wire[i:i + 400] for i in range(0, len(wire), 400)]
+                before = len(self.http.requests)
+                marker.unlink(missing_ok=True)
+                phase.unlink(missing_ok=True)
+                self.wal.unlink(missing_ok=True)
+                preterminal = []
+                live_frames = []
+                send_times = []
 
-        def stream(peer):
-            peer.begin_stream()
-            events = list(responses_frames(parts))
-            for event in events:
-                peer.event(event)
-                send_times.append(time.monotonic())
-                if event["type"] == "response.function_call_arguments.delta":
-                    time.sleep(0.105)
-            # Leave the already complete call pending so premature dispatch is observable.
-            time.sleep(0.35)
-            preterminal.append(marker.exists())
-            phase.touch()
-            peer.finish_stream()
+                def stream(peer):
+                    peer.begin_stream()
+                    for event in responses_frames(parts):
+                        if event["type"] == "response.function_call_arguments.done":
+                            # The peer has not sent any completion frame. Only inspect complete Trace records.
+                            for line in self.trace.read_bytes().split(b"\n")[:-1]:
+                                row = json.loads(line)
+                                if row["type"] == "wire_provider_frame":
+                                    live_frames.append(json.loads(row["line"])["type"])
+                        peer.event(event)
+                        send_times.append(time.monotonic())
+                        if event["type"] == "response.function_call_arguments.delta":
+                            time.sleep(0.105)
+                    # Leave the already complete call pending so premature dispatch is observable.
+                    time.sleep(0.35)
+                    preterminal.append(marker.exists())
+                    phase.touch()
+                    peer.finish_stream()
 
-        self.http.replies.append(stream)
-        self.queue_text("openai-responses", "completed paced call")
-        r = self.invoke("-q", "-c", self.wal)
-        events = self.records(self.trace)
-        delivered = marker.read_text() if marker.exists() else None
-        # RFC-ASSERT §8.4-13
-        self.assertEqual((preterminal, [e["tool_call_id"] for e in events if e["type"] == "tool_start"], delivered),
-                         ([False], [CALL_ID], "complete"))
-        # RFC-ASSERT §8.2-07
-        self.assertEqual((r.returncode, r.stdout, len(send_times), send_times[-1] - send_times[0] > 2,
-                          self.http.disconnected, len(self.http.requests)),
-                         (0, b"completed paced call", len(parts) + 2, True, 0, 2), r.stderr)
+                self.http.replies.append(stream)
+                self.queue_text("openai-responses", "completed paced call")
+                r = self.invoke("-q", "-c", self.wal, timeout=15)
+                events = self.records(self.trace)
+                delivered = marker.read_text() if marker.exists() else None
+                # RFC-ASSERT §R6-08
+                self.assertIn("heartbeat", live_frames)
+                # RFC-ASSERT §8.4-13
+                self.assertEqual((preterminal, [e["tool_call_id"] for e in events if e["type"] == "tool_start"], delivered),
+                                 ([False], [CALL_ID], "complete"))
+                # RFC-ASSERT §8.2-07
+                self.assertEqual((r.returncode, r.stdout, len(send_times), send_times[-1] - send_times[0] > 2,
+                                  self.http.disconnected, len(self.http.requests) - before),
+                                 (0, b"completed paced call", len(parts) + 2, True, 0, 2), r.stderr)
 
     # RFC §8.2-08 — 同一真实适配器收到一次可重试的 HTTP 503，Core 再调度一次，随后正常交付。
     # RFC §8.4-14 — 比对 Provider 错误、两次实际 HTTP 请求及 Trace 的 attempt，防止适配器静默重复请求。
@@ -244,29 +260,33 @@ class ReferenceDialects(ReferenceHTTPApp):
     # RFC §5.4-10 — 真实 HTTP 流开始后彻底停止更新，2 秒 Provider 闲置超时返回 124。
     # RFC §8.4-15 — 同一超时只产生一次失败事件，不提交未收到完整终止帧的工具动作。
     def test_responses_idle_stream_times_out_without_dispatching_pending_tool(self):
-        self.configure_adapter("openai-responses", timeout=2, shell=self.shell_command())
-        release = threading.Event()
-        progress = threading.Event()
-        raw = json.dumps({"cmd": "printf should-not-run > ran"})
-        pending = list(responses_frames([raw]))[:-1]
+        for mode in ("oneshot", "coprocess"):
+            with self.subTest(mode=mode):
+                self.configure_adapter("openai-responses", timeout=2, mode=mode, shell=self.shell_command())
+                before = len(self.http.requests)
+                self.wal.unlink(missing_ok=True)
+                release = threading.Event()
+                progress = threading.Event()
+                raw = json.dumps({"cmd": "printf should-not-run > ran"})
+                pending = list(responses_frames([raw]))[:-1]
 
-        def stall(peer):
-            peer.begin_stream()
-            for event in pending:
-                peer.event(event)
-            progress.set()
-            release.wait(timeout=7)
+                def stall(peer):
+                    peer.begin_stream()
+                    for event in pending:
+                        peer.event(event)
+                    progress.set()
+                    release.wait(timeout=7)
 
-        self.http.replies.append(stall)
-        try:
-            result = self.invoke("-q", "-c", self.wal)
-        finally:
-            release.set()
-        events = self.records(self.trace)
-        # RFC-ASSERT §5.4-10
-        self.assertEqual((progress.is_set(), result.returncode, result.stdout, len(self.http.requests)),
-                         (True, 124, b"", 1), result.stderr)
-        failures = [(e.get("code"), e.get("retryable")) for e in events if e["type"] == "provider_error"]
-        # RFC-ASSERT §8.4-15
-        self.assertEqual((failures, any(e["type"] == "tool_start" for e in events), (self.root / "ran").exists()),
-                         ([("timeout", False)], False, False))
+                self.http.replies.append(stall)
+                try:
+                    result = self.invoke("-q", "-c", self.wal)
+                finally:
+                    release.set()
+                events = self.records(self.trace)
+                # RFC-ASSERT §5.4-10
+                self.assertEqual((progress.is_set(), result.returncode, result.stdout, len(self.http.requests) - before),
+                                 (True, 124, b"", 1), result.stderr)
+                failures = [(e.get("code"), e.get("retryable")) for e in events if e["type"] == "provider_error"]
+                # RFC-ASSERT §8.4-15
+                self.assertEqual((failures, any(e["type"] == "tool_start" for e in events), (self.root / "ran").exists()),
+                                 ([("timeout", False)], False, False))

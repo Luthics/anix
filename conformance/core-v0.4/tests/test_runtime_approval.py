@@ -283,6 +283,35 @@ time.sleep(12)
         self.assertEqual((actual["args"], self.observation.exists(), hard.returncode, b"denied" in hard.stderr.lower()),
                          (["prefix value", "-c", allowed], False, 75, True))
 
+    # RFC §6.1-15 — 真实 Core 调用审批包装链；放行时比对下游收到的完整 argv，拒绝时核对模型收到的诊断。
+    # RFC §R4-10 — 仅配置「git status」。ask、deny 对它和带 --short 的变体均放行，对同首词 git log 均拒绝。
+    def test_two_word_allowlist_matches_the_configured_subcommand_in_ask_and_deny(self):
+        decider = self.root / "deny-unlisted"
+        decider.write_text("#!/bin/sh\ncat > decision-input\nprintf 'fixture denied'\nexit 1\n")
+        decider.chmod(0o700)
+        decision = self.root / "decision-input"
+        for mode in ("ask", "deny"):
+            for command in ("git status", "git status --short", "git log"):
+                with self.subTest(mode=mode, command=command):
+                    self.observation.unlink(missing_ok=True)
+                    decision.unlink(missing_ok=True)
+                    gate = ["--mode", mode, "--safe-cmd", "git status"]
+                    if mode == "ask":
+                        gate += ["--decider", str(decider)]
+                    reply = self.through_core(command, *gate)
+                    allowed = command != "git log"
+                    expected_args = ["prefix value", "-c", command]
+                    args = json.loads(self.observation.read_text())["args"] if self.observation.exists() else None
+                    header, body = reply["text"].split("\n", 1)
+                    # RFC-ASSERT §6.1-15
+                    self.assertEqual((args, header, "wrapped peer ran" in body, "denied" in body.lower()),
+                                     (expected_args if allowed else None,
+                                      f'[t{reply["turn_id"]}] exit={0 if allowed else 126}', allowed, not allowed))
+                    consulted = json.loads(decision.read_bytes())["cmd"] if decision.exists() else None
+                    # RFC-ASSERT §R4-10
+                    self.assertEqual((self.observation.exists(), consulted),
+                                     (allowed, command if mode == "ask" and not allowed else None))
+
     # RFC §6.1-01 — 放行后包装链下游收到独立的前置参数、-c、完整 Unicode 命令和原 cwd。
     # RFC §R4-03 — ask 中白名单跳过裁决器，外部裁决器退出 0/1 分别放行和拒绝，退出 2 无终端时返回 75。
     def test_external_decider_routing_and_fallback_without_a_controlling_terminal(self):

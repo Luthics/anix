@@ -94,6 +94,31 @@ raise SystemExit(17)
         self.assertEqual(("\x01" in text, saved.read_bytes() == payload if saved else False),
                          (False, True), f"model received {text.count(chr(1))} C0 control characters")
 
+    # RFC §6.1-16 — Provider 直接发含中文的命令，用 printf | cat 传输原文，核对下一请求的工具内容和退出码。
+    # RFC §R3-14 — 8 KiB 探测边界切进「雪」的 UTF-8 编码时仍是文本；超过默认折叠阈值后日志含原文首尾及中间段。
+    def test_chinese_pipeline_preserves_model_text_and_full_folded_log(self):
+        lines = [f"第{i:02}行 " + "文" * 52 for i in range(48)]
+        prefix = "\n".join(lines) + "\n"
+        # Byte offset 8191 holds the first byte of 雪, leaving its other bytes beyond the probe.
+        large = prefix + "x" * (8191 - len(prefix.encode())) + "雪\n最后一行\n"
+        self.assertEqual(large.encode()[8191:8194], "雪".encode())
+        for payload, code, folded in (("管道中文\n完整输出\n", 0, False), ("末行带中文错误\n", 23, False),
+                                      (large, 0, True)):
+            with self.subTest(size=len(payload.encode()), exit_code=code):
+                command = f"printf '%s' {shlex.quote(payload)} | (cat; exit {code})"
+                _, reply = self.tool(command)
+                header, body = reply["text"].split("\n", 1)
+                # RFC-ASSERT §6.1-16
+                self.assertEqual((reply["tool_call_id"], header), ("msh-check", f'[t{reply["turn_id"]}] exit={code}'))
+                log = self.artifact(body, "log")
+                if folded:
+                    # RFC-ASSERT §R3-14
+                    self.assertEqual((body.splitlines()[0], body.splitlines()[-1], log.read_bytes() if log else None),
+                                     (lines[0], "最后一行", payload.encode()))
+                else:
+                    # RFC-ASSERT §R3-14
+                    self.assertEqual((body, log), (payload, None))
+
     # RFC §6.1-04 — 模型读到清洗后的实际 stdout，以及工具状态锚点。
     # RFC §R3-04 — 去掉 OSC 标题与 ANSI 颜色，CR 进度只保留最后一帧，含 Unicode 的后续行完整。
     def test_ansi_cleanup_keeps_only_the_latest_progress_frame(self):
