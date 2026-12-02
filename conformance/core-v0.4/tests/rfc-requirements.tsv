@@ -335,6 +335,7 @@
 8.1-09	* **第 2..N 行消息**：`system` / `user` / `assistant` / `tool`；`MediaAttachment` 仅传 `{mime, path}` 延迟读盘；发送前强校验三项不变量（头行+非空、工具调用严格闭合、`turn_id` 非降序）。	实际第二份 IR 具有四种角色、正确顺序和闭合工具对，两种模式共享同一规范内容	!test_canonical_ir_header_and_closed_tool_pair_match_in_both_adapter_modes
 8.1-10	工具调用严格闭合	无效工具若以工具反馈继续，下一次发给 Provider 的调用 ID 和反馈必须配对	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
 8.1-11	工具调用严格闭合	两个合法助理回合各自使用相同调用 ID，实际 IR 和 WAL 保留两对独立结果	!test_tool_call_identity_is_scoped_to_each_completed_assistant_turn
+8.1-12	工具调用严格闭合	Responses 自身标记 incomplete 的函数项即使参数合法也不形成执行或 WAL 工具调用	!test_responses_does_not_dispatch_an_incomplete_function_item #125
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
@@ -361,6 +362,9 @@
 8.2-24	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot 的首个终结帧结束该轮，异常的附加工具帧不会进入执行计划	!test_oneshot_never_executes_tool_frames_after_its_first_terminal #123
 8.2-25	保持 `coprocess`（默认）与 `oneshot` 两种模式	oneshot Provider 写出完整工具帧和 done 后非零退出，整个尝试仍失败且不提交	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
 8.2-26	保持 `coprocess`（默认）与 `oneshot` 两种模式	协进程在下次请求前已发送的终结后孤立工具帧不能被当作下一轮结果	!test_coprocess_cannot_assign_frames_written_after_done_to_the_next_request #123
+8.2-27	重试归属契约不变	三种真实适配器在两种模式下收到未结束的 HTTP 响应后，Core 重试原请求且 WAL 只提交成功内容	!test_clean_http_eof_without_a_response_terminal_discards_the_staged_tool_group
+8.2-28	包含式 5 字段 `usage`	HTTP 正文短于 Content-Length 时，已有结束理由仍不能提交失败轮，WAL 保留成功轮的独立用量	!test_short_http_body_retries_despite_a_valid_stop_reason_and_usage_frame
+8.2-29	重试归属契约不变	参考适配器收到不可重试的流内错误，随后附加的成功终结帧不改变本轮结果	!test_nonretryable_upstream_error_ends_the_response_before_trailing_success
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
@@ -394,6 +398,9 @@
 8.4-30	`provider_error`	内置压缩的部分摘要被后续错误丢弃，Trace 有 Provider 失败且没有 compact 提交	!test_terminal_builtin_compactor_failure_leaves_the_previous_section_replayable
 8.4-31	`tool_start`、`tool_end`	暂停终结帧后以 Trace 确认两个工具调用已到；done 释放后执行两次，error 释放后不执行	!test_tool_group_waits_for_its_terminal_frame_in_both_adapter_modes
 8.4-32	`tool_start`	首个终结帧后的未知归属工具不能在 Trace、WAL 或真实 Shell 执行中出现	!test_oneshot_never_executes_tool_frames_after_its_first_terminal #123
+8.4-33	`provider_error`	上游未就绪时断流只把部分文字写进失败 Trace，成功重试才写 llm_response，工具无副作用	!test_clean_http_eof_without_a_response_terminal_discards_the_staged_tool_group
+8.4-34	`llm_response`、`provider_error`	HTTP 截断和成功重试各自成帧，run_end 用量与这两次实际收到的 5 字段计数一致	!test_short_http_body_retries_despite_a_valid_stop_reason_and_usage_frame #126
+8.4-35	`provider_error`	不可重试的上游流错误只触发一次 HTTP 请求和一次失败事件，既不执行工具也不产生成功 Trace	!test_nonretryable_upstream_error_ends_the_response_before_trailing_success
 R1-01	* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。	Cargo 工作区正常与构建依赖证明两个 Core 包不可达参考实现	!test_layer_one_cannot_reach_reference_runtime_crates
 R1-02	* **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：	隔离部署以独立工具链完成实际带工具及压缩的会话	!test_core_only_binary_composes_independent_posix_strategies
 R1-03	* 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；	替换 Shell 通过公开环境变量写出实际交付和压缩控制帧	!test_core_only_binary_composes_independent_posix_strategies
@@ -440,6 +447,7 @@ R6-03	* **Anthropic Messages（`/v1/messages`）**：合并相邻同角色消息
 R6-04	* **OpenAI Responses（`/v1/responses`）**：冻结首条 `system` 映射至 `input[0]` 的 `role: "developer"`（保障 GPT-6.2+ 前缀缓存命中），顶层 `instructions` 保留给 `params.instructions`；默认 `prompt_cache_key = session_id` 与 `session_id` 请求头；自动透传响应/请求头 `x-codex-turn-state` 及加密 `reasoning` 项 via `provider_opaque`。	两条分支各自回放稳定缓存键与最近转轮状态	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage
 R6-05	顶层 `instructions` 保留给	真实 HTTP 请求中单轮 instructions 与冻结 developer 前缀独立	!test_reference_responses_replays_wal_and_scopes_dynamic_instructions
 R6-06	`session_id` 请求头	按照 Runtime 原文检查 HTTP 路由请求头名称和值	!test_responses_turn_state_and_encrypted_items_follow_selected_wal_lineage #84
+R6-07	**OpenAI Responses（`/v1/responses`）**	已完成函数项应正常执行；两个参考协议翻译入口均不能把 incomplete 函数项交给工具	!test_responses_does_not_dispatch_an_incomplete_function_item #125
 R7-01	* 用户随时可用 0 字节文件或 `/dev/null` 软链屏蔽任意脚本，无需重新编译内核。	空掩码、软链掩码及配置重装后保留，实际跳过两个独立钩子	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R7-02	仅在启用工具/Shell 时生效	四个真实发行钩子在无工具时停止注入，两个开关及两种掩码可独立控制	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 R7-03	* **`10-agents-md`**：按广到窄顺序（`~/.config/anix/` → git root 沿途至 `cwd`）收集 `AGENTS.md`、`AGENTS.local.md`、`CLAUDE.md` 与 `CLAUDE.local.md`（路径与同内容自动去重，单文件 16 KiB / 总计 48 KiB 截断上限，遇不可读/非 UTF-8 文件 fail-open 跳过），以 `<project_instructions>` 包裹 `<agents_md>` / `<claude_md>` 块追加到首条 `system`（可设 `ANIX_AGENTS_MD=0` 或 mask 禁用）。	核对四类文件、从全局到工作目录的顺序和非 UTF-8 文件跳过	!test_project_instructions_follow_git_ancestors_and_deduplicate
