@@ -619,6 +619,50 @@ for line in sys.stdin.buffer:
                 self.assertEqual((result.returncode, self.calls.exists(), result.stdout),
                                  (0, True, b"budget accepted") if allowed else (124, False, b""), result.stderr)
 
+    # RFC §5.1-22 — 超限的旧窗口先经外部摘要器重建。硬上限使用新水位，低于上限 1 token 或相等时照常推理，高于 1 token 时阻断普通 Provider。
+    # RFC §5.4-02 — 压缩完成但新窗口仍超限时退出 124，已经提交的系统提示与摘要可由 WAL 读取。
+    def test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch(self):
+        self.mask_contract_hook()
+        summary = "字" * 1100
+        self.use_external_compactor(summary)
+        responses = self.root / "responses.json"
+        responses.write_text(json.dumps([text_frames("old answer", usage={"input_tokens": 2290, "output_tokens": 10})]))
+        self.script(prompt="original system")
+        self.success("-q", "-c", self.wal, "--no-compact", args=("original question",))
+        prefix = self.wal.read_bytes()
+        self.script(prompt="refreshed system")
+        responses.write_text(json.dumps([text_frames("checkpoint accepted")]))
+        options = ("-q", "-c", self.wal, "--compact-threshold", "1")
+        args = ("input that triggered compaction",)
+        self.success(*options, "--max-tokens", "4096", args=args)
+        compact, = [r for r in self.records(self.trace) if r["type"] == "compact"]
+        measured = compact["context"]["tokens"]
+        self.assertLessEqual(1025, measured)
+        self.assertLess(measured + 1, 2300)
+
+        compact_input = self.root / "compact-input"
+        rebuilt = [("system", "refreshed system"), ("user", f"<checkpoint>\n{summary}\n</checkpoint>")]
+        for cap in (measured - 1, measured, measured + 1):
+            with self.subTest(cap=cap):
+                self.wal.write_bytes(prefix)
+                compact_input.unlink()
+                result = self.invoke(*options, "--max-tokens", str(cap), args=args)
+                compaction_input = [r["text"] for r in self.records(compact_input) if r.get("role") == "user"]
+                events = self.records(self.trace)
+                compact, = [r for r in events if r["type"] == "compact"]
+                rows = self.records(self.wal)
+                checkpoint, = [i for i, row in enumerate(rows) if row["type"] == "checkpoint"]
+                new_window = [(r["role"], r["text"]) for r in rows[checkpoint + 1:]]
+                calls = self.records(self.calls) if self.calls.exists() else []
+                sent = [[(r["role"], r["text"]) for r in call["ir"][1:]] for call in calls]
+                # RFC-ASSERT §5.1-22
+                self.assertEqual((compaction_input, compact["context"]["tokens"], self.wal.read_bytes().startswith(prefix)),
+                                 (["original question", args[0]], measured, True))
+                expected = ((124, b"", [], rebuilt) if cap < measured else
+                            (0, b"checkpoint accepted", [rebuilt], rebuilt + [("assistant", "checkpoint accepted")]))
+                # RFC-ASSERT §5.1-22, §5.4-02
+                self.assertEqual((result.returncode, result.stdout, sent, new_window), expected, result.stderr)
+
     # RFC §6.2-07 — 模型调用实际 aclr -s，通过 ANIX_CTL 请求压缩；下一轮先请求 tools=[] 摘要，再恢复带工具推理。
     # RFC §5.1-08 — ACLR 触发的压缩写真实 checkpoint，之后的 Provider 请求看到新摘要。
     # RFC §5.1-15 — aclr -s 由真实 Shell 发送全量压缩帧，内核提交 checkpoint 后才开始下一轮推理。

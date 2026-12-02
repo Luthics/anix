@@ -67,6 +67,9 @@
 3.3-12	| `context` | string | `""`（无状态） | 相对路径按当前工作目录（`cwd`）解析；为空时严格无状态。 |	脚本子目录与 cwd 分离时 WAL 路径的基准	!test_relative_context_and_explicit_stateless_overrides
 3.3-13	| `params` | object | `{}` | 开放键值对透传字典，浅合并后原样透传至 IR `header.params` 交由 Provider 处理。 |	透传未知参数键与各种 JSON 值	!test_params_shallow_merge_with_typed_cli_values
 3.3-14	| `max_tokens` | uint32 | `128000` | 必须 `>= 1024`；上下文硬上限，超出且无法压缩时以退出码 `124` 退出。 |	省略所有来源时的默认水位和真实熔断阈值均为 128000	!test_builtin_context_cap_matches_reported_and_enforced_default #76
+3.3-15	`floor(max_tokens * val)`	在相同实测水位两侧核对比例乘积与向下取整的绝对阈值，允许两种等值比较方式	!test_fractional_compaction_threshold_floors_on_both_sides_of_the_watermark
+3.3-16	达到上限且任务未完成时以退出码 `124` 退出	耗尽 1 或 2 次实际推理时，终答成功，尚需推理则退出 124 且无额外请求	!test_last_permitted_turn_can_complete_but_cannot_open_another_request
+3.3-17	| `compact_threshold` | float \| uint32	每个配置入口均接受 uint32 的最大绝对阈值，拒绝最大值加一且不创建 WAL	!test_absolute_compaction_threshold_requires_uint32_at_all_config_sources #24
 3.4-01	打开/写入 WAL 之前	无效脚本同时阻止 WAL 创建与 Provider 调度	!test_malformed_agent_stops_before_creating_wal_or_dispatching
 3.4-02	4 层显式优先级	根据驱动名称及被选模型验证各层逐级覆盖	!test_provider_and_model_precedence_through_driver
 3.4-03	* **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。	环境或 CLI 中的空 context 均抑制恢复和写入	!test_relative_context_and_explicit_stateless_overrides
@@ -180,6 +183,10 @@
 5.1-16	以活跃窗口最后一条带 `usage` 的存活 `assistant`	重试成功后的存活消息和上下文水位只用成功应答的数据，不混入失败尝试的用量	!test_retry_usage_counts_both_attempts_without_inflating_the_context
 5.1-17	刷新冻结 `system_context`	检查点的新系统前缀和同批摘要一起进入真实 Provider，残缺时只允许拒绝或恢复出一个完整窗口	!test_partial_checkpoint_cannot_dispatch_a_half_rebuilt_context #19
 5.1-18	写入 `checkpoint` 分节并重新执行	重建失败的检查点不能发布，移除失败钩子后续跑仍使用原冻结前缀和已提交助理应答	!test_failed_checkpoint_hook_never_publishes_a_new_context
+5.1-19	`input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)`	缓存及推理子计数不改变计量基准，等长的 ASCII 与 UTF-8 尾部增量各增加 1 token	!test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary
+5.1-20	`T_cur > max_tokens`	从同一计量历史重放水位低于、等于、高于硬上限 1 token 的请求，只有严格超限时不调度	!test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary
+5.1-21	每轮推理前预算检查	普通和超大用量都在需要下一次推理时熔断，已终止的回复则交付	!test_large_provider_usage_blocks_only_the_next_inference
+5.1-22	压缩后或禁用压缩仍 `T_cur > max_tokens`	用真实 checkpoint 重建窗口，只有压缩后仍严格超限才禁止 Provider 推理	!test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks
@@ -241,7 +248,7 @@
 5.3-13	下一轮 Provider 调用前触发全量压缩	重复读取快照后仍可独立触发一次 SIGUSR1 压缩，之后的快照包含摘要及新一轮内容	!test_usr2_snapshots_follow_live_history_across_usr1_compaction
 5.3-14	在 `fd 2` 打印路径	最终 Provider 请求进行中收到 SIGUSR2，Core 正常退出前须发布该请求的快照	!test_usr2_during_final_inference_publishes_a_snapshot_before_exit #103
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
-5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	限时等锁约束及退出 124	!test_wal_lock_conflict_timeout_then_success
+5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁约束与推理预算熔断退出 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout

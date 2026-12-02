@@ -237,6 +237,33 @@ class AgentConfig(OfflineApp):
                 # RFC-ASSERT §3.3-10, §5.1-02
                 self.assertEqual(tools, expected)
 
+    # RFC §3.3-17 — 四种配置入口都应接受 uint32 最大整数，并因达到 max_tokens 禁用自动压缩。再加 1 超出整数类型，必须在创建 WAL 或调度 Provider 前退出 2。
+    def test_absolute_compaction_threshold_requires_uint32_at_all_config_sources(self):
+        self.mask_contract_hook()
+        for source in ("config", "frontmatter", "environment", "command line"):
+            for value in (2**32 - 1, 2**32):
+                with self.subTest(source=source, value=value):
+                    self.configure()
+                    self.wal.unlink(missing_ok=True)
+                    self.env.pop("ANIX_COMPACT_THRESHOLD", None)
+                    fields = {"max_tokens": 1024}
+                    options = []
+                    if source == "config":
+                        actual = self.config.read_text().replace("[defaults]\n", f"[defaults]\ncompact_threshold={value}\n", 1)
+                        self.config.write_text(actual)
+                    elif source == "frontmatter":
+                        fields["compact_threshold"] = value
+                    elif source == "environment":
+                        self.env["ANIX_COMPACT_THRESHOLD"] = str(value)
+                    else:
+                        options.extend(("--compact-threshold", str(value)))
+                    self.script(fields)
+                    result = self.invoke("-q", "-c", self.wal, *options)
+                    request_count = len(self.records(self.calls)) if self.calls.exists() else 0
+                    # RFC-ASSERT §3.3-17
+                    self.assertEqual((result.returncode, request_count, self.wal.exists()),
+                                     (0, 1, True) if value < 2**32 else (2, 0, False), result.stderr)
+
     # RFC §3.3-12 — 脚本位于子目录时，相对 context 在 cwd 下产生可重放的 WAL。
     # RFC §3.4-03 — 环境空串与 CLI 空串分别压过脚本的 context，已有 WAL 字节保持不变。
     # RFC §3.1-12 — --context 路径覆盖脚本路径并持久化，-c 空串不读取既有历史或追加字节。
