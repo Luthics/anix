@@ -739,12 +739,15 @@ for line in sys.stdin:
                           [p.name for p in (inbox / "done").iterdir()], (inbox / "done/100-20-1").read_bytes()),
                          (["100-20-1"], ["100-20-1"], b"queued from tool"))
 
+    # RFC §3.4-32 — 全新队列也核对初始工具收到的绝对路径，排除误投其他目录造成的未就绪现象。
     # RFC §4.3-84 — 初次启动不预建目录。工具直接尝试原子发布；成功的文件必须消费一次，因目录不存在而未发布的文件不能进入 WAL 或 done。
     # RFC §4.3-85 — 初始请求完成并正常空闲退出后，四个私有子目录必须已经就绪。首轮工具启动时是否已就绪仍由 #21 跟踪。
     def test_fresh_maildir_archive_and_history_agree_with_the_first_tools_publication(self):
         inbox = self.root / "inbox"
         self.assertFalse(inbox.exists())
         proc = self.run_initial_msh_publisher()
+        # RFC-ASSERT §3.4-32
+        self.assertEqual((self.root / "peer-inbox").read_text(), str(inbox))
         outcome = (self.root / "publish-result").read_text()
         calls = self.records(self.calls)
         tool, = [row for row in calls[1]["ir"] if row.get("role") == "tool"]
