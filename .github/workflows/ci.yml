@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -46,11 +46,20 @@ jobs:
         run: |
           cargo build --workspace
           cargo xtest
-      - name: Smoke test binaries
+      - name: Smoke test binaries (Unix)
+        if: runner.os != 'Windows'
         run: |
           ./target/debug/anix --version
           ./target/debug/anix-provider --version
           test "$(./target/debug/msh -c 'echo ok')" = "ok"
+      - name: Smoke test binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\debug\anix.exe --version
+          .\target\debug\anix-provider.exe --version
+          $out = (& .\target\debug\msh.exe -c "Write-Output ok").Trim()
+          if ($out -ne "ok") { throw "unexpected msh output: $out" }
 
   linux-musl-static:
     name: Static Linux musl (x86_64)

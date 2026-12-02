@@ -183,7 +183,6 @@ fn resolve_jobs_dir() -> PathBuf {
     anix_os::default_runtime_dir().join("jobs")
 }
 
-#[cfg(unix)]
 pub(crate) fn ensure_jobs_dir(dir: &Path) -> io::Result<()> {
     anix_os::ensure_dir_mode(dir, 0o700)
 }

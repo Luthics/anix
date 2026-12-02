@@ -314,6 +314,9 @@ fn discover_for_provider(
     if !api_key.trim().is_empty() {
         cmd.env("ANIX_PROVIDER_API_KEY", &api_key);
     }
+    if let Some(dialect) = prov.bin.strip_prefix("anix-provider-") {
+        cmd.env("ANIX_PROVIDER_DIALECT", dialect);
+    }
 
     let out = match cmd.output() {
         Ok(o) => o,

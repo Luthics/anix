@@ -55,8 +55,7 @@ impl Tracer {
         let ppid = anix_os::current_ppid();
         let env_level = parse_trace_level_env();
 
-        #[cfg(windows)]
-        let trace_file = trace_file.or_else(platform::windows::open_configured_trace_pipe);
+        let trace_file = trace_file.or_else(platform::open_env_trace_sink);
 
         if let Some(file) = trace_file {
             let level = env_level.unwrap_or(TraceLevel::Deltas);

@@ -1,4 +1,4 @@
-﻿//! End-to-end integration tests for `anix-provider` across all built-in dialects
+//! End-to-end integration tests for `anix-provider` across all built-in dialects
 //! (`openai-responses`, `openai-compat`, `anthropic`), verifying BusyBox `argv[0]`
 //! symlink dispatch against a local loopback mock HTTP server (zero external network calls).
 

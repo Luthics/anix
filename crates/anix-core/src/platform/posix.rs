@@ -572,6 +572,11 @@ pub fn claim_trace_fd(fd: i32) -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Optional platform environment-configured trace sink (used by Windows `ANIX_TRACE_PIPE`; unused on Unix).
+pub fn open_env_trace_sink() -> Option<File> {
+    None
+}
+
 /// Connected local journal socket stream (Unix domain socket on POSIX).
 #[derive(Debug)]
 pub struct JournalStream(UnixStream);

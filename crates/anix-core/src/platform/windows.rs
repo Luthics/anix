@@ -27,7 +27,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FindFirstChangeNotificationW, FindNextChangeNotification, PIPE_ACCESS_INBOUND, ReadFile,
 };
 use windows_sys::Win32::System::Console::{
-    CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -300,7 +300,8 @@ struct SideChannelGuard {
     stop_flag: Arc<AtomicBool>,
     pipe_names: Vec<String>,
     temp_files: Vec<std::path::PathBuf>,
-    threads: Vec<JoinHandle<()>>,
+    temp_threads: Vec<JoinHandle<()>>,
+    pipe_done: Vec<mpsc::Receiver<()>>,
 }
 
 impl Drop for SideChannelGuard {
@@ -309,8 +310,18 @@ impl Drop for SideChannelGuard {
         for name in &self.pipe_names {
             wake_named_pipe_server(name);
         }
-        for th in self.threads.drain(..) {
+        // Temp-file relays exit within <=25ms once `stop_flag` is set; join to guarantee full drain.
+        for th in self.temp_threads.drain(..) {
             let _ = th.join();
+        }
+        // Named Pipe relays exit immediately when no client holds an open handle; bound wait so a
+        // detached grandchild keeping `$env:ANIX_CTL` open cannot hang the parent forever.
+        let pipe_deadline = Instant::now() + Duration::from_millis(300);
+        for rx in self.pipe_done.drain(..) {
+            let rem = pipe_deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                let _ = rx.recv_timeout(rem);
+            }
         }
         for path in self.temp_files.drain(..) {
             let _ = std::fs::remove_file(path);
@@ -351,34 +362,34 @@ fn spawn_temp_file_relay(
     let stop = Arc::clone(stop_flag);
     let path_clone = path.clone();
     let th = thread::spawn(move || {
+        use std::io::{Seek, SeekFrom};
+
         let mut offset = 0u64;
         let mut buf = [0u8; 8192];
-        loop {
+        let mut drain_once = |offset: &mut u64| {
             if let Ok(mut f) = OpenOptions::new().read(true).open(&path_clone) {
-                use std::io::{Seek, SeekFrom};
-                if f.seek(SeekFrom::Start(offset)).is_ok() {
+                // Reset offset if a command truncated the file (e.g. repeated `Set-Content` / `>`).
+                if let Ok(meta) = f.metadata()
+                    && meta.len() < *offset
+                {
+                    *offset = 0;
+                }
+                if f.seek(SeekFrom::Start(*offset)).is_ok() {
                     while let Ok(n) = f.read(&mut buf) {
                         if n == 0 {
                             break;
                         }
-                        offset = offset.saturating_add(n as u64);
+                        *offset = offset.saturating_add(n as u64);
                         let _ = w_file.write_all(&buf[..n]);
                     }
                 }
             }
+        };
+        loop {
+            drain_once(&mut offset);
             if stop.load(Ordering::Acquire) {
                 // Final drain after child exit.
-                if let Ok(mut f) = OpenOptions::new().read(true).open(&path_clone) {
-                    use std::io::{Seek, SeekFrom};
-                    if f.seek(SeekFrom::Start(offset)).is_ok() {
-                        while let Ok(n) = f.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            let _ = w_file.write_all(&buf[..n]);
-                        }
-                    }
-                }
+                drain_once(&mut offset);
                 break;
             }
             thread::sleep(Duration::from_millis(25));
@@ -407,8 +418,12 @@ fn create_inbound_pipe_instance(wide_name: &[u16]) -> HANDLE {
 fn spawn_pipe_relay(
     label: &str,
     stop_flag: &Arc<AtomicBool>,
-) -> io::Result<(String, Box<dyn Read + Send>, JoinHandle<()>)> {
-    let pipe_name = format!(r"\\.\pipe\anix-{label}-{}-{}", std::process::id(), Uuid::new_v4().simple());
+) -> io::Result<(String, Box<dyn Read + Send>, mpsc::Receiver<()>)> {
+    let pipe_name = format!(
+        r"\\.\pipe\anix-{label}-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
     let wide = to_wide_null(OsStr::new(&pipe_name));
     let first_pipe = create_inbound_pipe_instance(&wide);
     if first_pipe == INVALID_HANDLE_VALUE || first_pipe.is_null() {
@@ -425,15 +440,22 @@ fn spawn_pipe_relay(
             return Err(err);
         }
     };
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let stop = Arc::clone(stop_flag);
     let name_clone = pipe_name.clone();
-    let th = thread::spawn(move || {
-        serve_inbound_named_pipe_with_first(Some(first_raw as HANDLE), &name_clone, &stop, |bytes| {
-            let _ = w_file.write_all(bytes);
-        });
+    thread::spawn(move || {
+        serve_inbound_named_pipe_with_first(
+            Some(first_raw as HANDLE),
+            &name_clone,
+            &stop,
+            |bytes| {
+                let _ = w_file.write_all(bytes);
+            },
+        );
         drop(w_file);
+        let _ = done_tx.send(());
     });
-    Ok((pipe_name, Box::new(r_file), th))
+    Ok((pipe_name, Box::new(r_file), done_rx))
 }
 
 pub fn create_shell_side_channels(
@@ -442,12 +464,13 @@ pub fn create_shell_side_channels(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut pipe_names = Vec::new();
     let mut temp_files = Vec::new();
-    let mut threads = Vec::new();
+    let mut temp_threads = Vec::new();
+    let mut pipe_done = Vec::new();
 
     let (out_path, out_reader) = if mount_anix_out {
         let (path, reader, th) = spawn_temp_file_relay("out", &stop_flag)?;
         temp_files.push(path.clone());
-        threads.push(th);
+        temp_threads.push(th);
         (Some(path), Some(reader))
     } else {
         (None, None)
@@ -455,11 +478,11 @@ pub fn create_shell_side_channels(
 
     let (err_path, err_reader, err_th) = spawn_temp_file_relay("err", &stop_flag)?;
     temp_files.push(err_path.clone());
-    threads.push(err_th);
+    temp_threads.push(err_th);
 
-    let (ctl_name, ctl_reader, ctl_th) = spawn_pipe_relay("ctl", &stop_flag)?;
+    let (ctl_name, ctl_reader, ctl_done) = spawn_pipe_relay("ctl", &stop_flag)?;
     pipe_names.push(ctl_name.clone());
-    threads.push(ctl_th);
+    pipe_done.push(ctl_done);
 
     let channels = ShellSideChannels {
         out_path,
@@ -469,7 +492,8 @@ pub fn create_shell_side_channels(
             stop_flag,
             pipe_names,
             temp_files,
-            threads,
+            temp_threads,
+            pipe_done,
         },
     };
     let readers = SideChannelReaders {
@@ -510,22 +534,30 @@ static CTRL_INSTALLED: AtomicBool = AtomicBool::new(false);
 struct CtrlHandlerSlots {
     sigint: Option<Arc<AtomicBool>>,
     sigterm: Option<Arc<AtomicBool>>,
+    active_job: Option<Arc<WinJob>>,
 }
 
 static CTRL_SLOTS: Mutex<CtrlHandlerSlots> = Mutex::new(CtrlHandlerSlots {
     sigint: None,
     sigterm: None,
+    active_job: None,
 });
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT => {
             if CTRL_SIGINT_FLAG.swap(true, Ordering::SeqCst) {
+                let code = CTRL_EXIT_CODE.load(Ordering::SeqCst);
+                if let Ok(guard) = CTRL_SLOTS.try_lock()
+                    && let Some(ref job) = guard.active_job
+                {
+                    job.terminate(code);
+                }
                 let pid = CTRL_ACTIVE_PID.load(Ordering::SeqCst);
                 if pid > 0 {
                     terminate_pid(pid);
                 }
-                std::process::exit(CTRL_EXIT_CODE.load(Ordering::SeqCst) as i32);
+                std::process::exit(code as i32);
             }
             if let Ok(guard) = CTRL_SLOTS.try_lock()
                 && let Some(ref flag) = guard.sigint
@@ -574,6 +606,7 @@ impl Drop for SignalBackend {
         if let Ok(mut guard) = CTRL_SLOTS.lock() {
             guard.sigint = None;
             guard.sigterm = None;
+            guard.active_job = None;
         }
     }
 }
@@ -593,6 +626,7 @@ impl SignalBackend {
         if let Ok(mut guard) = CTRL_SLOTS.lock() {
             guard.sigint = Some(sigint);
             guard.sigterm = Some(sigterm);
+            guard.active_job = None;
         }
         if !CTRL_INSTALLED.swap(true, Ordering::SeqCst) {
             // SAFETY: Registering static `extern "system"` console control handler.
@@ -611,12 +645,14 @@ impl SignalBackend {
     }
 
     pub fn drain_wakeup(&self) {
-        CTRL_SIGINT_FLAG.store(false, Ordering::SeqCst);
         self.event.reset();
     }
 
     pub fn set_active_child(&self, group: ProcessGroupId) {
         CTRL_ACTIVE_PID.store(group.pid, Ordering::SeqCst);
+        if let Ok(mut guard) = CTRL_SLOTS.lock() {
+            guard.active_job = group.job.clone();
+        }
         if let Ok(mut guard) = self.active_child.lock() {
             *guard = Some(group);
         }
@@ -624,6 +660,9 @@ impl SignalBackend {
 
     pub fn clear_active_child(&self) {
         CTRL_ACTIVE_PID.store(0, Ordering::SeqCst);
+        if let Ok(mut guard) = CTRL_SLOTS.lock() {
+            guard.active_job = None;
+        }
         if let Ok(mut guard) = self.active_child.lock() {
             *guard = None;
         }
@@ -631,6 +670,9 @@ impl SignalBackend {
 
     pub fn terminate_active_child(&self, _grace: Duration) {
         CTRL_ACTIVE_PID.store(0, Ordering::SeqCst);
+        if let Ok(mut guard) = CTRL_SLOTS.lock() {
+            guard.active_job = None;
+        }
         let group = self.active_child.lock().ok().and_then(|mut g| g.take());
         if let Some(g) = group {
             if let Some(ref j) = g.job {
@@ -860,7 +902,7 @@ pub fn claim_trace_fd(fd: i32) -> Result<File, String> {
 }
 
 /// Optional configured trace Named Pipe (`ANIX_TRACE_PIPE=\\.\pipe\...`) on Windows.
-pub fn open_configured_trace_pipe() -> Option<File> {
+pub fn open_env_trace_sink() -> Option<File> {
     let raw = std::env::var("ANIX_TRACE_PIPE").ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1001,6 +1043,7 @@ impl DirWatcher {
     pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let timeout_ms = match timeout {
             None => INFINITE,
+            Some(d) if d.is_zero() => 0,
             Some(d) => d.as_millis().max(1).min((INFINITE - 1) as u128) as u32,
         };
         let rc = if let Some(sig_h) = self.sig_wakeup.filter(|w| w.0 != 0) {
@@ -1018,9 +1061,7 @@ impl DirWatcher {
                 let _ = FindNextChangeNotification(self.change_handle as HANDLE);
             }
             Ok(true)
-        } else if rc == WAIT_OBJECT_0 + 1 {
-            Ok(true)
-        } else if rc == WAIT_TIMEOUT {
+        } else if rc == WAIT_OBJECT_0 + 1 || rc == WAIT_TIMEOUT {
             Ok(false)
         } else {
             Err(io::Error::last_os_error())
@@ -1080,15 +1121,7 @@ pub fn terminate_child(child: &mut Child, job: Option<&WinJob>) -> io::Result<Ex
     child.wait()
 }
 
-/// Inbound byte-stream Named Pipe server used on Windows for `$ANIX_OUT` / `$ANIX_ERR` / `$ANIX_CTL`.
-pub fn serve_inbound_named_pipe(
-    pipe_name: &str,
-    stop_flag: &AtomicBool,
-    on_bytes: impl FnMut(&[u8]),
-) {
-    serve_inbound_named_pipe_with_first(None, pipe_name, stop_flag, on_bytes);
-}
-
+/// Inbound byte-stream Named Pipe server used on Windows for `$ANIX_CTL`.
 fn serve_inbound_named_pipe_with_first(
     mut first_pipe: Option<HANDLE>,
     pipe_name: &str,

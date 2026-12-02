@@ -156,13 +156,13 @@ fn apply_builtin_posix_runtime(
 
     #[cfg(not(windows))]
     {
-    let inbox_line = if has_inbox && shell_enabled {
-        "\n- You are running in persistent `--inbox` mode: `$ANIX_INBOX` points to your Maildir inbox; background jobs or sub-agents can send updates back via `anix send \"$ANIX_INBOX\"`."
-    } else {
-        ""
-    };
+        let inbox_line = if has_inbox && shell_enabled {
+            "\n- You are running in persistent `--inbox` mode: `$ANIX_INBOX` points to your Maildir inbox; background jobs or sub-agents can send updates back via `anix send \"$ANIX_INBOX\"`."
+        } else {
+            ""
+        };
 
-    let contract = match (output_mode, shell_enabled, stderr_mode) {
+        let contract = match (output_mode, shell_enabled, stderr_mode) {
         (OutputMode::Reply, false, _) => "\
 <posix_runtime>
 You are running inside the Anix POSIX runtime (`output=reply`, `shell=none`, pure-text mode).
@@ -236,7 +236,7 @@ You are running inside the Anix POSIX runtime (`output=none`, `stderr=explicit`,
         ),
     };
 
-    prepend_to_first_system(stream, &contract);
+        prepend_to_first_system(stream, &contract);
     }
 }
 
@@ -270,7 +270,7 @@ You are running inside the Anix Windows runtime (`output=reply`, `stderr=auto`, 
 - Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
 - Your FINAL text reply (after all `{tool_name}` tool calls finish) is delivered directly to `stdout`. Intermediate commentary during tool-calling turns goes to `stderr`.
 - `$env:ANIX_OUT` is NOT mounted in `output=reply` mode.
-- You may write progress notes or warnings to `$env:ANIX_ERR` (write-only Named Pipe).
+- You may write progress notes or warnings to `$env:ANIX_ERR` (write-only channel; use `Add-Content` or `Set-Content`).
 - `$env:ANIX_CTL` is a write-only Named Pipe for runtime control frames via `aview`/`aclr`/`aplan`/`asub`.{inbox_line}
 </windows_runtime>"
         ),
@@ -290,7 +290,7 @@ You are running inside the Anix Windows runtime (`output=reply`, `stderr=explici
 You are running inside the Anix Windows runtime (`output=explicit`, `stderr=auto`, tool=`{tool_name}`, PowerShell 7 / `pwsh`).
 - Commands passed to `{tool_name}` execute in PowerShell (`pwsh`/`powershell`, UTF-8 no-BOM).
 - Normal text replies stream to `stderr`. Final deliverable MUST be written to `$env:ANIX_OUT`.
-- `$env:ANIX_OUT`, `$env:ANIX_ERR`, and `$env:ANIX_CTL` are write-only Named Pipes: write to them, NEVER read them.{inbox_line}
+- `$env:ANIX_OUT` and `$env:ANIX_ERR` are write-only output channels (use `Add-Content` or `Set-Content`), and `$env:ANIX_CTL` is a write-only Named Pipe: write to them, NEVER read them.{inbox_line}
 </windows_runtime>"
         ),
         (OutputMode::Explicit, _, StderrMode::Explicit) => format!(

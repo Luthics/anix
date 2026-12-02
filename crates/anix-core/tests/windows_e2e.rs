@@ -1,4 +1,4 @@
-﻿#![cfg(windows)]
+#![cfg(windows)]
 //! Native Windows end-to-end integration tests for Anix:
 //! - `anix --doctor` (Named Pipe side-channel + LockFileEx sentinel lock)
 //! - `msh` PowerShell 7 (`pwsh`) execution, UTF-8/CJK output, exit codes, Job Object timeout kill,

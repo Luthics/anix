@@ -21,7 +21,7 @@ mod linux;
 mod macos;
 
 #[cfg(windows)]
-pub mod windows;
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{DirWatcher, PreparedSandbox};
@@ -34,15 +34,16 @@ pub use windows::{
     DirWatcher, InterruptibleLineReader, IsolatedChild, JournalStream, PreparedSandbox,
     ProcessGroupId, ShellSideChannels, SignalBackend, WakeupHandle, claim_trace_fd,
     connect_journal_stream, create_shell_side_channels, drain_inherited_extra_fds,
-    probe_side_channel_relay, read_stdin_interruptible, sleep_or_signal, spawn_isolated_child,
+    open_env_trace_sink, probe_side_channel_relay, read_stdin_interruptible, sleep_or_signal,
+    spawn_isolated_child,
 };
 
 #[cfg(unix)]
 pub use posix::{
     InterruptibleLineReader, IsolatedChild, JournalStream, ProcessGroupId, ShellSideChannels,
     SignalBackend, WakeupHandle, claim_trace_fd, connect_journal_stream,
-    create_shell_side_channels, drain_inherited_extra_fds, probe_side_channel_relay,
-    read_stdin_interruptible, sleep_or_signal, spawn_isolated_child,
+    create_shell_side_channels, drain_inherited_extra_fds, open_env_trace_sink,
+    probe_side_channel_relay, read_stdin_interruptible, sleep_or_signal, spawn_isolated_child,
 };
 
 /// Landlock sandbox enforcement policy (Section 10.2).

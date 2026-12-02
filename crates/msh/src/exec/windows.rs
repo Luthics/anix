@@ -1,4 +1,4 @@
-﻿//! Native Windows execution backend for `msh` using PowerShell 7 (`pwsh.exe`,
+//! Native Windows execution backend for `msh` using PowerShell 7 (`pwsh.exe`,
 //! falling back to `powershell.exe`), a Rust watchdog process for background reaping,
 //! Win32 Job Objects for process-tree termination, and `WaitForMultipleObjects` +
 //! `SetConsoleCtrlHandler` for zero-polling event-driven waits.
@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
-    CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, GetStdHandle, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::JobObjects::{
@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{
     ANTI_HANG_ENV, ExecError, ExecOptions, ExecOutcome, PREVIEW_READ_TAIL_BYTES,
-    deliver_reap_notify_once, emit_hold_ctl, read_file_tail,
+    deliver_reap_notify_once, emit_hold_ctl, ensure_jobs_dir, read_file_tail,
 };
 
 static SIG_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
@@ -170,7 +170,7 @@ pub fn resolve_powershell_bin() -> PathBuf {
 /// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (immune to quoting bugs).
 fn encode_ps_command(user_command: &str) -> String {
     let wrapped = format!(
-        "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n\
+        "try {{ [Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) }} catch {{}}\n\
          $OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n\
          $ErrorActionPreference='Continue'\n\
          $global:LASTEXITCODE=0\n\
@@ -251,7 +251,10 @@ pub fn run_win_watch_job(
     let log_file = match OpenOptions::new().create(true).append(true).open(log_path) {
         Ok(f) => f,
         Err(err) => {
-            eprintln!("msh watchdog: failed opening log `{}`: {err}", log_path.display());
+            eprintln!(
+                "msh watchdog: failed opening log `{}`: {err}",
+                log_path.display()
+            );
             return 1;
         }
     };
@@ -344,7 +347,7 @@ pub fn run_command_with_options(
     opts: &ExecOptions,
 ) -> Result<ExecOutcome, ExecError> {
     let sig = WinSignalWakeup::install().map_err(ExecError::Setup)?;
-    fs::create_dir_all(&opts.jobs_dir).map_err(ExecError::Setup)?;
+    ensure_jobs_dir(&opts.jobs_dir).map_err(ExecError::Setup)?;
 
     let job_id = format!("j_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let log_path = opts.jobs_dir.join(format!("{job_id}.log"));
@@ -445,7 +448,8 @@ pub fn run_command_with_options(
                 let _ = SetEvent(cancel_ev);
             }
             let wait_h = child.as_raw_handle() as HANDLE;
-            let _ = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(wait_h, 500) };
+            let _ =
+                unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(wait_h, 500) };
         }
         if let Some(ref j) = job {
             j.terminate(code);
@@ -477,7 +481,10 @@ pub fn run_command_with_options(
             }
             timed_out = true;
             if opts.kill_on_timeout {
-                break Some(hard_kill(&mut child, ExitCode::TimeoutOrBudget.as_i32() as u32)?);
+                break Some(hard_kill(
+                    &mut child,
+                    ExitCode::TimeoutOrBudget.as_i32() as u32,
+                )?);
             } else {
                 break None;
             }

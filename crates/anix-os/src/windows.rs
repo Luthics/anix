@@ -176,11 +176,14 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn resolve_exe_candidate(candidate: &Path) -> Option<PathBuf> {
-    if candidate.extension().is_some() {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+    if candidate.extension().is_some() && is_executable_file(candidate) {
+        return Some(candidate.to_path_buf());
     }
     for ext in ["exe", "cmd", "bat", "com"] {
-        let with_ext = candidate.with_extension(ext);
+        let mut os = candidate.as_os_str().to_os_string();
+        os.push(".");
+        os.push(ext);
+        let with_ext = PathBuf::from(os);
         if with_ext.is_file() {
             return Some(with_ext);
         }
@@ -262,10 +265,7 @@ pub fn exec_or_run(program: &Path, args: &[String], tool_label: &str) -> StdExit
     match Command::new(program).args(args).status() {
         Ok(st) => StdExitCode::from(st.code().unwrap_or(1) as u8),
         Err(err) => {
-            eprintln!(
-                "{tool_label}: failed to run `{}`: {err}",
-                program.display()
-            );
+            eprintln!("{tool_label}: failed to run `{}`: {err}", program.display());
             StdExitCode::from(1)
         }
     }
