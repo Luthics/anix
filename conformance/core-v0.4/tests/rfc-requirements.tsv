@@ -35,7 +35,7 @@
 3.1-06	anix --doctor	用公开自检入口进入配置、系统环境及默认 Provider 检查	!test_doctor_checks_valid_configuration_pipe_and_local_locking !test_doctor_detects_bad_shell_insecure_driver_and_unusable_runtime_path !test_doctor_reports_when_configured_loopback_provider_is_unreachable !test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid
 3.1-07	`--sandbox[=best-effort|strict]`	未知模式与非法配置类型均在进入运行时之前拒绝	!test_sandbox_rejects_invalid_cli_and_config_before_starting
 3.1-08	* `--sandbox[=best-effort|strict]`：启用 Linux Landlock 沙箱。	顺序运行三种公开写法，核对与平台能力相符的启动、关闭及退出状态	!test_sandbox_modes_follow_the_reported_platform_capability #90
-3.1-12	* `-c, --context <FILE>`：指定持久化 Tree WAL JSONL 文件路径；传空串 `""` 强制无状态纯内存运行。	实际 CLI context 路径持久化，显式空串覆盖路径并保留既有 WAL	!test_relative_context_and_explicit_stateless_overrides
+3.1-12	* `-c, --context <FILE>`：指定持久化 Tree WAL JSONL 文件路径；传空串 `""` 强制无状态纯内存运行。	实际 CLI context 路径持久化，显式空串覆盖路径并保留既有 WAL	!test_relative_context_and_explicit_stateless_overrides !test_cur_recovery_uses_only_the_active_wal_even_with_an_archived_copy
 3.1-13	* `--leaf <ID>`：仅配合 `-c <FILE>` 使用；从指定历史 WAL 节点 `id`（`uint64 >= 1`）原地分叉续跑，缺省沿用文件末尾有效叶节点。	CLI 选叶与默认续写的有效历史均由独立树模型给出	!test_generated_fork_histories_match_independent_parent_path_model
 3.1-14	* `--provider <NAME>` / `--model <ID>` / `--shell <CMD|none>`（支持带参包装链，如 `"anix-approve -- msh"`；`none` 禁用工具进入纯文本模式）。	CLI 覆盖驱动与模型选择，并分别声明 Shell 包装链和纯文本能力	!test_provider_and_model_precedence_through_driver !test_shell_capability_changes_canonical_header
 3.1-15	* `-o, --output <reply|explicit|none>`：声明 `fd 1`（`stdout`）唯一静态输出契约（默认 `reply`，见 §4.1）。	从真实 Provider 和同步答复观察三种 stdout 契约及默认 reply	!test_wait_replies_contain_only_the_current_cycle_fd_one_delivery !test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
@@ -192,6 +192,7 @@
 4.3-70	整个文件内容直接视作纯文本正文	cur 和 new 两条路径交叉核对空白首行、缺冒号和带空格前缀，核验实际 IR 与 WAL 中的 LF、CRLF 和缩进	!test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths
 4.3-71	省略时回退文件名	两个批次的纯文本和省略 ID 的合法信封均采用文件名，正文里的 ID 头形文本保持不变	!test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths
 4.3-72	执行推理并提交 WAL `fsync` → 移入 `done/`	实际恢复与新信处理后从 done 逐封核对原始文件字节	!test_plain_and_framed_mail_preserve_bodies_in_both_queue_paths
+4.3-73	否则将其作为待处理消息进入首轮恢复批次	同一 cur 内容与 done 副本分别在无状态和持久化 WAL 恢复：前者合批重放，后者仅处理未提交 ID	!test_cur_recovery_uses_only_the_active_wal_even_with_an_archived_copy #2
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 4.4-02	按 `(output, shell, stderr, tool_name)`	十种有效组合分别核对首次系统契约、公开工具以及实际输出	!test_posix_runtime_contract_matches_the_active_shell_and_output_modes #64
 4.4-03	如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址	实际回投前后复用同一个系统契约，且与 WAL 的冻结系统节点一致	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli
@@ -466,6 +467,7 @@ R3-09	2. **按需超时与后台 Reaper（接入 v0.4.0 `hold` + `ANIX_INBOX`）
 R3-10	* 默认 `kill_on_timeout=false` 转后台时：	省略终止开关并指定立即后台时，命令在显式放行后完成且生成退出文件	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe #59
 R3-11	* 向 `$ANIX_CTL` 写入标准租约帧 `{"op":"hold","id":"<job_id>","deadline_sec":...,"label":"<cmd>"}`；	读取标准 hold 帧原文，匹配期限、完整标签及后台任务 ID	!test_default_background_mode_writes_one_hold_frame_to_the_control_pipe
 R3-12	`msh` 面向非人类模型优化，作为默认 `shell = "msh"`（或组合 `shell = "anix-approve -- msh"`）：	缺省选择 msh，实际 Trace 与首次模型调用的工具声明一致	!test_unconfigured_shell_output_and_stderr_defaults_reach_the_provider
+R3-13	剥离转义序列并将进度条 `\r` 折叠为末帧	后台任务日志保留原始 OSC 与 CR，完成信、Provider 输入、WAL 及重启回放保留最终可见行	!test_msh_background_reaper_finishes_long_command_and_wakes_parent_once #60
 R4-01	`auto` 直接 `exec` 转发	安装态包装器允许真实 msh 执行并向模型交付输出	!test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 R4-02	deny` 仅放行白名单	deny 匹配时正常执行，拒绝不执行，开启硬拒绝后包装器返回 75	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-03	* **决策顺序**：`auto` 直接 `exec` 转发；`deny` 仅放行白名单（被拒时输出拒绝信息并按 `--fail-on-deny` 退出 `75`）；`ask` 先查白名单与可选 `--decider`（退出 `0`=放行、`1`=拒绝、`2`=回退人工），最后以 `O_RDWR` 打开 `/dev/tty` 提供 `[y/n/e]` 交互（无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`）。	白名单短路裁决器，裁决器退出 0/1/2 的非终端行为	!test_external_decider_routing_and_fallback_without_a_controlling_terminal

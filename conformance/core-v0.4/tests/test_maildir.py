@@ -123,12 +123,12 @@ class Maildir(unittest.TestCase):
         (self.root / "case.agent").write_text("---\nname: mail-peer\n---\nTest fixture.")
         make_maildir(self.inbox)
 
-    def receiver_args(self, *options, initial=()):
-        return ("-q", "-c", self.wal, "--inbox", self.inbox, "--idle-timeout", "1",
+    def receiver_args(self, *options, initial=(), context=None):
+        return ("-q", "-c", self.wal if context is None else context, "--inbox", self.inbox, "--idle-timeout", "1",
                 "--inbox-debounce-ms", "0", *options, "case.agent", "--", *initial)
 
-    def receive(self, *options, initial=()):
-        result = self.command(*self.receiver_args(*options, initial=initial))
+    def receive(self, *options, initial=(), context=None):
+        result = self.command(*self.receiver_args(*options, initial=initial, context=context))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -713,6 +713,42 @@ class Maildir(unittest.TestCase):
         self.assertEqual((len(calls) - len(branch_calls), user.index("earlier-fresh") < user.index("later-fresh"),
                           entries(self.inbox / "cur"), entries(self.inbox / "done")),
                          (1, True, [], ["A-duplicate", "B-fresh", "c-fresh", "other-branch", "sibling"]))
+
+    # RFC §3.1-12 — 用 -c "" 恢复时，旧 WAL 即使存在也不参与推理，整个文件的字节保持原样。
+    # RFC §4.3-73 — 让同一对消息分别在无状态和持久模式恢复。done 里已有副本，只有活动 WAL 中的已提交 ID 可跳过。
+    def test_cur_recovery_uses_only_the_active_wal_even_with_an_archived_copy(self):
+        self.configure_receiver()
+        publish(self.inbox, "seed", {"Anix-Message-Id": "old-id"}, b"previously committed")
+        self.receive()
+        original = (self.inbox / "done" / "seed").read_bytes()
+        before = self.wal.read_bytes()
+        self.assertEqual([r["message_ids"] for r in records(self.wal) if r.get("message_ids")], [["old-id"]])
+
+        for suffix, context in (("memory", ""), ("persistent", self.wal)):
+            with self.subTest(mode=suffix):
+                copy = "A-" + suffix
+                fresh = "z-" + suffix
+                (self.inbox / "cur" / copy).write_bytes(original)
+                stage_recovery(self.inbox, fresh, "new-id", b"uncommitted work")
+                fresh_bytes = (self.inbox / "cur" / fresh).read_bytes()
+                call_count = len(records(self.calls))
+                self.assertEqual(self.receive(context=context), ANSWER.encode())
+                call, = records(self.calls)[call_count:]
+                users = [r["text"] for r in call["request"] if r.get("role") == "user"]
+                # RFC-ASSERT §4.3-73
+                self.assertEqual((entries(self.inbox / "cur"), (self.inbox / "done" / copy).read_bytes(),
+                                  (self.inbox / "done" / fresh).read_bytes()), ([], original, fresh_bytes))
+                if context == "":
+                    batch, = users
+                    bodies = [line for line in batch.splitlines() if line in ("previously committed", "uncommitted work")]
+                    # RFC-ASSERT §3.1-12, §4.3-73
+                    self.assertEqual((self.wal.read_bytes() == before, bodies),
+                                     (True, ["previously committed", "uncommitted work"]))
+                else:
+                    committed = [r["message_ids"] for r in records(self.wal) if r.get("message_ids")]
+                    # RFC-ASSERT §4.3-73
+                    self.assertEqual(([text.count("previously committed") for text in users],
+                                      users[-1].count("uncommitted work"), committed), ([1, 0], 1, [["old-id"], ["new-id"]]))
 
     # RFC §4.3-38 — 跨 WAL 分叉只继承被选父叶上的已提交 ID。父文件兄弟分支的 ID 不应使新工作被跳过。
     # RFC §5.2-31 — 持续写子 WAL 时，真实父 WAL 的字节及固定叶引用保持不变。

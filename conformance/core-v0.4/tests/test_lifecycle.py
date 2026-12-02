@@ -773,21 +773,25 @@ for line in sys.stdin:
     # RFC §4.3-27 — 完成信按 Anix-In-Reply-To 精确关联并只触发一次后续推理。
     # RFC §R3-07 — 实际 msh 以 timeout_sec=0 交接后台，验证长命令尾部真正执行、真实退出文件及完整日志。
     # RFC §R3-09 — 实际后台 reaper 通过同一 Maildir 完成请求，回信关联已登记的租约并让父 Agent 续跑。
+    # RFC §R3-13 — 原始日志逐字保留 OSC 标题与覆盖式 CR，完成信、当前推理、已提交 WAL 和重启后的历史只包含最终可见行。
     def test_msh_background_reaper_finishes_long_command_and_wakes_parent_once(self):
         msh = Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "msh"
         self.script({"shell": shlex.quote(str(msh))})
         jobs = self.root / "private-jobs"
         self.env["MSH_JOBS_DIR"] = str(jobs)
         self.env["MSH_HOLD_DEADLINE_SEC"] = "20"
+        raw = b"\x1b]0;fixture terminal title\x07old progress\rcomplete long command\n"
+        (self.root / "worker-output").write_bytes(raw)
         worker = self.root / "worker.py"
         worker.write_text("""from pathlib import Path
+import sys
 import time
 
 Path("worker-ready").touch()
 deadline = time.monotonic() + 12
 while not Path("worker-go").exists() and time.monotonic() < deadline:
     time.sleep(0.025)
-print("complete long command", flush=True)
+sys.stdout.buffer.write(Path("worker-output").read_bytes())
 raise SystemExit(23)
 """)
         long_command = "# " + "命" * 12000 + "\n" + shlex.join([sys.executable, str(worker)])
@@ -823,5 +827,19 @@ raise SystemExit(23)
         status = jobs / f"{job_id}.exit"
         # RFC-ASSERT §R3-07
         self.assertEqual((headers.get("Anix-From"), headers.get("Anix-Exit-Code"), str(log).encode() in body,
-                          status.read_text().strip(), log.read_text()),
-                         ("msh", "23", True, "23", "complete long command\n"))
+                          status.read_text().strip(), log.read_bytes()),
+                         ("msh", "23", True, "23", raw))
+
+        # Read the WAL as records so that JSON escaping cannot hide terminal bytes.
+        persisted = [row["text"] for row in self.records(self.wal) if "text" in row]
+        (self.root / "responses.json").unlink()
+        self.success("-q", "-c", self.wal, args=("read history",))
+        replay, = self.records(self.calls)
+        current = [row["text"] for row in calls[-1]["ir"] if "text" in row]
+        resumed = [row["text"] for row in replay["ir"] if "text" in row]
+        for stage, texts in (("mail", [body.decode()]), ("provider", current), ("wal", persisted), ("replay", resumed)):
+            with self.subTest(stage=stage):
+                text = "\n".join(texts)
+                leaked = [s for s in ("fixture terminal title", "old progress", "\x1b", "\x07", "\r") if s in text]
+                # RFC-ASSERT §R3-13
+                self.assertEqual((leaked, text.count("complete long command")), ([], 1))
