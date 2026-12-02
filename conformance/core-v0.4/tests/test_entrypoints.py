@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -132,6 +133,24 @@ for line in sys.stdin:
         # RFC-ASSERT §1.2-05, §1.4-08, §1.4-09
         self.assertEqual(observed, {key: (2, True, False, False)
                                     for key in (("approval", "frontmatter"), ("approval", "config"), ("vision", "config"))})
+
+    # 保持控制终端在线且不输入回车或 EOF，防止旧版阻塞 /dev/tty 的实现靠测试夹具关闭终端而误过。
+    # RFC §1.4-13 — #49 的旧脚本用 approval: ask 启动。直接带参、读取文件、接入管道时均应在静态校验时退出。
+    def test_retired_ask_frontmatter_exits_without_reading_the_controlling_terminal(self):
+        self.script({"approval": "ask"})
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tests/terminal_fixture.py"))
+        (self.root / "input").write_text("approval input")
+        base = shlex.join([str(self.binary), "-c", str(self.wal), str(self.agent)])
+        for label, command in (("argument", base + " -- input"), ("file", base + " <input"),
+                               ("pipeline", "printf input | " + base)):
+            with self.subTest(stdin=label):
+                argv = ["/bin/bash", "-o", "pipefail", "-c", command + " 2>diagnostic"]
+                with fixture["controlling_terminal"](argv, self.root, self.env) as (_, proc):
+                    status = proc.wait(timeout=5)
+                diagnostic = (self.root / "diagnostic").read_bytes()
+                # RFC-ASSERT §1.4-13
+                self.assertEqual((status, b"approval" in diagnostic, self.wal.exists(), self.calls.exists()),
+                                 (2, True, False, False), diagnostic)
 
     # RFC §1.4-10 — 公共命令列表移除了 trust；实际旧入口不能改写配置和脚本，也不能启动 Provider。
     def test_retired_trust_subcommand_has_no_dispatch_or_persistent_effect(self):

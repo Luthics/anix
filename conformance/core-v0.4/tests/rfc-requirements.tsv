@@ -20,6 +20,7 @@
 1.4-10	* 移除 `anix trust` SHA-256 数据库，Core 改用类 `ssh StrictModes` 的 POSIX 属主与权限位门禁；	旧 trust 命令没有调度或持久化效果，实际钩子依 POSIX 权限准入	!test_retired_trust_subcommand_has_no_dispatch_or_persistent_effect !test_hook_file_and_directory_write_permissions_control_admission
 1.4-11	* 移除内核中硬编码的 `"msh"` 工具名（默认工具名 `"shell"`，支持 Frontmatter `tool_name` 覆盖，且 `shell` 支持带参包装器链）；	能力开关、默认与自定义工具名实际进入 Provider header	!test_shell_capability_changes_canonical_header
 1.4-12	* 环境变量 `$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 为唯一权威接口，内部 FD 号为实现细节；`SIGUSR1` 补充等价控制消息 `Anix-Control: compact`。	真实子进程以环境变量取得侧信道；SIGUSR1 仍通过现有 WAL 提交 checkpoint	!test_core_input_trace_and_child_sidechannels_have_independent_descriptors !test_usr1_compacts_before_next_inference
+1.4-13	砍除 `approval` 轴	同一份旧 ask 脚本在控制终端直接带参、重定向和前台管道均以 2 退出，未创建 WAL 或启动 Provider	!test_retired_ask_frontmatter_exits_without_reading_the_controlling_terminal #49
 2-01	2. **工具目录前置注入**：当 `shell != "none"` 时，`anix` 拉起 Shell 子进程前必须将私有工具目录（默认 `$HOME/.local/libexec/anix/tools`）前置（prepend）到子进程 `PATH` 中，避免内部辅助工具污染人类全局 `$PATH`。	核实工具 PATH 中私有目录的位置	!test_shell_environment_and_generic_tool_args !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks !test_shell_discovers_private_aedit_and_reports_each_write_outcome
 2-02	* 若值不含 `/`：先按用户 `$PATH` 依次查找具备 `+x` 权限的文件，未命中时再回退私有组件目录 `$HOME/.local/libexec/anix/<name>`（开发未安装态可回退同目录兄弟可执行文件）。	裸组件名对 PATH 项及私有目录的选择顺序	!test_component_path_search_and_slash_resolution_select_the_real_executable !test_doctor_resolves_a_custom_default_provider_from_path
 2-03	* 若值包含 `/`：展开前导 `~/` 后按路径解析（绝对路径直接使用；相对路径按当前工作目录解析）；	区分带斜杠组件的相对、HOME 与绝对路径	!test_component_path_search_and_slash_resolution_select_the_real_executable #28
@@ -424,6 +425,7 @@
 8.2-27	重试归属契约不变	三种真实适配器在两种模式下收到未结束的 HTTP 响应后，Core 重试原请求且 WAL 只提交成功内容	!test_clean_http_eof_without_a_response_terminal_discards_the_staged_tool_group
 8.2-28	包含式 5 字段 `usage`	HTTP 正文短于 Content-Length 时，已有结束理由仍不能提交失败轮，WAL 保留成功轮的独立用量	!test_short_http_body_retries_despite_a_valid_stop_reason_and_usage_frame
 8.2-29	重试归属契约不变	参考适配器收到不可重试的流内错误，随后附加的成功终结帧不改变本轮结果	!test_nonretryable_upstream_error_ends_the_response_before_trailing_success
+8.2-30	`ANIX_PROVIDER_API_KEY`	参考 Responses 驱动在两种模式下按配置向环回端点省略或携带授权头	!test_responses_doctor_and_inference_agree_on_empty_endpoint_credentials #4
 8.3-01	`stdin` 接收 Canonical IR JSONL 流，`stdout` 输出修改后的 Canonical IR JSONL 流；退出码 `0` 继续，非零中止 `anix` 并退出 `1`。	每个前置钩子的输出进入下一阶段	!test_pre_context_order_and_builtin_override_or_masks !test_installed_runtime_dispatches_wrapped_shell_and_preserves_hook_masks
 8.3-02	非零中止	钩子非零退出后后续钩子与 Provider 均未执行	!test_pre_context_failure_and_invalid_ir_stop_dispatch
 8.3-03	输出修改后的 Canonical IR	从实际系统消息读取发行钩子交付的规则、共享记忆、技能和指南索引	!test_runtime_hooks_run_in_order_and_gate_on_enabled_shell !test_project_instructions_follow_git_ancestors_and_deduplicate !test_project_instruction_limits_respect_utf8_and_total_budget !test_memory_from_real_worktrees_uses_the_same_project_index !test_memory_index_caps_lines_and_utf8_bytes_independently !test_skill_index_honors_all_eight_search_locations_and_adjacent_precedence !test_skill_index_paths_should_reopen_files_with_posix_whitespace !test_runtime_tips_index_merges_builtin_and_both_configuration_layers
@@ -539,3 +541,4 @@ R8-03	权限位、`shell`	对损坏的运行目录、Shell 路径和可执行文
 R8-04	默认 Provider 连通性	用可达和拒绝连接的环回端点验收自检	!test_doctor_reports_when_configured_loopback_provider_is_unreachable #31
 R8-05	检查内核环境、配置文件	自检失败时保留占用目录路径的普通文件权限和内容	!test_doctor_leaves_regular_files_unchanged_when_runtime_directory_is_invalid #81
 R8-06	Linux Landlock 只读/读写隔离	通过自检查到的能力与实际 Shell 调用判定参考平台的支持与降级	!test_sandbox_modes_follow_the_reported_platform_capability
+R8-09	检查内核环境、配置文件、权限位、`shell` 与默认 Provider 连通性	对同一份空凭据或合成凭据配置运行自检与实际 Responses 请求，核对两种模式的交付正文	!test_responses_doctor_and_inference_agree_on_empty_endpoint_credentials #4
