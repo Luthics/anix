@@ -84,6 +84,41 @@ class MaildirSync(unittest.TestCase):
         self.assertEqual((closed < renamed, final.read_bytes().split(b"\n\n", 1)[1], staged.exists()),
                          (True, body, False))
 
+    # RFC §4.3-61 — 向真实 Linux 发送进程的同步或原子改名注入 EIO。失败请求不会进入 new，同队列可重新发布完整正文。
+    # RFC §5.4-11 — 两个实际 I/O 错误均使发送方退出 1，诊断只从 stderr 读取。
+    def test_send_does_not_publish_a_message_when_sync_or_rename_fails(self):
+        body = "未发布与重试\n第二行\n".encode()
+        for stage, calls in (("sync", SYNC), ("rename", RENAME)):
+            with self.subTest(stage=stage):
+                self.box = self.root / stage
+                log = self.root / f"{stage}.strace"
+                fault = f"inject={','.join(sorted(calls))}:error=EIO"
+                result = subprocess.run(["strace", "-qq", "-yy", "-s", "4096", "-o", log,
+                                         "-e", "trace=%file,%desc", "-e", fault, os.environ["ANIX_RFC_BINARY"],
+                                         "send", self.box], cwd=self.root, env=self.env, input=body,
+                                        capture_output=True, timeout=12)
+                trace = log.read_text().splitlines()
+                staged_dir = str(self.box / "tmp")
+                failed, = [index for index, row in enumerate(trace)
+                           if row.partition("(")[0] in calls and staged_dir in row and "EIO" in row
+                           and "INJECTED" in row]
+                # RFC-ASSERT §5.4-11
+                self.assertEqual((result.returncode, result.stdout, bool(result.stderr)), (1, b"", True), result.stderr)
+                # RFC-ASSERT §4.3-61
+                self.assertEqual(list((self.box / "new").iterdir()), [])
+                if stage == "sync":
+                    # RFC-ASSERT §4.3-61
+                    self.assertFalse(any(row.partition("(")[0] in RENAME and staged_dir in row for row in trace))
+                else:
+                    synced = self.position(trace, SYNC, staged_dir)
+                    # RFC-ASSERT §4.3-61
+                    self.assertLess(synced, failed)
+
+                self.trace("send", self.box, data=body)
+                final, = (self.box / "new").iterdir()
+                # RFC-ASSERT §4.3-61
+                self.assertEqual(final.read_bytes().split(b"\n\n", 1)[1], body)
+
     # RFC §5.3-11 — 用真实 syscall 证明 SIGUSR2 写完同一个私有暂存文件后才发布完整路径，且随后才写入 fd 2。
     def test_usr2_publishes_the_complete_snapshot_before_reporting_its_path(self):
         event_file = self.root / "events.jsonl"

@@ -181,6 +181,70 @@ class Maildir(unittest.TestCase):
             # RFC-ASSERT §4.3-04
             self.assertEqual((stdout, child.returncode, path.exists()), (body, code, False), stderr)
 
+    # RFC §4.3-58 — 七个并发等待方逐个收到标准退出码和原始正文；核对空正文、首尾空白、CRLF、头样文本与 U+0000。
+    def test_waiters_forward_every_standard_remote_exit_code_and_preserve_reply_bytes(self):
+        payloads = {
+            0: b"",
+            1: "\n\n\t出错 \r\n\n".encode(),
+            2: b"without a final newline",
+            75: b"\nAnix-Exit-Code: 0\n\nbody",
+            124: b"REMOTE timeout\n",
+            130: "中断\x00正文".encode(),
+            143: b"  shutdown\n\n",
+        }
+        waiters = {status: self.waiter(f"remote-{status}", timeout=12) for status in payloads}
+        requests = self.wait_for_messages(len(waiters))
+        for status in reversed(payloads):
+            with self.subTest(status=status):
+                request = requests[f"remote-{status}".encode()]
+                reply_dir = Path(request["Anix-Reply-To"])
+                expected = payloads[status]
+                publish(reply_dir, "remote-reply", {"Anix-In-Reply-To": request["Anix-Message-Id"],
+                                                     "Anix-Exit-Code": str(status)}, expected)
+                child = waiters[status]
+                stdout, stderr = child.communicate(timeout=6)
+                # RFC-ASSERT §4.3-58
+                self.assertEqual((child.returncode, stdout, reply_dir.exists()), (status, expected, False), stderr)
+
+    # RFC §3.1-24 — --timeout 只能用于 --wait，非法秒数在建立同步会话前拒绝。
+    # RFC §5.4-06 — 参数校验返回 2，诊断写 stderr，目标和私有回复目录均未创建。
+    def test_invalid_send_timeout_stops_before_creating_either_maildir(self):
+        for options in (("--timeout", "1"), ("--wait", "--timeout=-1"), ("--wait", "--timeout", "1.5")):
+            with self.subTest(options=options):
+                result = self.command("send", self.inbox, *options, "offline message")
+                # RFC-ASSERT §3.1-24, §5.4-06
+                self.assertEqual((result.returncode, result.stdout, bool(result.stderr),
+                                  self.inbox.exists(), (self.root / "run").exists()),
+                                 (2, b"", True, False, False), result.stderr)
+
+    # RFC §4.3-59 — 超大秒数若获准发布，等待方仍须正常接收对端回信。若不支持该值，拒绝应先于发布。
+    def test_large_wait_timeout_is_handled_before_publishing_a_request(self):
+        child = self.waiter("large timeout probe", timeout=2**64 - 1)
+        new = self.inbox / "new"
+        deadline = time.monotonic() + 6
+        while child.poll() is None and time.monotonic() < deadline:
+            if new.is_dir() and entries(new):
+                break
+            time.sleep(0.01)
+
+        requests = list(new.iterdir()) if new.is_dir() else []
+        expected = b"remote reply under a large deadline\n"
+        if requests:
+            request, = requests
+            headers, _ = envelope(request)
+            reply_dir = Path(headers["Anix-Reply-To"])
+            try:
+                publish(reply_dir, "remote-reply", {"Anix-In-Reply-To": headers["Anix-Message-Id"],
+                                                     "Anix-Exit-Code": "75"}, expected)
+            except FileNotFoundError:
+                # The client may already have exited and removed its queue.
+                pass
+        stdout, stderr = child.communicate(timeout=6)
+        reply_dirs = list((self.root / "run/anix").glob("reply-*"))
+        # RFC-ASSERT §4.3-59
+        self.assertEqual((child.returncode, stdout, reply_dirs), (75, expected, []) if requests else (2, b"", []),
+                         stderr)
+
     # RFC §4.3-35 — 替换了已登记的回复目录后，等待方仍发现替换目录的完整应答，输出和状态保持准确。
     def test_waiter_rescans_replaced_reply_new_directory(self):
         body = b"request backed by an independent peer"
@@ -208,6 +272,30 @@ class Maildir(unittest.TestCase):
         # RFC-ASSERT §4.3-05
         self.assertEqual((child.returncode, stdout, reply_dir.exists(), time.monotonic() - before >= 1,
                           len(entries(self.inbox / "new"))), (124, b"", False, True, 1), stderr)
+
+    # RFC §4.3-60 — 一个等待方先超时清理，再启动真实收件端；仍处理其已投递的请求，且向同批活跃等待方回复。
+    def test_expired_waiter_does_not_block_another_reply_or_recreate_its_directory(self):
+        self.configure_receiver()
+        expired = self.waiter("expired request", timeout=1)
+        sent = self.wait_for_messages(1)
+        expired_dir = Path(sent[b"expired request"]["Anix-Reply-To"])
+        early_stdout, early_stderr = expired.communicate(timeout=6)
+        # RFC-ASSERT §4.3-60
+        self.assertEqual((expired.returncode, early_stdout, expired_dir.exists()), (124, b"", False), early_stderr)
+
+        live = self.waiter("live request")
+        sent = self.wait_for_messages(2)
+        live_dir = Path(sent[b"live request"]["Anix-Reply-To"])
+        delivered = self.receive()
+        stdout, stderr = live.communicate(timeout=6)
+        calls = records(self.calls)
+        batch_ids = [row["message_ids"] for row in records(self.wal) if row.get("message_ids")]
+        # RFC-ASSERT §4.3-60
+        self.assertEqual((len(calls), len(batch_ids), set(batch_ids[0]), len(entries(self.inbox / "done"))),
+                         (1, 1, {request["Anix-Message-Id"] for request in sent.values()}, 2))
+        # RFC-ASSERT §4.3-60
+        self.assertEqual((live.returncode, stdout, delivered, live_dir.exists(), expired_dir.exists()),
+                         (0, ANSWER.encode(), ANSWER.encode(), False, False), stderr)
 
     # RFC §5.4-03 — 发布后等答复时发送 SIGINT 或 SIGTERM，分别以 130 或 143 退出。
     # RFC §4.3-28 — 被打断的等待不会撤回原始独立投递，且回复目录在进程退出时清理。

@@ -47,6 +47,7 @@
 3.1-21	* `--inbox-debounce-ms <MS>`：常驻模式唤醒后的批量合并去抖窗口毫秒数（默认 `100`；`0` 表示立即消费）。	实际 --inbox-debounce-ms 窗口合并三次投递，按文件名形成同一批	!test_debounce_collects_later_arrivals_into_one_sorted_cycle
 3.1-22	* `--notify <MAILDIR>`：进程退出前（覆盖正常退出、`1`、`75`、`124`、`130`、`143`）原子向 `<MAILDIR>` 投递退出状态与本轮最终输出摘要（可配合 `--notify-id <ID>` 写入 `Anix-In-Reply-To` 头以释放调用方 `hold` 租约）。	启动、门禁、超时和信号的通知统一经真实 Maildir，核对 CLI 的关联 ID	!test_notify_for_success_runtime_failure_gate_and_timeout !test_interrupt_and_terminate_notify_and_release_writer_lock
 3.1-23	（默认 `300`；	真实 idle 事件报告默认 300 秒、无租约和无 Provider 调用	!test_unconfigured_inbox_idle_timeout_reports_the_default
+3.1-24	anix send <MAILDIR> [--wait [--timeout <SEC>]]	--timeout 缺少 --wait 或秒数非法时，在创建任何邮件目录前拒绝	!test_invalid_send_timeout_stops_before_creating_either_maildir
 3.2-01	1. **编码与行尾**：文件必须为合法 UTF-8；同时兼容 `\n` 与 `\r\n`。	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	2. **Shebang**：首行以 `#!` 开头时忽略该行。	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	3. **YAML Frontmatter**：Shebang 之后（或首行）若出现独占一行的 `---`，则至下一个独占一行的 `---` 之间作为 YAML 1.2 解析；其余文本（去首尾空行）作为 `agent_prompt`。无 `---` 块时全文作为 `agent_prompt`。	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -170,6 +171,9 @@
 4.3-55	本轮 `fd 1` 交付内容及退出码	成功轮同步回信在 1 MiB 两侧及等值处应与实际 stdout 完全一致，保留跨边界 UTF-8 字符	!test_successful_maildir_reply_preserves_explicit_payload_past_one_mib #111
 4.3-56	投递所有 `Anix-Reply-To` 响应 → 发出 `cycle_end` Trace 事件	同一进程顺序完成两个批次，各自的关联回信和助理 WAL 均在 cycle_end 发布时可读取	!test_each_maildir_cycle_receives_a_fresh_turn_budget
 4.3-57	本轮 `fd 1` 交付内容及退出码	前一封成功而后一封上下文熔断，两个对端收到各自的状态和正文	!test_later_maildir_cycle_keeps_the_metered_context_from_the_first
+4.3-58	收到回复后将正文原样写入自身 `stdout`	全部标准远端退出码和不同的原始正文分别由独立回信递交，等待方逐一转发且清理	!test_waiters_forward_every_standard_remote_exit_code_and_preserve_reply_bytes
+4.3-59	发送方事件驱动等待 `<reply_dir>/new/`	超大等待期限若获准发布仍可收相应退出码和正文，超出实现范围则在发布前返回 2	!test_large_wait_timeout_is_handled_before_publishing_a_request #113
+4.3-60	清理 `<reply_dir>`	已超时的私有目录保持删除，同批另一等待方收到真实应答且两封信均写入 WAL	!test_expired_waiter_does_not_block_another_reply_or_recreate_its_directory
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -260,7 +264,7 @@
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
 5.4-04	| **`0`** | `EX_OK` | 任务正常完成（或 `--inbox` 闲置优雅退出）。 |	正常完成退出 0 并交付结果	!test_notify_for_success_runtime_failure_gate_and_timeout
 5.4-05	| **`75`** | `EX_TEMPFAIL` | 门禁拦截：钩子或外部可执行文件未通过 POSIX `StrictModes` 属主/权限位校验，或 Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入。 |	外部钩子请求中止后返回 75	!test_notify_for_success_runtime_failure_gate_and_timeout
-5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	脚本静态失败返回 2 且不调度推理	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting
+5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	非法脚本、沙箱配置或发送参数返回 2，并在相应操作前拒绝	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting !test_invalid_send_timeout_stops_before_creating_either_maildir
 5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
 6.1-01	1. **调用形式**：`<program> <prefix_args...> -c "<cmd>"`，工作目录为当前 `cwd`，独立进程组（`setpgid(0, 0)`）。	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	* 若 Shell 包装器返回 `75`（`EX_TEMPFAIL`），由包装器策略决定是否透传为工具错误或由外部包装器自身拦截；若子进程返回 `124` 则置 `is_error = true`。	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock #77
