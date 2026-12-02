@@ -107,6 +107,8 @@ jobs:
           test_waiter_preserves_arbitrary_reply_bytes_from_an_independent_peer
           test_waiters_only_consume_published_replies_and_clean_their_own_queue
           test_historical_sibling_forks_keep_their_lineage_across_cli_restarts
+          test_waiter_publishes_during_initial_inference_and_receives_only_the_later_cycle
+          test_failed_initial_inference_leaves_the_published_request_for_restart
 
   static:
     name: Static musl (${{ matrix.target }})

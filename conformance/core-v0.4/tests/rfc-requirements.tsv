@@ -108,6 +108,7 @@
 3.4-29	配置合并严格遵循以下 **4 层显式优先级**（高覆盖低；严禁向上级目录隐式搜寻项目 `.anix/config.toml`）：	在多个上级路径和脚本旁放不同配置，观察缺省和显式路径各自选中的模型	!test_core_config_ignores_project_ancestors_until_explicitly_selected
 3.4-30	或目标 WAL 为空	显式选叶失败不创建原本不存在的 WAL，已有空文件保持 0 字节	!test_invalid_leaf_does_not_create_missing_wal_or_change_an_empty_one #98
 3.4-31	配置文件 [providers.<name>.params]	四层实际路由变更只读取选中 Provider 的默认参数，高优先级按键整体替换	!test_provider_specific_params_follow_route_when_resuming_one_wal
+3.4-32	主动注入 `ANIX_INBOX=<abs_dir>`	初始 msh 工具记录真实注入路径，在已存在队列中直接同步并改名发布	!test_initial_msh_tool_publishes_directly_to_an_existing_maildir #21
 4.1-01	| **`fd 0`** | R | 主输入（stdin） | 阻塞读取全部字节直至 EOF。CLI 位置参数与 `fd 0` 内容均保持纯文本（不加外层包装标签；与 `fd 4..=9` 各非空段之间以 `\n\n` 连接）。当 `isatty(0)` 为真且已传入位置参数（或 `--inbox` 模式下未传位置参数）时，**严禁阻塞等待 `stdin` EOF**。 |	管道正文保持纯文本；PTY 在两种调用模式下不等待 EOF	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_tty_stdin_never_requires_eof_for_arguments_or_idle_inbox
 4.1-02	| **`fd 4..=9`** | R（可选） | 静态多路输入 | 启动时按序探测 `fd 4..=9`（跳过 `--trace-fd`）：凡可读者阻塞读至 EOF，包装为 `<input fd="N">\n...\n</input>` 附加在主输入之后，读毕立即关闭。**注意**：外部 `fd 4..=9` 是只读静态输入，与内部 Shell 子进程侧信道完全隔离、语义独立。 |	输入按实际 FD 编号分段且跳过 Trace 与关闭的描述符	!test_multiplexed_input_skips_closed_and_trace_descriptors
 4.1-03	| **`--trace-fd=<N>`** | W（可选） | 结构化 Trace（JSONL） | 严禁默认探测 `fd 3`。仅当显式指定 `--trace-fd=<N>` 或 `ANIX_TRACE_FD=<N>`（`N >= 3`）时校验可写并输出 JSONL；无效时退出 `2`。 |	验证显式启用、默认关闭、低编号与不可写状态	!test_multiplexed_input_skips_closed_and_trace_descriptors !test_trace_is_opt_in_and_rejects_nonwriteable_descriptors !test_trace_descriptor_environment_and_cli_use_separate_streams
@@ -207,6 +208,13 @@
 4.3-76	收到回复后将正文原样写入自身 `stdout`	独立对端回复后，核对客户端文件中成功交付的字节、受限写入的前缀和临时目录清理	!test_waiter_reports_an_io_error_when_its_output_file_cannot_fit_the_reply #147
 4.3-77	将本轮 `fd 1` 交付内容及退出码原子投递	终端补 LF 与已有 LF、非终端形成对照，独立回信和实际等待者均匹配收件方 fd 1	!test_maildir_reply_matches_the_bytes_delivered_to_the_receivers_terminal #148
 4.3-78	本轮 `fd 1` 交付内容及退出码	同一和相邻 Provider 请求分别调度两个工具，跨工具边界的 UTF-8 以及合计超过 1 MiB 的正文均完整回送	!test_explicit_reply_combines_tool_fragments_before_decoding_the_cycle_body #111
+4.3-79	后原子投递至目标 `<MAILDIR>/new/`	首个上游请求暂停期间向新目录投递，观察等待进程、四个队列及 WAL 中的消息 ID	!test_waiter_publishes_during_initial_inference_and_receives_only_the_later_cycle
+4.3-80	先将其作为首轮推理执行并提交 WAL，再进入 Maildir 循环	检查独立两轮 HTTP 请求、两进程正文、归档原信和按序提交的 WAL 节点	!test_waiter_publishes_during_initial_inference_and_receives_only_the_later_cycle
+4.3-81	再进入 Maildir 循环	初始推理失败时等待方仍在线、回信队列空、已发布原信仍在 new 且其 ID 未入 WAL	!test_failed_initial_inference_leaves_the_published_request_for_restart
+4.3-82	收到回复后将正文原样写入自身 `stdout`	同 WAL 与队列重新启动，原等待方收到唯一的后续正文，文件与提交 ID 可核对	!test_failed_initial_inference_leaves_the_published_request_for_restart
+4.3-83	先将其作为首轮推理执行并提交 WAL	预建四目录时直接发布的邮件单独进入后续 Provider 请求，以原文件名写入 WAL 并归档原始字节	!test_initial_msh_tool_publishes_directly_to_an_existing_maildir #21
+4.3-84	若消息首行不以 `Anix-` 头开头，整个文件内容直接视作纯文本正文，`message_id` 取文件名	首轮直接发布从全新目录成功或因目录未就绪失败，实际交付、归档和 WAL 与投递结果一致	!test_fresh_maildir_archive_and_history_agree_with_the_first_tools_publication #21
+4.3-85	不存在时以权限 `0700` 自动创建	检查首次启动完成后四个队列均是权限 0700 的目录，记录初始工具的直接发布结果	!test_fresh_maildir_archive_and_history_agree_with_the_first_tools_publication #21
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 4.4-02	按 `(output, shell, stderr, tool_name)`	十种有效组合分别核对首次系统契约、公开工具以及实际输出	!test_posix_runtime_contract_matches_the_active_shell_and_output_modes #64
 4.4-03	如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址	实际回投前后复用同一个系统契约，且与 WAL 的冻结系统节点一致	!test_tool_receives_absolute_maildir_path_and_sends_back_through_public_cli

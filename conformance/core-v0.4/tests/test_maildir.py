@@ -1,5 +1,8 @@
 """Exercise the public send/receive protocol using real processes and private Maildirs."""
+from collections import deque
 import concurrent.futures
+from contextlib import contextmanager
+from http.server import HTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,12 +12,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from xml.etree import ElementTree
 
 from test_history import text_frames, tool_frames
 from tool_png import solid_png
+
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from test_provider_dialects import AdapterHTTP, completion, sse
 
 
 QUEUES = ("tmp", "new", "cur", "done")
@@ -53,6 +60,14 @@ def envelope(path):
     header, body = path.read_bytes().split(b"\n\n", 1)
     fields = dict(line.decode().split(": ", 1) for line in header.split(b"\n"))
     return fields, body
+
+
+def single_mail_body(text):
+    # The single-message batch in §4.3.3 permits either plain text or an input segment for one message.
+    if not text.startswith("<input "):
+        return text
+    segment = ElementTree.fromstring(text)
+    return (segment.text or "").removeprefix("\n").removesuffix("\n")
 
 
 def entries(path):
@@ -135,6 +150,53 @@ class Maildir(unittest.TestCase):
         result = self.command(*self.receiver_args(*options, initial=initial, context=context))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
+
+    @contextmanager
+    def initial_provider_request(self, status):
+        # Use the compiled adapter so Windows also exercises a native receiver. The
+        # HTTP peer acknowledges the complete initial request before the sender starts.
+        seen = threading.Event()
+        release = threading.Event()
+
+        def wait_for_publication():
+            seen.set()
+            if not release.wait(timeout=20):
+                raise TimeoutError("initial Provider request was never released")
+
+        def answer(text):
+            return sse({"choices": [{"index": 0, "delta": {"content": text}}]}) + completion("openai-compat")
+
+        with HTTPServer(("127.0.0.1", 0), AdapterHTTP) as server:
+            first = answer("initial answer") if status == 200 else b'{"error":{"message":"initial failed"}}'
+            server.replies = deque([(status, first, wait_for_publication), (200, answer("mail answer"), None)])
+            server.requests = []
+            server.request_headers = []
+            self.env["ANIX_CONFIG"] = str(self.root / "config.toml")
+            self.env["ANIX_PROVIDER_DIALECT"] = "openai-compat"
+            config = Path(self.env["ANIX_CONFIG"])
+            config.write_text('[defaults]\nprovider="openai-compat"\nmodel="offline"\nshell="none"\n'
+                              '[providers.openai-compat]\nmode="oneshot"\napi_key_env=""\ntimeout_sec=30\n'
+                              f'bin={json.dumps(os.environ["ANIX_RFC_PROVIDER"])}\n'
+                              f'base_url="http://127.0.0.1:{server.server_port}/v1"\n')
+            config.chmod(0o600)
+            (self.root / "case.agent").write_text("Startup fixture")
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+            worker.start()
+            try:
+                argv = [self.binary, *self.receiver_args(initial=("initial input",))]
+                with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+                    try:
+                        self.assertTrue(seen.wait(timeout=10), "receiver did not send its initial request")
+                        yield receiver, release, server.requests
+                    finally:
+                        release.set()
+                        if receiver.poll() is None:
+                            receiver.kill()
+                        receiver.communicate(timeout=8)
+            finally:
+                server.shutdown()
+                worker.join()
 
     def queue_budget_batch(self, body):
         waiter = self.waiter(body)
@@ -698,6 +760,74 @@ class Maildir(unittest.TestCase):
         self.assertEqual((output, [(h["Anix-In-Reply-To"], h["Anix-Exit-Code"], b) for h, b in replies]),
                          (ANSWER.encode() * 2, [(i, "0", ANSWER.encode()) for i in ("peer-id", "c")]))
         self.assertEqual(entries(self.inbox / "done"), ["A", "B", "c"])
+
+    # RFC §4.3-79 — 未预建队列，初始请求已抵达 Provider 但尚未返回时启动 send --wait；邮件应留在 new，等待方不能提前得到首轮正文。
+    # RFC §4.3-80 — 放行后以实际两次上游请求、WAL、归档以及两进程的 stdout 对照，确认新信只触发其自己的应答。
+    def test_waiter_publishes_during_initial_inference_and_receives_only_the_later_cycle(self):
+        self.assertFalse(self.inbox.exists())
+        with self.initial_provider_request(200) as (receiver, release, requests):
+            waiter = self.waiter("queued input", timeout=30)
+            sent = self.wait_for_messages(1)[b"queued input"]
+            name, = entries(self.inbox / "new")
+            raw = (self.inbox / "new" / name).read_bytes()
+            reply_dir = Path(sent["Anix-Reply-To"])
+            # RFC-ASSERT §4.3-79
+            self.assertEqual((waiter.poll(), entries(reply_dir / "new"), entries(self.inbox / "cur"),
+                              entries(self.inbox / "done"), len(requests),
+                              [i for row in records(self.wal) for i in row.get("message_ids", [])]),
+                             (None, [], [], [], 1, []))
+            release.set()
+            stdout, stderr = receiver.communicate(timeout=12)
+            reply, error = waiter.communicate(timeout=8)
+        users = [[m["content"] for m in call["messages"] if m["role"] == "user"] for call in requests]
+        nodes = [row for row in records(self.wal) if row.get("role") in ("user", "assistant")]
+        mail_text = nodes[2]["text"]
+        # RFC-ASSERT §4.3-80
+        self.assertEqual((users, single_mail_body(mail_text)),
+                         ([["initial input"], ["initial input", mail_text]], "queued input"))
+        # RFC-ASSERT §4.3-80
+        self.assertEqual([(row["role"], row["text"], row.get("message_ids", [])) for row in nodes],
+                         [("user", "initial input", []), ("assistant", "initial answer", []),
+                          ("user", mail_text, [sent["Anix-Message-Id"]]), ("assistant", "mail answer", [])])
+        # RFC-ASSERT §4.3-80
+        self.assertEqual((receiver.returncode, stdout, waiter.returncode, reply, reply_dir.exists()),
+                         (0, b"initial answermail answer", 0, b"mail answer", False), (stderr, error))
+        # RFC-ASSERT §4.3-80
+        self.assertEqual((entries(self.inbox / "new"), entries(self.inbox / "done"),
+                          (self.inbox / "done" / name).read_bytes()), ([], [name], raw))
+
+    # RFC §4.3-81 — 初始 Provider 请求失败时，另一进程已经发布的邮件仍在 new；WAL 尚无该 ID，等待方仍未收到回信。
+    # RFC §4.3-82 — 用同一个 WAL 和 inbox 重启接收端，原等待方收到一次成功结果；归档字节与原信一致且 WAL 只提交一次该 ID。
+    def test_failed_initial_inference_leaves_the_published_request_for_restart(self):
+        self.assertFalse(self.inbox.exists())
+        with self.initial_provider_request(400) as (receiver, release, requests):
+            waiter = self.waiter("survives restart", timeout=30)
+            sent = self.wait_for_messages(1)[b"survives restart"]
+            name, = entries(self.inbox / "new")
+            raw = (self.inbox / "new" / name).read_bytes()
+            reply_dir = Path(sent["Anix-Reply-To"])
+            release.set()
+            _, failure = receiver.communicate(timeout=10)
+            # RFC-ASSERT §4.3-81
+            self.assertEqual((receiver.returncode, len(requests), waiter.poll(), entries(reply_dir / "new"),
+                              entries(self.inbox / "new"), entries(self.inbox / "cur"), entries(self.inbox / "done"),
+                              (self.inbox / "new" / name).read_bytes(),
+                              [i for row in records(self.wal) for i in row.get("message_ids", [])]),
+                             (1, 1, None, [], [name], [], [], raw, []), failure)
+            prefix = self.wal.read_bytes()
+            resumed = self.command(*self.receiver_args())
+            reply, error = waiter.communicate(timeout=8)
+        users = [single_mail_body(m["content"]) for m in requests[-1]["messages"] if m["role"] == "user"]
+        # RFC-ASSERT §4.3-82
+        self.assertEqual((resumed.returncode, resumed.stdout, waiter.returncode, reply, reply_dir.exists()),
+                         (0, b"mail answer", 0, b"mail answer", False), (resumed.stderr, error))
+        # RFC-ASSERT §4.3-82
+        self.assertEqual((len(requests), users.count("survives restart"), self.wal.read_bytes().startswith(prefix),
+                          [i for row in records(self.wal) for i in row.get("message_ids", [])]),
+                         (2, 1, True, [sent["Anix-Message-Id"]]))
+        # RFC-ASSERT §4.3-82
+        self.assertEqual((entries(self.inbox / "new"), entries(self.inbox / "done"),
+                          (self.inbox / "done" / name).read_bytes()), ([], [name], raw))
 
     # RFC §4.3-36 — 参数、stdin、额外 FD 合为首轮。真正的 cur 恢复批次随后运行，最后才领新信。
     # RFC §4.3-37 — cur 中两封未提交信按 ASCII 顺序合为一轮，后到的新信独立提交。

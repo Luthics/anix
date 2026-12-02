@@ -12,6 +12,8 @@ python3 -B conformance/core-v0.4/check.py /path/to/anix
 
 `Current Core conformance` 在一次 CI 运行开始时解析 `main` 的 SHA，Linux、macOS 和原生 Windows 使用同一次提交。Windows 作业验证 Maildir 客户端的退出码、回复字节、超时和临时队列清理，也用原生进程从 v0.3 历史 WAL 的两个兄弟叶分别分叉两级，核对父文件可达性和选支摘要。用 `--cases <测试方法名> ...` 可以在本地复跑指定用例及其 RFC 断言。测试分支根目录的旧版 CI 和索引仍用于追溯 [v1.2.0-rfc 基线](https://github.com/Luthics/anix/tree/83522992ad7b99bea8738c46e94afe0347a0e64b/tests)。当前清单仅统计已经迁移或新增的用例。
 
+Maildir 启动用例让真实参考适配器向环回端点发出初始请求，暂停应答后才启动 `anix send --wait`。初始请求成功时，等待方只收到随后邮件循环的正文。初始请求失败时，检查已发布信件的原始字节，再用原 WAL 和队列重启并验收同一等待方的回信。这两个用例也在原生 Windows 上运行。POSIX 用例另用真实 msh 在初始工具调用中直接写 `tmp/`、同步并改名，分别验证预建和全新目录。全新目录的用例报告工具实际遇到的就绪状态，并检查交付、WAL 与归档是否一致。首次工具调用时的目录就绪期限仍由 [#21](https://github.com/Luthics/anix/issues/21) 跟踪。
+
 参考 Responses 适配器允许本地免鉴权端点。显式设置 `api_key_env = ""` 和 `api_key = ""` 时，`--doctor` 和实际推理都能通过，发往 `/v1/responses` 的请求省略 `Authorization`。填入合成密钥后，同一端点收到一条 Bearer 授权头。这个用例同时运行 oneshot 和 coprocess。[#4](https://github.com/Luthics/anix/issues/4)
 
 每个平台运行结束后，CI 摘要按条款清单中的 issue 编号列出对应的用例和源码链接。只有整个用例通过、所有子测试成功且每条标记断言都执行，才计为通过。同一个 issue 经多个条款关联到同一用例时只计一次。判断能否关单时，还需核对用例是否覆盖原单的复现条件。

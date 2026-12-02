@@ -10,12 +10,13 @@ import socket
 import stat
 import subprocess
 import sys
+import sys
 import tempfile
 import time
 
 from offline_app import OfflineApp
 from test_history import text_frames, tool_frames
-from test_maildir import make_maildir, publish
+from test_maildir import make_maildir, publish, single_mail_body
 
 
 def inbox_files(directory):
@@ -708,6 +709,65 @@ for line in sys.stdin:
         self.assertEqual(([["before-checkpoint" in " ".join(system), "after-checkpoint" in " ".join(system)]
                            for system in systems], sum(r["type"] == "checkpoint" for r in rows)),
                          ([[True, False], [False, True]], 1))
+
+    def run_initial_msh_publisher(self):
+        self.script({"shell": shlex.quote(str(Path(os.environ["ANIX_RFC_BUILD_DIR"]) / "msh"))})
+        peer = Path(__file__).resolve().parents[1] / "fixtures/initial_maildir_publisher.py"
+        cmd = shlex.join([sys.executable, str(peer)])
+        replies = [tool_frames(cmd, "direct-publish"), text_frames("initial complete"), text_frames("mail complete")]
+        (self.root / "responses.json").write_text(json.dumps(replies))
+        return self.invoke("-q", "-c", self.wal, "--inbox", "inbox", "--idle-timeout", "1",
+                           "--inbox-debounce-ms", "0", args=("initial",))
+
+    # RFC §3.4-32 — #21 的初始工具经真实 msh 取得绝对 ANIX_INBOX。预建四目录后，独立投递方可直接写 tmp、fsync、关闭并改名到 new。
+    # RFC §4.3-83 — 初始工具发出的纯文本只在初始循环提交后送入下一轮。用原文件名关联 Provider 输入、WAL 及 done 中的原始字节。
+    def test_initial_msh_tool_publishes_directly_to_an_existing_maildir(self):
+        inbox = make_maildir(self.root / "inbox")
+        proc = self.run_initial_msh_publisher()
+        calls = self.records(self.calls)
+        receipt, = [row for row in calls[1]["ir"] if row.get("role") == "tool"]
+        # RFC-ASSERT §3.4-32
+        self.assertEqual(((self.root / "peer-inbox").read_text(), receipt["tool_call_id"],
+                          "exit=0" in receipt["text"].splitlines()[0]), (str(inbox), "direct-publish", True), receipt)
+        turns = [[single_mail_body(row["text"]) for row in call["ir"] if row.get("role") == "user"] for call in calls]
+        # RFC-ASSERT §4.3-83
+        self.assertEqual((proc.returncode, proc.stdout, turns),
+                         (0, b"initial completemail complete", [["initial"], ["initial"], ["initial", "queued from tool"]]),
+                         proc.stderr)
+        # RFC-ASSERT §4.3-83
+        self.assertEqual(([i for row in self.records(self.wal) for i in row.get("message_ids", [])],
+                          [p.name for p in (inbox / "done").iterdir()], (inbox / "done/100-20-1").read_bytes()),
+                         (["100-20-1"], ["100-20-1"], b"queued from tool"))
+
+    # RFC §4.3-84 — 初次启动不预建目录。工具直接尝试原子发布；成功的文件必须消费一次，因目录不存在而未发布的文件不能进入 WAL 或 done。
+    # RFC §4.3-85 — 初始请求完成并正常空闲退出后，四个私有子目录必须已经就绪。首轮工具启动时是否已就绪仍由 #21 跟踪。
+    def test_fresh_maildir_archive_and_history_agree_with_the_first_tools_publication(self):
+        inbox = self.root / "inbox"
+        self.assertFalse(inbox.exists())
+        proc = self.run_initial_msh_publisher()
+        outcome = (self.root / "publish-result").read_text()
+        calls = self.records(self.calls)
+        tool, = [row for row in calls[1]["ir"] if row.get("role") == "tool"]
+        self.assertIn(outcome, ("published", "missing directory"))
+        if outcome == "published":
+            expected_status, expected_output = "[t3] exit=0", b"initial completemail complete"
+            expected_ids, extra_users = ["100-20-1"], [["initial", "queued from tool"]]
+        else:
+            expected_status, expected_output = "[t3] exit=1", b"initial complete"
+            expected_ids, extra_users = [], []
+        print(f"initial direct publisher on a fresh Maildir: {outcome}", flush=True)
+        # RFC-ASSERT §4.3-84
+        self.assertEqual((proc.returncode, proc.stdout, tool["text"].splitlines()[0],
+                          [p.name for p in (inbox / "done").iterdir()],
+                          [i for row in self.records(self.wal) for i in row.get("message_ids", [])]),
+                         (0, expected_output, expected_status, expected_ids, expected_ids), proc.stderr)
+        users = [[single_mail_body(row["text"]) for row in call["ir"] if row.get("role") == "user"] for call in calls]
+        # RFC-ASSERT §4.3-84
+        self.assertEqual(users, [["initial"], ["initial"]] + extra_users)
+        modes = {name: (inbox / name).stat().st_mode for name in ("tmp", "new", "cur", "done")}
+        # RFC-ASSERT §4.3-85
+        self.assertEqual({name: (stat.S_ISDIR(mode), stat.S_IMODE(mode)) for name, mode in modes.items()},
+                         dict.fromkeys(("tmp", "new", "cur", "done"), (True, 0o700)))
 
     # RFC §3.4-19 — 已设置错误的父 ANIX_INBOX，工具仍收到实际 --inbox 的绝对路径并能用它回投。
     # RFC §4.3-46 — 独立工具用公共 anix send 回投，常驻 Core 从同一 Maildir 读取该消息。
