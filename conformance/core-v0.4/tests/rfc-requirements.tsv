@@ -254,6 +254,10 @@
 5.2-50	checkpoint` 作为分支上的压缩屏障	恢复真实检查点的各个完整行边界，拒绝首次调度只拥有部分新窗口的情况	!test_partial_checkpoint_cannot_dispatch_a_half_rebuilt_context #19
 5.2-51	WAL 崩溃落盘	压缩后的真实 Provider 读完 IR 后强杀 Core，下一进程还原完整检查点且原字节保持	!test_killed_core_reopens_the_completed_checkpoint
 5.2-55	作为分支上的压缩屏障	真实外部程序在返回摘要后非零退出时，候选内容不会变成 WAL 检查点	!test_external_compactor_has_priority_and_failed_output_cannot_commit
+5.2-57	Append-Only 树状 JSONL	完整末条 JSON 缺换行时，安全拒绝或续写后仍逐行有效，带 LF 和 CRLF 的对照必须可续写	!test_resuming_a_complete_final_record_preserves_jsonl_framing #120
+5.2-58	工具对闭合性	旧线性 WAL 的缺失、重复和孤立结果须在 fsck 被发现，默认恢复仍可舍弃末尾未闭合组	!test_fsck_checks_legacy_tool_closure_before_default_recovery_prunes_it #121
+5.2-59	未闭合 `tool_calls` 严格退出 `2`	同一末端工具组通过公开命令校验，破坏闭合须拒绝选叶并保留较早的闭合线索	!test_explicit_tool_leaves_have_consistent_verdicts_across_wal_commands
+5.2-60	`parent_id`、`type`/`role`	只改被检查点遮蔽的父引用，选定分支摘要须能反映父 ID 的变化	!test_leaf_log_reports_the_parent_behind_the_checkpoint_boundary #75
 5.3-01	丢弃未提交半成品 Turn	第二个工具运行时 SIGINT 退出 130	!test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.3-02	| **`SIGINT`** | 向当前活跃子进程组发送 `SIGTERM`（最多等待 3 秒后 `SIGKILL`），丢弃未提交半成品 Turn，执行 `--notify`（如配置），释放 `flock`，以 **`130`** 退出。 |	观察空闲收件进程在中断后的退出状态与锁释放	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
 5.3-03	| **`SIGTERM`** | 同 `SIGINT` 优雅清理流程，以 **`143`** 退出。 |	观察终止信号的通知、锁释放与退出码	!test_interrupt_and_terminate_notify_and_release_writer_lock

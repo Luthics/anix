@@ -16,6 +16,19 @@ def encode_records(rows):
     return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
 
 
+def tool_group(after, result_ids):
+    node_id = after["id"] + 1
+    turn_id = after["turn_id"] + 1
+    common = {"type": "message", "ts": after["ts"]}
+    request = dict(common, role="assistant", id=node_id, parent_id=after["id"], turn_id=turn_id,
+                   tool_calls=[{"id": label, "name": "shell", "arguments": {"cmd": "printf fixture"}}
+                               for label in ("a", "b")])
+    results = [dict(common, role="tool", id=node_id + offset, parent_id=node_id + offset - 1,
+                    turn_id=turn_id + offset, tool_call_id=label, text=f"recorded result {label}")
+               for offset, label in enumerate(result_ids, 1)]
+    return [request, *results]
+
+
 class TreeWal(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -94,7 +107,7 @@ class TreeWal(unittest.TestCase):
                               marker.encode() in inspected.stdout, excluded.encode() in inspected.stdout),
                              (0, 0, True, False), (checked.stderr, inspected.stderr))
 
-    # RFC §5.2-03 — 两级 fork 各只写一个 branch_base，父文件独占锁保持期间孙分支仍可读取固定祖先并独立追加。
+    # RFC §5.2-03 — 两级 fork 各只写一个 branch_base。祖先持独占锁期间，孙分支仍按固定节点续跑，fsck 和 log 只读同一祖先。
     # RFC §1.4-06 — 公开工具链创建跨文件分叉并续写，源文件加写锁时也可通过分支读取固定祖先。
     def test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks(self):
         self.turn(self.wal, "ROOT")
@@ -118,9 +131,15 @@ class TreeWal(unittest.TestCase):
                 before = [p.read_bytes() for p in (self.wal, child)]
                 # RFC-ASSERT §5.2-03, §1.4-06
                 self.assertEqual(self.turn(grand, "GRAND"), ["ROOT", "CHILD"])
+                tip = self.records(grand)[-1]["id"]
+                grand_prefix = grand.read_bytes()
                 self.success("fsck", grand)
+                inspected = self.success("log", grand, "--leaf", str(tip))
                 # RFC-ASSERT §5.2-03
-                self.assertEqual([p.read_bytes() for p in (self.wal, child)], before)
+                self.assertEqual(([label for label in (b"ROOT", b"CHILD", b"GRAND") if label in inspected],
+                                  b"PARENT-LATER" in inspected, b"CHILD-LATER" in inspected,
+                                  [p.read_bytes() for p in (self.wal, child, grand)]),
+                                 ([b"ROOT", b"CHILD", b"GRAND"], False, False, [*before, grand_prefix]))
 
     # RFC §5.2-04 — 分别提交单独的坏 JSON、非法 UTF-8 和无法识别的记录；fsck 必须报告失败并保留输入字节。
     def test_fsck_rejects_a_file_containing_only_invalid_records(self):
@@ -173,7 +192,7 @@ class TreeWal(unittest.TestCase):
                 self.wal.write_bytes(raw)
                 checked = self.cli("fsck", self.wal)
                 # RFC-ASSERT §5.2-34
-                self.assertEqual((checked.returncode == 0, self.wal.read_bytes()), (valid, raw),
+                self.assertEqual((checked.returncode == 0, self.wal.read_bytes() == raw), (valid, True),
                                  (checked.stdout, checked.stderr))
 
     # RFC §5.2-48 — 普通 session_init 和跨文件 branch_base 都是无父节点的根；仅给根添加 parent_id 后 fsck 必须失败。
@@ -563,6 +582,71 @@ class TreeWal(unittest.TestCase):
                 self.assertEqual((result.returncode == 0, self.wal.read_bytes() == raw), (call_id == "original", True),
                                  (result.stdout, result.stderr))
 
+    # RFC §5.2-58 — 对旧线性 WAL 校验完整、缺失、重复及游离工具结果；普通默认回放仍可丢弃末尾未闭合组。
+    def test_fsck_checks_legacy_tool_closure_before_default_recovery_prunes_it(self):
+        self.turn(self.wal, "old linear answer")
+        initial = self.records(self.wal)
+
+        def legacy(rows):
+            return encode_records({k: v for k, v in row.items() if k not in ("id", "parent_id")} for row in rows)
+
+        groups = [tool_group(initial[-1], ids) for ids in (("a", "b"), ("a",), ("a", "a", "b"), ("foreign",))]
+        cases = [("closed", groups[0], True), ("missing result", groups[1], False),
+                 ("repeated result", groups[2], False), ("orphan result", groups[3][1:], False)]
+        for label, suffix, valid in cases:
+            with self.subTest(group=label):
+                raw = legacy([*initial, *suffix])
+                self.wal.write_bytes(raw)
+                checked = self.cli("fsck", self.wal)
+                # RFC-ASSERT §5.2-58
+                self.assertEqual((checked.returncode == 0, self.wal.read_bytes()), (valid, raw),
+                                 (checked.stdout, checked.stderr))
+
+        incomplete = legacy([*initial, *groups[1]])
+        self.wal.write_bytes(incomplete)
+        recovered = self.turn(self.wal, "linear recovery succeeded")
+        # RFC-ASSERT §5.2-58
+        self.assertEqual((recovered, self.wal.read_bytes().startswith(incomplete),
+                          any(r.get("tool_calls") or r.get("role") == "tool" for r in self.records(self.request))),
+                         (["old linear answer"], True, False))
+
+    # RFC §5.2-59 — 同一活跃工具组分别从 fsck、log、fork 和续跑入口验证，重复、缺失、额外结果不可绕过闭合约束。
+    def test_explicit_tool_leaves_have_consistent_verdicts_across_wal_commands(self):
+        self.turn(self.wal, "closed ancestor")
+        original = self.wal.read_bytes()
+        closed = self.records(self.wal)[-1]
+        for label, ids, valid in (("paired", ("a", "b"), True), ("incomplete", ("a",), False),
+                                  ("duplicate", ("a", "a", "b"), False), ("extra", ("a", "b", "spare"), False)):
+            with self.subTest(group=label):
+                group = tool_group(closed, ids)
+                raw = original + encode_records(group)
+                self.wal.write_bytes(raw)
+                self.request.unlink(missing_ok=True)
+                leaf = str(group[-1]["id"])
+                destination = self.root / f"fork-{label}.wal"
+                checked = self.cli("fsck", self.wal)
+                inspected = self.cli("log", self.wal, "--leaf", leaf)
+                forked = self.cli("fork", self.wal, "--leaf", leaf, "-o", destination)
+                pinned = self.records(destination)[0]["base"] if destination.exists() else None
+                read_only = self.wal.read_bytes() == raw and not self.request.exists()
+                resumed = self.cli("-q", "-c", self.wal, "--leaf", leaf, "case.agent", "--", "selected input")
+                captured = self.records(self.request) if self.request.exists() else []
+                actual_tools = [r["tool_call_id"] for r in captured if r.get("role") == "tool"]
+                codes = [p.returncode for p in (checked, inspected, forked, resumed)]
+                persisted = self.wal.read_bytes()
+                preserved = persisted.startswith(raw) and len(persisted) > len(raw) if valid else persisted == raw
+                # RFC-ASSERT §5.2-59
+                self.assertEqual((codes, read_only, pinned, actual_tools, self.request.exists(), preserved),
+                                 ([0, 0, 0, 0], True, f"{self.wal}#{leaf}", list(ids), True, True) if valid else
+                                 ([1, 2, 2, 2], True, None, [], False, True),
+                                 [p.stderr for p in (checked, inspected, forked, resumed)])
+                if not valid:
+                    # The older closed leaf remains a valid selection of this same file.
+                    older = self.success("log", self.wal, "--leaf", str(closed["id"]))
+                    # RFC-ASSERT §5.2-59
+                    self.assertEqual((b"closed ancestor" in older, b"recorded result" in older, self.wal.read_bytes()),
+                                     (True, False, raw))
+
     # RFC §5.2-25 — 改变实际 Shell 和 fd 1 契约，仅沿选中叶子追加一次 runtime_update，冻结提示和兄弟分支保持独立。
     def test_config_drift_appends_once_to_the_selected_wal_lineage(self):
         self.turn(self.wal, "ROOT")
@@ -627,6 +711,54 @@ class TreeWal(unittest.TestCase):
                 self.assertTrue(all(b"unique-summary" in out for out in outputs))
                 # RFC-ASSERT §5.2-16
                 self.assertNotEqual(outputs[0], outputs[1], "changing all node timestamps must change the summary")
+
+    # RFC §5.2-60 — 固定检查点之后的选支文本和节点 ID，仅改其被遮蔽的父 ID。全树和链路摘要都应反映该变化。
+    def test_leaf_log_reports_the_parent_behind_the_checkpoint_boundary(self):
+        self.turn(self.wal, "old hidden answer")
+        root, system, _, closed = self.records(self.wal)
+        prefix = self.wal.read_bytes()
+        tip = 8103
+        views = []
+        for anchor in (8001, 8007):
+            turn = closed["turn_id"] + 1
+            checkpoint = dict(root, type="checkpoint", id=anchor, parent_id=closed["id"], turn_id=turn)
+            frozen = dict(system, id=tip - 1, parent_id=anchor, text="visible frozen prompt", turn_id=turn)
+            summary = dict(type="message", role="user", id=tip, parent_id=tip - 1, turn_id=turn + 1,
+                           ts=root["ts"], text="visible checkpoint summary")
+            raw = prefix + encode_records([checkpoint, frozen, summary])
+            self.wal.write_bytes(raw)
+            self.success("fsck", self.wal)
+            views.append((self.success("log", self.wal), self.success("log", self.wal, "--leaf", str(tip))))
+            # RFC-ASSERT §5.2-60
+            self.assertEqual((b"visible frozen prompt" in views[-1][1], b"visible checkpoint summary" in views[-1][1],
+                              self.wal.read_bytes()), (True, True, raw))
+        # RFC-ASSERT §5.2-60
+        self.assertNotEqual(views[0][0], views[1][0], "the full tree must reflect the changed parent")
+        # RFC-ASSERT §5.2-60
+        self.assertNotEqual(views[0][1], views[1][1], "the selected lineage must reflect the changed parent")
+
+    # RFC §5.2-57 — 末尾 JSON 完整时分别给出 LF、CRLF、无换行与仅 CR。获准续写须保留前缀且新文件仍通过 fsck。
+    def test_resuming_a_complete_final_record_preserves_jsonl_framing(self):
+        self.turn(self.wal, "完整 EOF 记录 λ")
+        source = self.wal.read_bytes()
+        for label, raw, terminated in (("LF", source, True), ("CRLF", source.replace(b"\n", b"\r\n"), True),
+                                       ("no delimiter", source[:-1], False), ("bare CR", source[:-1] + b"\r", False)):
+            with self.subTest(ending=label):
+                self.wal.write_bytes(raw)
+                self.request.unlink(missing_ok=True)
+                before = self.cli("fsck", self.wal)
+                resumed = self.cli("-q", "-c", self.wal, "case.agent", "--", "next input")
+                after = self.cli("fsck", self.wal)
+                persisted = self.wal.read_bytes()
+                history = self.records(self.request) if self.request.exists() else []
+                retained = [r["text"] for r in history if r.get("role") == "assistant"]
+                complete = (resumed.returncode, after.returncode, self.request.exists(),
+                            retained, persisted.startswith(raw), len(persisted) > len(raw))
+                recovered = (not terminated or before.returncode == 0) and complete == (0, 0, True, ["完整 EOF 记录 λ"], True, True)
+                rejected = resumed.returncode == 1 and not history and persisted == raw
+                # RFC-ASSERT §5.2-57
+                self.assertTrue(recovered or (not terminated and rejected),
+                                (before.returncode, complete, resumed.stderr, after.stderr))
 
     # RFC §5.2-17 — 保留有效前缀，在最后一个真实 JSON 节点的每个内部字节位置截断，逐次检查恢复和 fsck。
     def test_every_byte_cut_in_the_final_wal_record_fails_without_mutation(self):
