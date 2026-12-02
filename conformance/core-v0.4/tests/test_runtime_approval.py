@@ -52,6 +52,42 @@ print("wrapped peer ran")
         return [self.binary, "-q", "-c", self.wal, "--no-compact", "--notify", self.root / "notify",
                 "--notify-id", "approval-cycle"]
 
+    @staticmethod
+    def policy_is_running(marker):
+        try:
+            os.kill(int(marker.read_text()), 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait_for_policy_reap(self, marker):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if marker.exists() and not self.policy_is_running(marker):
+                return
+            time.sleep(0.02)
+        self.fail(f"decider was not reaped after writing {marker.name}")
+
+    def run_with_retained_decider_pipe(self, env, marker, release):
+        argv = [*self.core_argv(), self.agent, "--", "approval request"]
+        with subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                self.wait_for_policy_reap(marker)
+                before_release = proc.wait(timeout=3.5)
+            except subprocess.TimeoutExpired:
+                before_release = None
+            finally:
+                # Keep the helper's EOF outside the deadline, and always release it before cleanup.
+                release.touch()
+                try:
+                    stdout, stderr = proc.communicate(timeout=6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate(timeout=3)
+                    raise
+        return before_release, proc.returncode, stdout, stderr
+
     @contextmanager
     def approval_terminal(self):
         helper = Path(__file__).resolve().parents[3] / "tests/terminal_fixture.py"
@@ -148,9 +184,20 @@ print("wrapped peer ran")
                                   False, ["approval request", "after interrupt"]), (terminal_output, resumed.stderr))
 
     # RFC §5.4-13 — 包装器因显式硬拒绝或没有控制终端请求介入时，Core 以 75 终止，不派发后续推理。
+    # RFC §5.4-14 — 已实际读取请求的裁决进程超过期限会被回收，Core 同样以 75 终止。
     # RFC §R4-08 — 缺少 /dev/tty 或 deny --fail-on-deny 时均不启动被包装的 Shell。
     def test_hard_approval_denial_stops_core_before_the_next_provider_request(self):
-        cases = (("--mode", "deny", "--fail-on-deny"), ("--mode", "ask"))
+        decider = self.root / "slow-policy"
+        decider.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+sys.stdin.buffer.read()
+Path("slow-policy-pid").write_text(str(os.getpid()))
+time.sleep(12)
+""")
+        decider.chmod(0o700)
+        timeout_gate = ("--mode", "ask", "--decider", decider, "--decider-timeout", "2")
+        cases = (("--mode", "deny", "--fail-on-deny"), ("--mode", "ask"), timeout_gate)
         for gate in cases:
             with self.subTest(gate=gate):
                 self.calls.unlink(missing_ok=True)
@@ -167,12 +214,54 @@ print("wrapped peer ran")
                 notice, = (self.root / "notify/new").iterdir()
                 headers, _ = envelope(notice)
                 notice.unlink()
-                # RFC-ASSERT §5.4-13, §R4-08
+                # RFC-ASSERT §5.4-13, §5.4-14, §R4-08
                 self.assertEqual((result.returncode, result.stdout, len(self.records(self.calls)), started,
                                   self.observation.exists(), cycle["exit_code"], headers.get("Anix-Exit-Code"),
                                   headers.get("Anix-In-Reply-To")),
                                  (75, b"", 1, ["approval-test"], False, 75, "75", "approval-cycle"),
                                  result.stderr)
+                if gate == timeout_gate:
+                    marker = self.root / "slow-policy-pid"
+                    # RFC-ASSERT §5.4-14
+                    self.assertTrue(marker.exists() and not self.policy_is_running(marker))
+
+    # RFC §6.1-12 — 通过真实 Core 核对已退出裁决器的三种结果是否进入预期工具链、Provider 和通知。
+    # RFC §R4-09 — 对比已关闭诊断管道、助手保留 stdout、助手保留 stderr。裁决超时不能取决于助手退出。
+    def test_completed_decider_does_not_wait_for_inherited_diagnostic_handles(self):
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/approval_decider.py"
+        decider = self.root / "approval-decider"
+        decider.write_text(f"#!{sys.executable}\n" + fixture.read_text())
+        decider.chmod(0o700)
+        command = "candidate with UTF-8 参数"
+        approved_call = {"args": ["prefix value", "-c", command], "cwd": str(self.root)}
+        gate_abort = (75, b"", 1, None, [], "75")
+        outcomes = {0: (0, b"provider finished", 2, approved_call, ["wrapped peer ran"], "0"),
+                    1: (0, b"provider finished", 2, None, ["fixture policy refused"], "0"),
+                    2: gate_abort}
+        for stream in ("closed", "stdout", "stderr"):
+            for verdict in (0, 1, 2):
+                with self.subTest(stream=stream, verdict=verdict):
+                    for path in (self.wal, self.calls, self.observation):
+                        path.unlink(missing_ok=True)
+                    label = f"{stream}-{verdict}"
+                    marker, release = (self.root / f"{label}.pid", self.root / f"{label}.release")
+                    env = dict(self.env, FIXTURE_STREAM=stream, FIXTURE_VERDICT=str(verdict),
+                               FIXTURE_PID=str(marker), FIXTURE_RELEASE=str(release))
+                    self.prepare_core_approval(command, "--mode", "ask", "--decider", decider, "--decider-timeout", "2")
+                    before_release, code, stdout, stderr = self.run_with_retained_decider_pipe(env, marker, release)
+                    calls = self.records(self.calls)
+                    reply_lines = [row["text"].splitlines()[-1] for row in calls[-1]["ir"] if row.get("role") == "tool"]
+                    wrapped = json.loads(self.observation.read_text()) if self.observation.exists() else None
+                    notice, = (self.root / "notify/new").iterdir()
+                    headers, _ = envelope(notice)
+                    notice.unlink()
+                    # Until §R4 specifies the missing EOF policy, permit an explicit Core gate abort as well.
+                    allowed = [outcomes[verdict]] if stream == "closed" else [outcomes[verdict], gate_abort]
+                    # RFC-ASSERT §6.1-12
+                    self.assertIn((code, stdout, len(calls), wrapped, reply_lines, headers.get("Anix-Exit-Code")),
+                                  allowed, stderr)
+                    # RFC-ASSERT §R4-09
+                    self.assertEqual(before_release, code, f"Core exited only after the {stream} helper was released")
 
     # RFC §6.1-04 — 通过实际 Core 调用包装器，模型收到放行时的真实工具输出或拒绝诊断和状态锚点。
     # RFC §R4-02 — deny 默认只允许显式白名单，开启 --fail-on-deny 的独立包装器对同一拒绝项返回 75。

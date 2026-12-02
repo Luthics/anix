@@ -285,6 +285,7 @@
 5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
 5.4-12	Provider 超时	oneshot 进程带合法终结帧仍非零退出时，非超时错误映射为 1，超时状态映射为 124	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
 5.4-13	Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入	实际审批器的硬拒绝和无控制终端都使 Core 只调用一次 Provider 并投递 75	!test_hard_approval_denial_stops_core_before_the_next_provider_request #77
+5.4-14	返回退出码 `75` 请求挂起/外部介入	外部裁决程序达到期限被回收，Core 以 75 退出且 Provider 只有一次请求	!test_hard_approval_denial_stops_core_before_the_next_provider_request
 6.1-01	1. **调用形式**：`<program> <prefix_args...> -c "<cmd>"`，工作目录为当前 `cwd`，独立进程组（`setpgid(0, 0)`）。	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	* 若 Shell 包装器返回 `75`（`EX_TEMPFAIL`），由包装器策略决定是否透传为工具错误或由外部包装器自身拦截；若子进程返回 `124` 则置 `is_error = true`。	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock #77
 6.1-03	2. **环境与 FD 映射**：严格遵循 §3.4 与 §4.2（清空 `ANIX_*`，注入白名单、`$ANIX_INBOX`（若常驻）、`$ANIX_OUT`（若 `output=explicit`）、`$ANIX_ERR`、`$ANIX_CTL`、`$ANIX_TOOL_ARGS` 与可选 `$ANIX_EXEC_TIMEOUT_SEC`/`$ANIX_EXEC_KILL_ON_TIMEOUT`）。	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
@@ -296,6 +297,7 @@
 6.1-09	调用形式	包装器放行后实际启动的下游收到原工作目录、固定参数和原始 Unicode 命令	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
 6.1-10	内核向模型暴露单一通用工具	与公开工具名不匹配或禁用 Shell 时，离线 Provider 不能调度本地 Shell	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
 6.1-11	`<program> <prefix_args...> -c "<cmd>"`	前台管道中真实审批通过后才向下游发送原 argv，人工拒绝的原因按工具结果回喂	!test_manual_approval_accepts_input_under_core_job_control #127
+6.1-12	捕获输出拼接	裁决进程的退出状态实际控制工具执行、Provider 反馈和门禁通知	!test_completed_decider_does_not_wait_for_inherited_diagnostic_handles #129
 6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -414,7 +416,7 @@ R1-05	* 用任意语言（Python / Go / Node / Rust）编写的自定义驱动�
 R1-06	* 覆写或屏蔽 `hooks/pre-context.d/` 下的 `20-skills`、`30-tips`。	实际自定义钩子改写系统正文两次，外部策略可取代默认提示补充	!test_core_only_binary_composes_independent_posix_strategies
 R2-01	| **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |	用户 PATH 中的公开入口运行实际版本命令并保留原有文件	!test_source_and_release_installers_publish_the_fhs_layout
 R2-02	| **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |	msh 可执行文件安装到私有组件目录	!test_source_and_release_installers_publish_the_fhs_layout
-R2-03	| **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |	审批包装器安装到同一私有目录	!test_source_and_release_installers_publish_the_fhs_layout
+R2-03	| **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |	审批包装器安装到同一私有目录	!test_source_and_release_installers_publish_the_fhs_layout #130
 R2-04	| **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过同目录 BusyBox 软链 `anix-provider-{openai-responses,openai-compat,anthropic}` 自动分流方言。 |	Provider 三种软链都解析到同一可执行文件	!test_source_and_release_installers_publish_the_fhs_layout
 R2-05	| **`aview`、`aclr`、`aplan`** | `~/.local/libexec/anix/tools/` | 模型侧显式工具（通过 `$ANIX_CTL` 与 `anix` 通信）；由 `anix` 运行时前置注入子进程 `$PATH`。 |	三种参考工具安装到私有工具目录	!test_source_and_release_installers_publish_the_fhs_layout
 R2-06	| **`20-skills`、`30-tips`** | `~/.config/anix/hooks/pre-context.d/` | 独立 `pre-context.d/` 可执行钩子脚本（与内置 `builtin-tips/` 一并安装），遵循 POSIX `StrictModes`。 |	两个默认前置钩子可执行且不可由组和其他用户写入	!test_source_and_release_installers_publish_the_fhs_layout
@@ -438,6 +440,7 @@ R4-05	* **调用格式**：`anix-approve [--mode ask|auto|deny] [--safe-cmd <PRE
 R4-06	审批策略已从 Layer 1 内核移出，作为独立的可组合 POSIX 包装器存在：	独立审批包装器由 Shell 链启用，实际允许和拒绝会返回不同工具结果	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
 R4-07	打开 `/dev/tty` 提供 `[y/n/e]` 交互	通过 Core 包装链的前台终端能接收 y 和 n 并正确交回终端	!test_manual_approval_accepts_input_under_core_job_control #127
 R4-08	无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`	硬拒绝与没有控制终端的 ask 都阻止被包装的 Shell 启动	!test_hard_approval_denial_stops_core_before_the_next_provider_request
+R4-09	[--decider-timeout <SEC>]	裁决程序已经退出时，限制对助手仍持有的 stdout 或 stderr 的等待	!test_completed_decider_does_not_wait_for_inherited_diagnostic_handles #129
 R5-01	* **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
 R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
 R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
