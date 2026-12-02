@@ -298,6 +298,45 @@ if os.environ["ANIX_PROVIDER_MODE"] == "oneshot" and frames[-1]["type"] == "erro
         self.assertEqual([(e["type"], e.get("code"), e.get("partial_text")) for e in events],
                          [("provider_error", "missing_done_event", "abandoned EOF text"), ("llm_response", None, None)])
 
+    # RFC §8.2-21 — 按保留的 v0.3 用量契约比较重试成功、最终失败两种情况；凡已上报的尝试都计入本次运行。
+    # RFC §5.1-16 — 成功回答的上下文水位只来自该回答的 input + output，历史助理记录也只保存成功请求的计数。
+    # RFC §8.4-27 — 对照每个尝试的失败或成功 Trace，把各自五项原值与 run_end 区分。
+    def test_retry_usage_counts_both_attempts_without_inflating_the_context(self):
+        self.make_oneshot_errors_exit_nonzero()
+        first = dict(input_tokens=17, output_tokens=7, cached_tokens=9, cache_write_tokens=3, reasoning_tokens=5)
+        last = dict(input_tokens=23, output_tokens=11, cached_tokens=13, cache_write_tokens=2, reasoning_tokens=4)
+        total = {key: first[key] + last[key] for key in first}
+        retryable = {"type": "error", "code": "busy", "message": "retry accounted attempt", "retryable": True}
+        permanent = {"type": "error", "code": "denied", "message": "stop after usage", "retryable": False}
+        success = [{"type": "text_delta", "text": "accounted response"}, {"type": "done", "finish_reason": "stop"}]
+        for mode in ("coprocess", "oneshot"):
+            for succeeds in (False, True):
+                with self.subTest(mode=mode, succeeds=succeeds):
+                    self.configure_mode(mode)
+                    self.wal.unlink(missing_ok=True)
+                    (self.root / "responses.json").write_text(json.dumps([
+                        [{"type": "usage", **first}, retryable],
+                        [{"type": "usage", **last}, *(success if succeeds else [permanent])],
+                    ]))
+                    result = self.invoke("-q", "--no-compact", "-c", self.wal)
+                    events = self.records(self.trace)
+                    end, = [e for e in events if e["type"] == "run_end"]
+                    responses = [(e["type"], e.get("usage")) for e in events
+                                 if e["type"] in ("provider_error", "llm_response")]
+                    # RFC-ASSERT §8.4-27
+                    self.assertEqual((result.returncode, responses, len(self.records(self.calls))),
+                                     (0 if succeeds else 1,
+                                      [("provider_error", first), ("llm_response" if succeeds else "provider_error", last)], 2))
+                    rows = [r.get("usage") for r in self.records(self.wal) if r.get("role") == "assistant"]
+                    if succeeds:
+                        # RFC-ASSERT §5.1-16
+                        self.assertEqual((end["context"]["tokens"], rows),
+                                         (last["input_tokens"] + last["output_tokens"], [last]))
+                    # RFC-ASSERT §8.2-21
+                    self.assertEqual((end["usage"], end["session_usage"], rows),
+                                     (total, total, [last] if succeeds else []),
+                                     f'run usage={end["usage"]}, session usage={end["session_usage"]}, expected={total}')
+
     # RFC §8.2-18 — v0.4 §8.2 保留 opaque 归属。对同一叶先续跑原 Provider，再换独立 Provider；正文仍须可见。
     # RFC §5.2-41 — 新 Provider 的分叉续跑与原日志前缀隔离，旧助理节点的原始不透明对象保持不变。
     def test_switching_providers_keeps_transcript_without_foreign_opaque(self):
