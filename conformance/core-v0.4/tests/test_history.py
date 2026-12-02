@@ -830,6 +830,70 @@ with socket.socket(socket.AF_UNIX) as gate:
                                  (["外部结果"], False, False, b"continued", True) if name == "success"
                                  else ([], True, True, b"continued", True))
 
+    # RFC §5.1-34 — #42 的第一轮工具直接发布 t1 的无摘要帧。相同历史分别交给外部程序与内置摘要 Provider，核对实际路由和 fold。
+    # RFC §8.1-16 — 在两个压缩入口读取完整 JSONL，检查头部、t1 用户、t2 调用、t3 结果的原文、顺序与关联 ID；额外指令另作观察。
+    def test_first_tail_fold_records_the_instruction_actually_sent_to_each_compactor(self):
+        self.mask_contract_hook()
+        self.script({"shell": "/bin/sh"}, prompt="frozen prefix outside the tail")
+        command = 'cat control.jsonl > "$ANIX_CTL"'
+        (self.root / "control.jsonl").write_text('{"op":"fold","from_turn":1}\n')
+        replies = self.root / "responses.json"
+        compact_input = self.root / "compact-input"
+        measured = []
+        for backend in ("external", "provider"):
+            with self.subTest(backend=backend):
+                compact_input.unlink(missing_ok=True)
+                if backend == "external":
+                    self.use_external_compactor("computed")
+                else:
+                    self.configure(extra='[compact]\nprovider="second"')
+                responses = [tool_frames(command, "publish"), text_frames("normal answer")]
+                if backend == "provider":
+                    responses.insert(1, text_frames("computed"))
+                replies.write_text(json.dumps(responses))
+                wal = self.root / (backend + ".wal")
+                result = self.success("-q", "-c", wal, "--no-compact", args=("start tail",))
+                requests = self.records(self.calls)
+                folds = [(r["from_turn"], r["summary"]) for r in self.records(wal) if r["type"] == "fold"]
+                # RFC-ASSERT §5.1-34
+                self.assertEqual(([c["provider_bin"] for c in requests], compact_input.exists(), folds, result.stdout),
+                                 (["first", "first"] if backend == "external" else ["first", "second", "first"],
+                                  backend == "external", [(1, "computed")], b"normal answer"))
+                final_messages = requests[-1]["ir"][1:]
+                # RFC-ASSERT §5.1-34
+                self.assertEqual(([m["text"] for m in final_messages if m["role"] == "system"],
+                                  [m["role"] for m in final_messages], "computed" in final_messages[-1]["text"]),
+                                 (["frozen prefix outside the tail"], ["system", "user"], True))
+                ir = self.records(compact_input) if backend == "external" else requests[1]["ir"]
+                header, messages = ir[0], ir[1:]
+                expected_header = {"ir_version": 1, "type": "header", "tools": [],
+                                   "meta": {"stderr_mode": "explicit", "cwd": str(self.root)}}
+                expected_tail = [
+                    {"role": "user", "turn_id": 1, "text": "start tail"},
+                    {"role": "assistant", "turn_id": 2,
+                     "tool_calls": [{"id": "publish", "name": "shell", "arguments": {"cmd": command}}]},
+                    {"role": "tool", "turn_id": 3, "tool_call_id": "publish", "text": "[t3] exit=0\n"},
+                ]
+                ids = {(m["role"], m["turn_id"]) for m in expected_tail}
+                original = [m for m in messages if (m["role"], m["turn_id"]) in ids]
+                extra = [m for m in messages if (m["role"], m["turn_id"]) not in ids]
+                # Compare required values while permitting additional fields on a valid IR message.
+                # The issue observation below also compares the entire header and history, so an
+                # instruction added to an existing record will not be reported as an identical wire.
+                # RFC-ASSERT §8.1-16
+                self.assertEqual(({k: header[k] for k in ("type", "ir_version", "tools")},
+                                  header["meta"]["stderr_mode"], header["meta"]["cwd"],
+                                  [{k: actual.get(k) for k in expected}
+                                   for actual, expected in zip(original, expected_tail, strict=True)]),
+                                 ({"type": "header", "ir_version": 1, "tools": []}, "explicit", str(self.root), expected_tail))
+                self.assertNotIn("frozen prefix outside the tail", json.dumps(ir, ensure_ascii=False))
+                identical = header == expected_header and original == expected_tail
+                extras = "、".join(f'{m["role"]}(t{m["turn_id"]}) {m.get("text", "")[:100]}' for m in extra) or "无"
+                label = "外部程序" if backend == "external" else "内置 Provider"
+                measured.append(f"{label}收到的头及三条历史{'与本组输入一致' if identical else '含其他字段或值'}，额外消息 {extras}")
+        self.issue_observations = {42: "。 ".join(measured)}
+        print(self.issue_observations[42], flush=True)
+
     # RFC §5.1-13 — 真实 aclr 请求落在 checkpoint 以前或当前工具 turn 之后时，Core 拒绝产生 fold。
     # RFC §5.2-30 — 同一检查点后的首个合法 turn 可折叠；已冻结前缀和旧 WAL 字节保持原样。
     def test_aclr_fold_rejects_ranges_outside_the_current_checkpoint(self):

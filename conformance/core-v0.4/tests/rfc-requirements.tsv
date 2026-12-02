@@ -238,7 +238,7 @@
 5.1-09	刷新冻结 `system_context`	Maildir 控制信重跑钩子，后续输入采用变化后的系统前缀	!test_maildir_compact_command_refreshes_context_before_later_input
 5.1-10	1. **Turn ID 锚点规则**：活跃分支维护单调递增 `turn_id`（从 `1` 开始）；工具输出由内核统一拼接 `[t<turn_id>] exit=<code>\n` 锚点。	真实工具回喂的输出分别绑定各自递增的 turn_id	!test_trace_brackets_two_real_tools_between_provider_requests
 5.1-11	含可选 `fold_usage	两次对同一范围折叠时摘要用量和已剪除窗口各记录一次	!test_nested_aclr_folds_preserve_usage_once_per_selected_branch
-5.1-12	优先 `[compact].bin	外部摘要程序优先于配置的第二 Provider，传入纯尾部及其闭合工具对	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary #42
+5.1-12	优先 `[compact].bin	外部摘要程序优先于配置的第二 Provider，传入纯尾部及其闭合工具对	!test_aclr_external_compactor_receives_the_tail_and_must_return_a_summary
 5.1-13	边界校验	跨 checkpoint 或超出当前工具轮的真实 -t 请求不折叠，工具反馈显示校验失败	!test_aclr_fold_rejects_ranges_outside_the_current_checkpoint #3
 5.1-14	活跃分支维护单调递增	缺少正整数 turn ID 的参考 CLI 拒绝写入控制帧	!test_aclr_rejects_invalid_turn_syntax_before_publishing_a_frame
 5.1-15	3. **显式压缩与尾部折叠控制帧语义（通过 `$ANIX_CTL`）**：	实际 Shell 分别发送全量压缩与尾部折叠帧，观察真实 checkpoint 和 fold	!test_aclr_control_frame_commits_checkpoint_before_next_inference !test_tail_fold_realigns_tool_pair_preserves_prefix_and_keeps_old_leaf
@@ -260,6 +260,8 @@
 5.1-31	活跃分支维护单调递增 `turn_id`	普通助理消息已占据最大值，默认、显式选叶及跨文件续跑不能复用锚点发起下一轮	!test_exhausted_turn_anchor_stops_only_its_selected_lineage #18
 5.1-32	边界校验 + 工具对闭合对齐后	同一工具中两条独立合法的折叠分别单发核对 t3 对齐至 t2、t1 保持，合发时逐个检查实际节点的祖先和摘要	!test_two_valid_fold_frames_in_one_tool_agree_with_trace_and_replayed_history #40
 5.1-33	省略 `summary` 自动摘要	实际压缩器记录调用和输入，核对自动摘要恰调用一次并写入返回值、手工摘要完整保留	!test_fold_summary_wire_values_match_compactor_calls_and_committed_text #41
+5.1-34	省略 `summary` 自动摘要	首轮工具请求从 t1 自动折叠，在两种压缩路径核对实际摘要来源和落盘结果	!test_first_tail_fold_records_the_instruction_actually_sent_to_each_compactor #42
+5.1-35	优先 `[compact].bin	同一历史和阈值选择两种摘要后端，对照真实输入、checkpoint 及下一次普通推理	!test_full_compaction_prompt_sources_report_validation_and_wire_delivery #116
 5.2-01	`anix` 本体不维护中心化数据库；`-c <file>` 采用单文件 **Append-Only 树状 JSONL（Tree WAL）** 格式。	兄弟分支交替恢复时旧字节不变且历史隔离	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-02	* 新建 WAL 中每条事件携带文件级严格单调递增的 `id`（`uint64 >= 1`）与可选 `parent_id`（`1 <= parent_id < id`，根节点省略）；	验证实际写入的节点拓扑	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-03	* 逆读 `<DST_WAL>` 到达 `branch_base` 时，内核以**只读无写锁**方式打开 `base` 指向的 `<SRC_WAL>` 并从 `<leaf_id>` 继续沿 `parent_id` 逆读父链（支持多级 `branch_base` 链，内置环检测防死循环）；	跨文件两级历史引用支持父文件被锁时的独立追加	!test_two_level_fork_replays_pinned_ancestors_under_parent_writer_locks !test_multifile_replay_preserves_v1_extensions_and_rejects_a_future_ancestor !test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
@@ -391,6 +393,7 @@
 7.1-03	# provider = "openai-responses"	以两种独立离线驱动核对摘要 Provider 和模型的缺省及覆写路由	!test_builtin_compactor_routes_the_full_window_to_the_configured_provider
 7.1-05	# prompt = "..."	内联摘要指令的边缘空白和多字节原文只进入摘要请求	!test_builtin_compactor_uses_inline_and_home_file_prompts_only_for_the_summary
 7.1-06	# prompt_file = "~/.config/anix/compact.prompt.md"	HOME 下的摘要提示文件与同内容的内联提示产生等价摘要请求	!test_builtin_compactor_uses_inline_and_home_file_prompts_only_for_the_summary
+7.1-07	# prompt_file = "~/.config/anix/compact.prompt.md"	分别配置内联、存在或缺失的文件与二者并存；记录拒绝阶段和程序实际收到的提示，并验证启动失败无副作用	!test_full_compaction_prompt_sources_report_validation_and_wire_delivery #116
 7.2-01	1. **`pre-context.d/`**（核心）：会话启动与全量 `compact` 重建系统前缀前执行；按 ASCII 字典序合并内置 `00-posix-runtime` 与目录内 `+x` 外部脚本；同名 0 字节文件或指向 `/dev/null` 的软链用于屏蔽。	检查两个外部上下文钩子及四个真实发行钩子的执行顺序与掩码	!test_pre_context_order_and_builtin_override_or_masks !test_runtime_hooks_run_in_order_and_gate_on_enabled_shell
 7.2-02	2. **`pre-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：调用 `shell` 包装链之前执行，通过单行 JSON `stdin` 与环境变量（`ANIX_HOOK_EVENT`/`ANIX_TOOL_CMD`/`ANIX_TURN_ID`/`ANIX_MODEL`/`ANIX_PROVIDER`/`ANIX_SESSION_ID`/`ANIX_WAL`）传入上下文；退出 `0` 放行（非空 `stdout` 可改写命令），退出 `126` 软拒绝并回喂模型，退出 `75`/其他非零/超时 Fail-Closed 中止（退出 `75`）。	以钩子读取的真实 JSON、环境及工具输出来验证改写	!test_pre_and_post_tool_json_env_rewrite_and_feedback
 7.2-03	3. **`post-tool.d/`**（可选，目录不存在或为空时零 fork 跳过）：`shell` 执行完成后执行，额外注入 `ANIX_TOOL_EXIT` 与截断至 32 KiB 的 `output`；退出 `0` 且非空 `stdout` 以 `<hook_feedback>` 追加回喂模型；非零或超时 Fail-Open 记 `warning`（不中止会话）。工具钩子默认超时 `10s`（可设 `ANIX_HOOK_TIMEOUT_SEC`）。	核实后置钩子的输入、退出码和反馈在下一轮的实际内容	!test_pre_and_post_tool_json_env_rewrite_and_feedback
@@ -421,6 +424,7 @@
 8.1-13	工具调用严格闭合	实际自动摘要请求包含同组所有配对结果，后续普通请求仅保留折叠摘要	!test_fold_preserves_complete_tool_groups_in_summary_and_history #133
 8.1-14	工具调用严格闭合	同一批次的 126 拒绝和后一项成功都形成有正确 ID 的工具对，落盘后从另一个进程回放	!test_pre_tool_denial_and_abort_control_remaining_calls_and_wal
 8.1-15	`turn_id` 非降序	在 uint64 末端交叉比对真实两轮 Provider 请求、WAL 工具结果、十进制锚点及调用关联	!test_fork_uses_the_last_four_turn_ids_for_one_complete_tool_exchange
+8.1-16	工具调用严格闭合	逐字段核对摘要 IR 的头行与用户、调用、结果三条历史，另列整个输入有无额外指令	!test_first_tail_fold_records_the_instruction_actually_sent_to_each_compactor #42
 8.2-01	* 保持 `coprocess`（默认）与 `oneshot` 两种模式、公共环境变量（`ANIX_PROVIDER_BASE_URL`/`ANIX_PROVIDER_API_KEY`/`ANIX_PROVIDER_TIMEOUT_SEC`/`ANIX_MODEL`/`ANIX_PROVIDER_MODE`/`ANIX_SESSION_ID`）、包含式 5 字段 `usage`、`opaque` 状态透传与重试归属契约不变。	检查默认常驻与显式一次性模式的实例复用、六个环境字段及请求格式	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume #100
 8.2-02	包含式 5 字段	缓存及推理的子计数独立持久化，最终汇总不重复累计	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume
 8.2-03	`opaque` 状态透传	原样恢复不透明 JSON 到同进程的后续轮及跨进程续跑	!test_both_adapter_modes_preserve_routing_usage_and_opaque_across_wal_resume

@@ -79,6 +79,85 @@ class Compaction(OfflineApp):
                                   any(prompt in r.get("text", "") for r in normal["ir"] + stored)),
                                  ("second", "user", prompt, False))
 
+    # RFC §7.1-07 — #116 在同一份历史上交叉配置内联、可读文件、缺失文件和两种并存。启动即拒绝时不得启动驱动、压缩器或改写 WAL。
+    # RFC §5.1-35 — 同一阈值分别触发外部和内置摘要。成功时对照所选程序的完整 stdin、返回的摘要、持久化检查点和普通推理。
+    def test_full_compaction_prompt_sources_report_validation_and_wire_delivery(self):
+        self.mask_contract_hook()
+        self.script(prompt="ordinary frozen system")
+        self.respond(text_frames("seed assistant"))
+        self.success("-q", "-c", self.wal, "--no-compact", args=("seed user",))
+        seed = self.wal.read_bytes()
+        inline, file_text = "INLINE_SENTINEL_116", "FILE_SENTINEL_116"
+        (self.root / "present.txt").write_text(file_text)
+        compactor = self.root / "summarize"
+        compactor.write_text("#!/bin/sh\ncat > external-input\nprintf external-summary\n")
+        compactor.chmod(0o700)
+        external_input = self.root / "external-input"
+        inline_option = f'prompt="{inline}"'
+        present, missing = 'prompt_file="~/present.txt"', 'prompt_file="~/missing.txt"'
+        variants = (("无配置提示", []), ("内联", [inline_option]), ("文件", [present]), ("缺失文件", [missing]),
+                    ("内联+文件", [inline_option, present]), ("内联+缺失文件", [inline_option, missing]))
+        outcomes = []
+        for external in (True, False):
+            observed = []
+            for name, prompt_config in variants:
+                with self.subTest(external=external, prompt=name):
+                    self.wal.write_bytes(seed)
+                    external_input.unlink(missing_ok=True)
+                    settings = ["[compact]", 'provider="second"', *prompt_config]
+                    if external:
+                        settings.append(f"bin={json.dumps(str(compactor))}")
+                    self.configure(extra="\n".join(settings))
+                    summary = "external-summary" if external else "provider-summary"
+                    responses = [] if external else [text_frames(summary)]
+                    self.respond(*responses, text_frames("final answer"))
+                    result = self.invoke("-q", "-c", self.wal, "--compact-threshold", "1", args=("trigger user",))
+                    calls = self.records(self.calls) if self.calls.exists() else []
+                    wal = self.records(self.wal)
+                    checkpoints = [i for i, r in enumerate(wal) if r["type"] == "checkpoint"]
+                    if not prompt_config or (not external and name in ("内联", "文件")):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    if result.returncode == 2:
+                        self.assertEqual((calls, external_input.exists(), self.wal.read_bytes(), result.stdout,
+                                          b"prompt" in result.stderr), ([], False, seed, b"", True), result.stderr)
+                        disposition = "启动拒绝"
+                        if b"mutually exclusive" in result.stderr:
+                            disposition += "，报告两项互斥"
+                    elif result.returncode:
+                        # A read failure during compaction can follow the triggering user message.
+                        # The previously committed history must survive without a bogus checkpoint.
+                        self.assertEqual((b"prompt" in result.stderr, result.stdout, calls, external_input.exists(),
+                                          checkpoints, self.wal.read_bytes().startswith(seed)),
+                                         (True, b"", [], False, [], True), result.stderr)
+                        disposition = "运行时拒绝"
+                    else:
+                        self.assertEqual([c["provider_bin"] for c in calls],
+                                         ["first"] if external else ["second", "first"])
+                        self.assertEqual(external_input.exists(), external)
+                        captured = self.records(external_input) if external else calls[0]["ir"]
+                        wire = json.dumps(captured, ensure_ascii=False)
+                        earlier = [(r.get("role"), r.get("text")) for r in captured[1:]]
+                        history = [("system", "ordinary frozen system"), ("user", "seed user"),
+                                   ("assistant", "seed assistant"), ("user", "trigger user")]
+                        self.assertEqual([m for m in earlier if m in history], history)
+                        checkpoint, = checkpoints
+                        persisted = wal[checkpoint + 2]
+                        # RFC-ASSERT §5.1-35
+                        self.assertEqual((captured[0]["tools"], persisted["role"], summary in persisted["text"],
+                                          calls[-1]["ir"][-1]["text"], result.stdout, self.wal.read_bytes().startswith(seed)),
+                                         ([], "user", True, persisted["text"], b"final answer", True))
+                        markers = [label for label, marker in (("内联", inline), ("文件", file_text)) if marker in wire]
+                        if not external and name in ("内联", "文件"):
+                            # RFC-ASSERT §7.1-07
+                            self.assertEqual(markers, [name])
+                        normal = json.dumps(calls[-1]["ir"], ensure_ascii=False)
+                        self.assertTrue(all(marker not in normal for marker in (inline, file_text)))
+                        disposition = "收到" + ("和".join(markers) if markers else "零个配置标记")
+                    observed.append(f"{name}={disposition}({result.returncode})")
+            outcomes.append(("外部程序 " if external else "内置 Provider ") + "，".join(observed))
+        self.issue_observations = {116: "。 ".join(outcomes)}
+        print(self.issue_observations[116], flush=True)
+
     # RFC §5.1-26 — 同时配置可用外部程序和摘要 Provider，始终由外部程序处理完整的无工具历史。
     # RFC §5.2-55 — 外部程序非零退出时，候选摘要不进入任何检查点，已提交 WAL 前缀仍可回放。
     def test_external_compactor_has_priority_and_failed_output_cannot_commit(self):
