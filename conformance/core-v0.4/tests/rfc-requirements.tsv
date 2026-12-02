@@ -48,6 +48,7 @@
 3.1-22	* `--notify <MAILDIR>`：进程退出前（覆盖正常退出、`1`、`75`、`124`、`130`、`143`）原子向 `<MAILDIR>` 投递退出状态与本轮最终输出摘要（可配合 `--notify-id <ID>` 写入 `Anix-In-Reply-To` 头以释放调用方 `hold` 租约）。	启动、门禁、超时和信号的通知统一经真实 Maildir，核对 CLI 的关联 ID	!test_notify_for_success_runtime_failure_gate_and_timeout !test_interrupt_and_terminate_notify_and_release_writer_lock
 3.1-23	（默认 `300`；	真实 idle 事件报告默认 300 秒、无租约和无 Provider 调用	!test_unconfigured_inbox_idle_timeout_reports_the_default
 3.1-24	anix send <MAILDIR> [--wait [--timeout <SEC>]]	--timeout 缺少 --wait 或秒数非法时，在创建任何邮件目录前拒绝	!test_invalid_send_timeout_stops_before_creating_either_maildir
+3.1-26	指定秒数超时未获锁以退出码 `124` 退出	超大期限若获准且没有争用，正常加锁和写入；超出实现范围则提前以 2 拒绝	!test_oversized_wal_lock_deadline_does_not_crash_or_create_a_partial_wal #119
 3.2-01	1. **编码与行尾**：文件必须为合法 UTF-8；同时兼容 `\n` 与 `\r\n`。	不同换行输入保留相同 Unicode 正文	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-02	2. **Shebang**：首行以 `#!` 开头时忽略该行。	只忽略首行 shebang，保留正文内标记	!test_prompt_boundary_and_line_endings_reach_the_provider
 3.2-03	3. **YAML Frontmatter**：Shebang 之后（或首行）若出现独占一行的 `---`，则至下一个独占一行的 `---` 之间作为 YAML 1.2 解析；其余文本（去首尾空行）作为 `agent_prompt`。无 `---` 块时全文作为 `agent_prompt`。	无头脚本与含扩展字段脚本均提取正确正文	!test_prompt_boundary_and_line_endings_reach_the_provider
@@ -174,6 +175,7 @@
 4.3-58	收到回复后将正文原样写入自身 `stdout`	全部标准远端退出码和不同的原始正文分别由独立回信递交，等待方逐一转发且清理	!test_waiters_forward_every_standard_remote_exit_code_and_preserve_reply_bytes
 4.3-59	发送方事件驱动等待 `<reply_dir>/new/`	超大等待期限若获准发布仍可收相应退出码和正文，超出实现范围则在发布前返回 2	!test_large_wait_timeout_is_handled_before_publishing_a_request #113
 4.3-60	清理 `<reply_dir>`	已超时的私有目录保持删除，同批另一等待方收到真实应答且两封信均写入 WAL	!test_expired_waiter_does_not_block_another_reply_or_recreate_its_directory
+4.3-63	本轮最终回复/错误摘要	上一轮成功但末轮 Provider 失败时，退出通知应概述本轮错误并携带正确关联与状态	!test_failure_notification_describes_the_current_cycle_instead_of_the_last_success #117
 4.4-01	`00-posix-runtime` 默认内置于 `anix` 二进制中（可被 `hooks/pre-context.d/00-posix-runtime` 覆写或 0 字节 / `/dev/null` 软链屏蔽），在首轮组装冻结 `system_context` 时按 `(output, shell, stderr, tool_name)` 注入极简 `<posix_runtime>` 契约（声明 `fd 1` 输出契约、`$ANIX_OUT`/`$ANIX_ERR`/`$ANIX_CTL` 只写管道、以及如处于 `--inbox` 模式时的 `$ANIX_INBOX` 投递地址）。	在 Provider 冻结提示核实默认注入、替换及两种屏蔽方式	!test_pre_context_order_and_builtin_override_or_masks
 5.1-01	2. **每轮推理前预算检查（有效上下文水位 `T_cur`）**：以活跃窗口最后一条带 `usage` 的存活 `assistant` 的 `input_tokens + output_tokens` 加其后消息 `ceil(bytes / 3)` 估算（无存活 `assistant` 时对整个活跃窗口执行 `ceil(bytes / 3)`）；压缩后或禁用压缩仍 `T_cur > max_tokens` 时以退出码 **`124`** 熔断。	超过硬上限先于 Provider 推理退出 124	!test_context_minimum_and_hard_limit_before_dispatch
 5.1-02	否则使用内置 Provider 压缩器	测量摘要调用与后续推理的工具列表	!test_compaction_threshold_controls_distinct_provider_calls
@@ -235,7 +237,7 @@
 5.2-32	供崩溃重启去重	沿 checkpoint 的实际父链检查 message_ids，并要求恢复后原记录与文件保持不变	!test_cur_recovery_does_not_repeat_a_committed_ancestor_before_a_checkpoint #96
 5.2-33	6. **单遍逆读回放与尾行 Fail-Closed**：	逐个恢复点验证显式选叶接受完整工具对并拒绝尚未闭合的工具批次	!test_default_resume_rewinds_only_incomplete_tool_groups
 5.2-34	* `anix fsck <WAL>`：全量校验 UTF-8、JSON 语法、`ir_version`、单调 `id`、拓扑序 `parent_id < id`、工具对闭合性、`branch_base` 可达性，异常返回非零退出码；	全量 fsck 检出不在活跃父链上的节点编号、父指针错误，并保留磁盘字节	!test_fsck_checks_id_and_parent_constraints_outside_the_active_leaf
-5.2-36	* Tree Mode 沿 `want_id -> parent_id` 单遍逆读，O(1) 跳过兄弟分支；显式 `--leaf <ID>` 对缺失/旧线性格式/分节头/未闭合 `tool_calls` 严格退出 `2`；默认续跑对未闭合 `tool_calls` 执行崩溃自愈并将 `head_id` 回退至最后存活节点；缺失 `id` 的历史线性 WAL 自动回退旧版线性回放。	默认回退只丢弃未闭合工具组，核对真实 IR、下一节点父 ID 与历史前缀	!test_default_resume_rewinds_only_incomplete_tool_groups
+5.2-36	* Tree Mode 沿 `want_id -> parent_id` 单遍逆读，O(1) 跳过兄弟分支；显式 `--leaf <ID>` 对缺失/旧线性格式/分节头/未闭合 `tool_calls` 严格退出 `2`；默认续跑对未闭合 `tool_calls` 执行崩溃自愈并将 `head_id` 回退至最后存活节点；缺失 `id` 的历史线性 WAL 自动回退旧版线性回放。	分别从构造的 WAL 和真实工具中断后的 WAL 默认续跑，核对实际 IR、新节点父 ID 与旧字节	!test_default_resume_rewinds_only_incomplete_tool_groups !test_interrupt_in_the_second_tool_reports_a_reusable_closed_leaf
 5.2-37	5. **`ir_version` 迁移契约**：同一 `ir_version = 1` 内的新增字段必须保持可选前向兼容；若未来升级至 `ir_version = 2`，内核遇到未知主版本必须 Fail-Closed 退出 `2`，并由独立离线迁移工具转换，严禁运行时隐式原地改写旧 WAL。	只修改真实 branch_base 或 checkpoint 的协议版号，fsck 与默认续跑均拒绝	!test_unknown_versions_in_branch_bases_and_checkpoints_fail_closed
 5.2-38	* 首轮写入 `session_init`（`id: 1`）与冻结 `role: "system"`（`id: 2, parent_id: 1`）；Config Drift 在当前分支尾部追加 `runtime_update`；`fold` 通过 `parent_id` 直接回挂祖先节点；`checkpoint` 作为分支上的压缩屏障，跨 `checkpoint` 仍可通过 `--leaf` 回到旧分支。	首条初始化事件和冻结系统消息分别为 id 1 和 2，冻结内容进入实际 Provider	!test_interleaved_siblings_replay_only_the_selected_lineage
 5.2-39	4. **WAL 检查与检视工具链（`anix fsck` / `anix log`）**：	fsck 验证实际多分支 WAL，两次 log 各显示选中叶而排除兄弟分支	!test_interleaved_siblings_replay_only_the_selected_lineage
@@ -265,6 +267,8 @@
 5.3-14	在 `fd 2` 打印路径	最终 Provider 请求进行中收到 SIGUSR2，Core 正常退出前须发布该请求的快照	!test_usr2_during_final_inference_publishes_a_snapshot_before_exit #103
 5.3-19	向当前活跃子进程组发送 `SIGTERM`	外部摘要器通过握手确认已读取请求，Core 收到 SIGINT 或 SIGTERM 后，摘要器处理器应记录收到 SIGTERM	!test_signals_send_term_to_the_active_external_compactor #115
 5.3-20	丢弃未提交半成品 Turn	两种终止信号均不提交部分摘要，进程状态正确，既有 WAL 可续跑	!test_signals_send_term_to_the_active_external_compactor
+5.3-21	向当前活跃子进程组发送 `SIGTERM`	三个阶段的真实钩子均已读取输入，中断 Core 须转发 SIGTERM 并如期完成	!test_sigterm_cancels_an_active_hook_and_releases_the_wal #118
+5.3-22	同 `SIGINT` 优雅清理流程	钩子阶段中断退出 143，发送一次关联通知，随后独立进程可取得 WAL 锁	!test_sigterm_cancels_an_active_hook_and_releases_the_wal
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁和推理预算熔断，跨 Maildir 回传退出码 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch !test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call !test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request

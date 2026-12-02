@@ -151,6 +151,26 @@ class Lifecycle(OfflineApp):
                     # RFC-ASSERT §5.2-10
                     self.assertEqual((self.calls.exists(), self.wal.read_bytes() == prefix), (False, True))
 
+    # RFC §3.1-26 — 极大等锁期限若有效，无争用时立即续跑；若超出实现范围，须用配置错误提前拒绝。
+    def test_oversized_wal_lock_deadline_does_not_crash_or_create_a_partial_wal(self):
+        self.success("-q", "-c", self.wal, args=("preserved input",))
+        prefix = self.wal.read_bytes()
+        for target, previous in ((self.wal, prefix), (self.root / "new.wal", b"")):
+            with self.subTest(target=target.name):
+                result = self.invoke("-q", "-c", target, f"--lock-wait={2**64 - 1}", args=("new input",))
+                after = target.read_bytes() if target.exists() else None
+                calls = self.records(self.calls) if self.calls.exists() else []
+                users = [r["text"] for call in calls for r in call["ir"] if r.get("role") == "user"]
+                if result.returncode == 0:
+                    persisted = after is not None and len(after) > len(previous) and after.startswith(previous)
+                    expected_users = ["preserved input", "new input"] if previous else ["new input"]
+                    expected = (0, b"answer", 1, expected_users, True)
+                else:
+                    persisted = after == (previous or None)
+                    expected = (2, b"", 0, [], True)
+                # RFC-ASSERT §3.1-26
+                self.assertEqual((result.returncode, result.stdout, len(calls), users, persisted), expected, result.stderr)
+
     # RFC §3.1-20 — --idle-timeout 0 的空队列在实际进入 idle 后跨过一秒，不自行退出或触发 Provider。
     # RFC §4.3-39 — 禁用空闲退出时，队列空且无租约也应保持接收进程存活。
     def test_zero_idle_timeout_remains_live_with_no_pending_hold(self):
@@ -449,6 +469,24 @@ print(json.dumps({{"type": "done", "finish_reason": "stop"}}))
                 if case != "success":
                     # RFC-ASSERT §4.3-15
                     self.assertTrue(body.strip(), f"exit {r.returncode} had no error summary")
+
+    # RFC §4.3-63 — 同一常驻运行上一轮成功、下一轮失败时，退出通知须使用末轮错误摘要；退出码和关联 ID 一并验证。
+    def test_failure_notification_describes_the_current_cycle_instead_of_the_last_success(self):
+        previous_answer = "PREVIOUS_SUCCESSFUL_OUTPUT"
+        failure = "CURRENT_PROVIDER_REJECTION"
+        responses = [text_frames(previous_answer),
+                     [{"type": "error", "code": "fixture_rejection", "message": failure, "retryable": False}]]
+        (self.root / "responses.json").write_text(json.dumps(responses))
+        self.start_inbox(args=("successful first input",), options=("--no-compact",))
+        self.send("trigger second input failure")
+        status = self.child.wait(timeout=7)
+        notice, = inbox_files(self.notify)
+        headers, body = notification(notice)
+        # RFC-ASSERT §4.3-63
+        self.assertEqual((status, headers["Anix-Exit-Code"], headers["Anix-In-Reply-To"],
+                          failure.encode() in self.stderr.read_bytes()), (1, "1", "lifecycle", True))
+        # RFC-ASSERT §4.3-63
+        self.assertTrue(body.strip() and body.strip() != previous_answer.encode(), body)
 
     def plan_leases(self, commands, final_replies):
         self.script({"shell": "/bin/sh"})

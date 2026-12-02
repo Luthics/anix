@@ -1,16 +1,19 @@
 3.1-09	`--sandbox[=best-effort|strict]`	Linux 实际系统调用证实 Shell 施加 Landlock，工作目录以外的未授权写入由内核拒绝	!test_linux_landlock_restricts_only_shell_writes #90
 3.1-10	`--sandbox[=best-effort|strict]`	仅在受测进程模拟 ENOSYS，检查 best-effort 诊断与 strict 启动中止	!test_linux_sandbox_modes_diverge_when_kernel_support_is_unavailable #90
+3.1-25	省略秒数时无限等待（可被 `SIGINT`/`SIGTERM` 中断）	Linux 观察两名实际等锁进程，取消首个与释放原锁后第二个正常续跑	!test_cancelled_wal_waiter_does_not_disturb_the_next_waiter
 4.3-18	2. **原子投递契约（`anix send <MAILDIR>`）**：先写入 `tmp/<ts_ns>-<pid>-<rand>`，执行 `fsync`（`sync_data()`）关闭文件后，通过原子 `rename()` 移入 `new/`。	Linux 系统调用记录证明暂存文件写入后同步、关闭再发布	!test_send_syncs_and_closes_the_staged_file_before_publication
 4.3-19	5. **严格提交屏障**：`new → cur` → 追加 WAL（记录 `message_ids`）并 **`fsync`** → 执行推理并提交 WAL `fsync` → 移入 `done/` → 投递所有 `Anix-Reply-To` 响应 → 发出 `cycle_end` Trace 事件。	Linux 核对入队认领、两次 WAL 同步与最终归档的顺序	!test_inbox_orders_both_wal_syncs_before_archiving #69
 4.3-24	投递所有 `Anix-Reply-To` 响应	捕获输出同步、归档与两次写入暂存、同步、关闭及发布应答的顺序	!test_inbox_orders_both_wal_syncs_before_archiving
 4.3-25	默认 `100ms`	Linux 单调时间测量默认和显式去抖，独立记录从扫描到认领的间隔	!test_default_and_explicit_debounce_delay_claim_after_discovery
 4.3-52	可选 `Anix-In-Reply-To`（来自 `--notify-id`）	活跃 Provider 被中断后只投递一封通知，通知携带原始关联 ID 和相应退出码	!test_signals_reap_the_resistant_streaming_provider
 4.3-61	通过原子 `rename()` 移入 `new/`	真实 Linux 进程遇到暂存同步或改名失败时不发布，随后重试一次才生成完整正文	!test_send_does_not_publish_a_message_when_sync_or_rename_fails
+4.3-62	可选 `Anix-In-Reply-To`（来自 `--notify-id`）	仍在等锁的进程中断时发出唯一关联通知，通知状态为 130	!test_cancelled_wal_waiter_does_not_disturb_the_next_waiter
 5.2-14	* **WAL 崩溃落盘**：每轮或每批 Maildir 消息写入后执行 `flush` + `sync_data()`（`fsync`）；消费自 `--inbox` 的 `message` 事件携带可选 `message_ids: string[]` 供崩溃重启去重。	从成功的 write 与 fdatasync/fsync 观测批次输入和推理输出持久化边界	!test_inbox_orders_both_wal_syncs_before_archiving
 5.2-35	沿 `want_id -> parent_id` 单遍逆读	Linux 实际读取区间从 EOF 倒序行进且不重叠；大量兄弟记录不进入所选叶摘要	!test_old_leaf_reads_wal_in_one_reverse_pass_without_rereading_siblings
 5.2-52	WAL 崩溃落盘	Linux 观察实际初始化头、冻结系统写入后的成功 WAL 同步，且早于首个 Provider 调度	!test_initial_context_sync_precedes_the_first_provider_request
 5.2-53	执行 `flush` + `sync_data()`	Linux 观察完整检查点写入并成功同步才可发布新的窗口和派发后续推理	!test_completed_checkpoint_sync_precedes_the_commit_trace_and_next_request
 5.2-54	WAL 崩溃落盘	从真实成功调用确定两个同步点，注入 I/O 错误后拒绝发布和后续推理	!test_wal_sync_failure_cannot_publish_or_dispatch_an_uncommitted_section
+5.2-56	本地文件系统与 `flock` 边界	等锁中断不影响原持有者和 WAL 前缀，随后仅幸存等待者重放原会话并追加输入	!test_cancelled_wal_waiter_does_not_disturb_the_next_waiter
 5.3-07	最多等待 3 秒后 `SIGKILL`	原生 Linux 观察 SIGINT 后组长与孙进程都收到 TERM，再被同组 KILL，通知及锁随退出完成	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-08	同 `SIGINT` 优雅清理流程	SIGTERM 与 SIGINT 同样转发至隔离进程组并在期限后强杀，退出 143	!test_core_escalates_signals_for_a_resistant_tool_group
 5.3-11	快照原子写入	Linux 观察私有暂存文件写完、关闭及原子改名，最终路径随后才由 fd 2 报告	!test_usr2_publishes_the_complete_snapshot_before_reporting_its_path

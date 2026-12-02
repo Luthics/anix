@@ -301,6 +301,7 @@ class TreeWal(unittest.TestCase):
                                  (1, False, raw))
 
     # RFC §5.2-07 — 选中未闭合的第二个工具调用之前的部分结果应退出 2；可恢复的叶子不应带入半轮结果。
+    # RFC §5.2-36 — 实际被中断的 WAL 在默认续跑时将首个新节点回挂到最后闭合节点，并保持原字节。
     # RFC §5.3-01 — 第一个工具已落盘、第二个正在运行时发送 SIGINT，进程退出 130。
     # RFC §8.4-01 — cycle_end 与 run_end 的 leaf_id 应能直接交给下一次 --leaf 续跑。
     # RFC §1.3-04 — 外部控制进程只读公开 Trace 取得最后叶子，再以 --leaf 续跑且不会带入半轮结果。
@@ -348,6 +349,16 @@ class TreeWal(unittest.TestCase):
         self.assertEqual(self.turn(self.wal, "RESUMED", ends[-1]["leaf_id"]), ["PREVIOUS"])
         # RFC-ASSERT §5.2-07
         self.assertFalse(any(r.get("role") == "tool" or r.get("tool_calls") for r in self.records(self.request)))
+        reopened = self.root / "default-resume.wal"
+        reopened.write_bytes(before)
+        replayed = self.turn(reopened, "DEFAULT RESUME")
+        persisted = reopened.read_bytes()
+        new_input = json.loads(persisted[len(before):].splitlines()[0])
+        reopened_ir = self.records(self.request)
+        # RFC-ASSERT §5.2-36
+        self.assertEqual((replayed, persisted.startswith(before), new_input["parent_id"],
+                          any(row.get("tool_calls") or row.get("role") == "tool" for row in reopened_ir)),
+                         (["PREVIOUS"], True, closed, False))
 
     # RFC §5.2-08 — 孙 WAL 依赖的祖先被移动后，fsck 须拒绝断链；把原文件放回原路径即可恢复同一条历史。
     def test_fsck_follows_branch_base_references_beyond_the_immediate_parent(self):

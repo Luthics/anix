@@ -1,9 +1,15 @@
 """Exercise declarative config selection and the protocol boundary of external hooks."""
+import fcntl
 import json
+import signal
+import socket
+import subprocess
 import sys
 import time
 
 from offline_app import OfflineApp
+from test_history import tool_frames
+from test_maildir import envelope
 
 
 class Hooks(OfflineApp):
@@ -14,6 +20,87 @@ class Hooks(OfflineApp):
         hook.write_text(("#!/bin/sh\n" if shell else f"#!{sys.executable}\n") + program)
         hook.chmod(0o700)
         return hook
+
+    # RFC §5.3-21 — 三种外部钩子分别在读完请求后握手。Core 收到 SIGTERM 时须转发给活跃钩子并完成清理。
+    # RFC §5.3-22 — 钩子阶段中断后使用 143、投递关联通知，并允许独立进程重新锁定 WAL。
+    def test_sigterm_cancels_an_active_hook_and_releases_the_wal(self):
+        self.script({"shell": "/bin/sh"})
+        self.success("-q", "-c", self.wal, "--no-compact", args=("earlier turn",))
+        prefix = self.wal.read_bytes()
+        marker = self.root / "hook-saw-term"
+        socket_path = self.root / "hook.sock"
+        (self.root / "responses.json").write_text(json.dumps([tool_frames("printf tool-ran", "hook-test")]))
+        for stage in ("pre-context.d", "pre-tool.d", "post-tool.d"):
+            with self.subTest(stage=stage):
+                current = self.root / f"{stage}.wal"
+                if stage != "pre-context.d":
+                    current.write_bytes(prefix)
+                exit_mail = self.root / f"{stage}.notify"
+                marker.unlink(missing_ok=True)
+                socket_path.unlink(missing_ok=True)
+                hook = self.install(stage, "10-signal", f"IS_CONTEXT = {stage == 'pre-context.d'!r}\n" + '''
+from pathlib import Path
+import signal
+import socket
+import sys
+
+def stop(*args):
+    Path("hook-saw-term").touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+request = sys.stdin.buffer.read()
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect("hook.sock")
+    peer.sendall(b"ready")
+    peer.recv(1)
+if IS_CONTEXT:
+    sys.stdout.buffer.write(request)
+''')
+                self.calls.unlink(missing_ok=True)
+                try:
+                    with socket.socket(socket.AF_UNIX) as listener:
+                        listener.bind(str(socket_path))
+                        listener.listen()
+                        listener.settimeout(6)
+                        argv = [self.binary, "-q", "-c", current, "--no-compact", "--notify", exit_mail,
+                                "--notify-id", stage, self.agent, "--", "interrupt at active hook"]
+                        with subprocess.Popen(argv, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as core:
+                            try:
+                                peer, _ = listener.accept()
+                                with peer, peer.makefile("rb") as stream:
+                                    peer.settimeout(6)
+                                    self.assertEqual(stream.read(5), b"ready")
+                                    core.send_signal(signal.SIGTERM)
+                                    completed = True
+                                    try:
+                                        stdout, stderr = core.communicate(timeout=4.5)
+                                    except subprocess.TimeoutExpired:
+                                        completed = False
+                                        # Release a stranded fixture so its parent can exit and be reaped.
+                                        peer.sendall(b"G")
+                                        stdout, stderr = core.communicate(timeout=6)
+                            finally:
+                                if core.poll() is None:
+                                    core.kill()
+                                    core.communicate(timeout=5)
+                finally:
+                    hook.unlink()
+                notices = [envelope(path)[0] for path in (exit_mail / "new").glob("*")]
+                lock_released = True
+                if current.exists():
+                    with current.open("rb") as handle:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            lock_released = False
+                # RFC-ASSERT §5.3-22
+                self.assertEqual((core.returncode, stdout, lock_released,
+                                  [(h["Anix-Exit-Code"], h["Anix-In-Reply-To"]) for h in notices]),
+                                 (143, b"", True, [("143", stage)]), stderr)
+                # RFC-ASSERT §5.3-21
+                self.assertEqual((completed, marker.exists()), (True, True), (stage, stderr))
 
     # RFC §7.1-01 — 实际加载 HOME、XDG_CONFIG_HOME、ANIX_CONFIG 和 --config 所选配置；忽略 cwd 的 .anix 文件。
     # RFC §3.1-03 — 用四个不同模型名区分缺省、环境和 CLI 指定的独立配置来源。
