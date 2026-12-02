@@ -301,7 +301,7 @@ sys.exit(int(os.environ["FIXTURE_DECISION"]))
                 ("allowlist", "permitted 信息", 1, True, 0, b"wrapped peer ran"),
                 ("decider-allow", "candidate 信息", 0, True, 0, b"wrapped peer ran"),
                 ("decider-deny", "candidate 信息", 1, False, 126, b"fixture refused"),
-                ("decider-tty", "candidate 信息", 2, False, 75, b"/dev/tty")):
+                ("decider-tty", "candidate 信息", 2, False, 75, b"tty")):
             with self.subTest(case=name):
                 self.observation.unlink(missing_ok=True)
                 note.unlink(missing_ok=True)
@@ -312,7 +312,9 @@ sys.exit(int(os.environ["FIXTURE_DECISION"]))
                     self.assertEqual(json.loads(self.observation.read_text()),
                                      {"args": ["prefix value", "-c", command], "cwd": str(self.root)})
                 observed = json.loads(note.read_bytes()) if note.exists() else None
-                diagnostic = marker in (result.stdout + result.stderr)
+                # The wrapper identifies the missing terminal on stderr. Its
+                # diagnostic spelling can vary between POSIX implementations.
+                diagnostic = marker in (result.stderr.lower() if name == "decider-tty" else result.stdout + result.stderr)
                 # RFC-ASSERT §R4-03
                 self.assertEqual((result.returncode, self.observation.exists(),
                                   observed["cmd"] if observed else None, diagnostic),

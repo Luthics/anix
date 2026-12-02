@@ -198,10 +198,13 @@ with socket.socket(socket.AF_UNIX) as barrier:
 """
         driver.write_bytes(shebang + b"\n" + stop_at_provider + provider)
         job = f"rfc-{self.root.name}"
-        logs = Path("/tmp")
+        private_tmp = self.root / "async logs"
+        private_tmp.mkdir(mode=0o700)
+        self.env["TMPDIR"] = str(private_tmp)
 
         def clean_job_logs():
-            for path in logs.glob(f"anix-{job}-*.log"):
+            # Older builds always created the log in /tmp, even with TMPDIR set.
+            for path in Path("/tmp").glob(f"anix-{job}-*.log"):
                 path.unlink(missing_ok=True)
 
         self.addCleanup(clean_job_logs)
@@ -254,6 +257,8 @@ with socket.socket(socket.AF_UNIX) as barrier:
                          ([(job, "started", True)], [1, 0], 3, b"handoffprocessed",
                           [headers.get("Anix-Message-Id", mail.name)], True))
         captured = self.tool_result(calls[1])["text"]
-        log, = logs.glob(f"anix-{job}-*.log")
-        self.assertEqual((str(log) in captured, log.read_bytes(), stat.S_IMODE(log.stat().st_mode)),
-                         (True, b"answer", 0o600))
+        candidates = [*private_tmp.iterdir(), *Path("/tmp").glob(f"anix-{job}-*.log")]
+        reported = [path for path in candidates if path.is_file() and str(path) in captured]
+        self.assertEqual(len(reported), 1, captured)
+        log, = reported
+        self.assertEqual((log.read_bytes(), stat.S_IMODE(log.stat().st_mode)), (b"answer", 0o600))
