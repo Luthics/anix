@@ -121,12 +121,18 @@
 4.1-12	非 TTY 字节级原样输出	暂停 Trace 后 stdout 仍实时完整交付大增量和尾段，WAL 正文逐字一致	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
 4.1-13	并输出 JSONL	Trace 读端恢复后，以 LF 结束的每行仍是独立 JSON 对象	!test_trace_can_resume_after_partial_write_without_merging_jsonl_records #11
 4.1-14	仅转发子进程写入 `$ANIX_OUT` 的原始字节流	工具经 ANIX_OUT 交付含全部 256 种八位字节的文件，实际收件进程 stdout 完全相同	!test_maildir_receiver_publishes_the_original_explicit_bytes_to_the_reply_queue
+4.1-15	仅转发子进程写入 `$ANIX_OUT` 的原始字节流	并发写两路超过 1 MiB 的二进制，核对外部 stdout/stderr 的长度和完整内容摘要	!test_parallel_binary_sidechannels_arrive_in_full_without_entering_the_tool_result
+4.1-16	严禁写入模型文本、日志或自动补换行	共享外部文件偏移只按实际交付的两轮原始字节推进	!test_reopening_shell_channels_preserves_redirected_files_and_offsets
+4.1-17	仅输出 `$ANIX_ERR` 与致命错误	-q 下同一或相邻工具轮写入不带尾换行的诊断时，外部 stderr 仍逐字节等于实际写入内容	!test_quiet_diagnostics_keep_byte_boundaries_between_tool_rounds
+4.1-18	仅转发子进程写入 `$ANIX_OUT` 的原始字节流	调用者输出套接字已满，立即或延后恢复读取都完整交付相同的 Shell 原始字节	!test_explicit_output_survives_a_temporarily_full_downstream
 4.2-01	| **`fd 0`** | R | 绑定 `/dev/null`（严禁继承外部 stdin）。 |	核实工具标准输入设备	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-02	| **`fd 1, fd 2`** | W | 绑定主进程捕获管道，作为工具结果返回模型。 |	工具双流反馈进入下一请求	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-03	| **`ANIX_OUT`**（仅 `output=explicit`） | W | 指向匿名 `pipe()` 写端（如 `/dev/fd/4`），主进程中转至外部 `fd 1`。当 `output != explicit` 时移除该变量并显式关闭对应 FD。经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱。 |	匿名输出管道按契约创建并支持多次打开	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-04	| **`ANIX_ERR`** | W | 指向匿名 `pipe()` 写端，主进程中转至外部 `fd 2`。 |	匿名错误管道向父进程实际递交原始诊断	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-05	| **`ANIX_CTL`** | W | 指向匿名 `pipe()` 写端，供子进程写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB，见 §6.2）。 |	三种模式均提供控制管道	!test_shell_channels_and_turn_result_for_all_output_modes
 4.2-06	`anix` 拉起 Shell 子进程时构造独立进程组（`setpgid(0, 0)`）与以下通道；**环境变量（`$ANIX_OUT` / `$ANIX_ERR` / `$ANIX_CTL`）是唯一权威接口**，底层 FD 编号属于内核实现细节，外部脚本 **必须（MUST）** 使用环境变量重定向（如 `> "$ANIX_OUT"`），**严禁**硬编码数字 FD 避免与用户脚本 `exec 4>` 冲突：	外部 fd 4/9 和 Trace 文件不会继承给工具，公开侧信道与自用 FD 独立	!test_core_input_trace_and_child_sidechannels_have_independent_descriptors
+4.2-07	绑定主进程捕获管道，作为工具结果返回模型	大块侧信道持续写入时，捕获的两个文本流独立返回同一个工具 ID	!test_parallel_binary_sidechannels_arrive_in_full_without_entering_the_tool_result
+4.2-08	经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱	在两轮工具调用反复重开侧信道，检验目的文件偏移覆盖和追加两种打开语义	!test_reopening_shell_channels_preserves_redirected_files_and_offsets
 4.3-01	1. **目录结构**：`<MAILDIR>/{tmp,new,cur,done}`（不存在时以权限 `0700` 自动创建）。	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-02	* 若消息顶部包含 `Anix-*:` 头行（每行 `Key: Value`，以首个空行 `\n\n` 与正文分隔），内核解析以下标准头：	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-03	1. 发送方创建私有临时回复目录 `<reply_dir>`（权限 `0700`），在消息头写入 `Anix-Reply-To: <reply_dir>` 后原子投递至目标 `<MAILDIR>/new/`；	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order

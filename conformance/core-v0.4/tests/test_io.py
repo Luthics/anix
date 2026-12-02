@@ -1,4 +1,5 @@
 """Real POSIX descriptors, pseudo-terminals and a replaceable shell, driven by an offline Provider."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,12 +9,14 @@ import runpy
 import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
 import tty
 
 from offline_app import OfflineApp
+from test_history import text_frames, tool_frames
 
 
 def pty_bytes(master):
@@ -348,6 +351,150 @@ print(json.dumps({"type":"done","finish_reason":"stop"}), flush=True)
                 # RFC-ASSERT §4.1-08
                 self.assertEqual((child.returncode, early, rest, err),
                                  (0, first, final, b"") if shell == "none" else (0, b"", first + final, b""))
+
+    def configure_shell_rounds(self, *commands, output="explicit"):
+        self.script({"shell": "/bin/sh", "output": output})
+        rounds = [tool_frames(command, f"call-{i}") for i, command in enumerate(commands, 1)]
+        rounds.append(text_frames("final reply"))
+        (self.root / "responses.json").write_text(json.dumps(rounds))
+
+    # RFC §4.1-15 — 两路二进制都超过 1 MiB；含 NUL 和非法 UTF-8 的原始 stdout 无尾 LF，-q 下诊断只到 stderr。
+    # RFC §4.2-07 — 真实 Shell 同时启动两个管道写者；单独捕获的工具 stdout/stderr 仍只在下一轮模型请求中出现。
+    def test_parallel_binary_sidechannels_arrive_in_full_without_entering_the_tool_result(self):
+        stdout_bytes = bytes(range(256)) * 4608 + b"out-tail"
+        stderr_bytes = bytes(reversed(range(256))) * 5120 + b"err-tail\n"
+        (self.root / "out-payload").write_bytes(stdout_bytes)
+        (self.root / "err-payload").write_bytes(stderr_bytes)
+        self.configure_shell_rounds("""
+cat out-payload > "$ANIX_OUT" & out_writer=$!
+cat err-payload > "$ANIX_ERR" & err_writer=$!
+printf 'captured-out\n'
+printf 'captured-err\n' >&2
+wait "$out_writer" && wait "$err_writer"
+""")
+        result = self.invoke("-q", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr[-512:])
+        for channel, actual, expected in (("stdout", result.stdout, stdout_bytes), ("stderr", result.stderr, stderr_bytes)):
+            with self.subTest(channel=channel):
+                # Keep binary failure output bounded and distinguish truncation from corruption.
+                # RFC-ASSERT §4.1-15
+                self.assertEqual((len(actual), hashlib.sha256(actual).hexdigest()),
+                                 (len(expected), hashlib.sha256(expected).hexdigest()))
+        requests = self.records(self.calls)
+        tool, = [row for row in requests[-1]["ir"] if row.get("role") == "tool"]
+        anchor, *lines = tool["text"].splitlines()
+        # RFC-ASSERT §4.2-07
+        self.assertEqual((len(requests), tool["tool_call_id"], anchor, sorted(lines)),
+                         (2, "call-1", f'[t{tool["turn_id"]}] exit=0', ["captured-err", "captured-out"]))
+
+    # RFC §4.1-18 — 外部 fd 1 已有排队数据；立即读取或稍后读取，都必须按序拿回已交付的全部工具字节。
+    def test_explicit_output_survives_a_temporarily_full_downstream(self):
+        payload = bytes(range(256)) * 64 + b"EOF"
+        (self.root / "payload").write_bytes(payload)
+        started = self.root / "writer-started"
+        diagnostic = self.root / "process-stderr"
+        self.configure_shell_rounds('touch writer-started && cat payload > "$ANIX_OUT"')
+        for delayed in (False, True):
+            with self.subTest(delayed_reader=delayed):
+                self.calls.unlink(missing_ok=True)
+                started.unlink(missing_ok=True)
+                reader, writer = socket.socketpair()
+                with reader, writer, diagnostic.open("wb") as diag:
+                    # Fill the caller's socket before handing fd 1 to Core. Count short sends too.
+                    writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                    writer.setblocking(False)
+                    queued = 0
+                    try:
+                        while True:
+                            queued += writer.send(b"p" * 4096)
+                    except BlockingIOError:
+                        pass
+                    writer.setblocking(True)
+                    argv = [self.binary, "-q", self.agent, "--", "relay"]
+                    with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                          stdout=writer, stderr=diag) as child:
+                        writer.close()
+                        try:
+                            if delayed:
+                                deadline = time.monotonic() + 6
+                                while not started.exists():
+                                    self.assertIsNone(child.poll(), "tool never started")
+                                    self.assertLess(time.monotonic(), deadline, "tool did not reach its write")
+                                    time.sleep(0.01)
+                                # Implementations may wait for the caller or advance to the next request.
+                                # Both schedules are valid. Always resume reading within this bound.
+                                deadline = time.monotonic() + 1.5
+                                while self.calls.read_bytes().count(b"\n") < 2 and time.monotonic() < deadline:
+                                    time.sleep(0.01)
+                            reader.settimeout(6)
+                            output = bytearray()
+                            while chunk := reader.recv(65536):
+                                output.extend(chunk)
+                            status = child.wait(timeout=6)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                                child.wait(timeout=6)
+                self.assertEqual(output[:queued], b"p" * queued, "caller data changed before the tool payload")
+                delivered = output[queued:]
+                calls = self.records(self.calls)
+                tool, = [row for row in calls[-1]["ir"] if row.get("role") == "tool"]
+                self.assertEqual((len(calls), status, tool["text"].splitlines()[0], diagnostic.read_bytes()),
+                                 (2, 0, f'[t{tool["turn_id"]}] exit=0', b""))
+                # RFC-ASSERT §4.1-18
+                self.assertEqual((len(delivered), hashlib.sha256(delivered).hexdigest()),
+                                 (len(payload), hashlib.sha256(payload).hexdigest()))
+
+    # RFC §4.2-08 — 外部 fd 1/2 指向已有文件；两轮 Shell 每次重新用 > 打开侧信道，文件前缀和未写尾部必须保留。
+    # RFC §4.1-16 — 分别给父进程带偏移的普通文件和 O_APPEND 文件，逐字核对两个目的地与最终共享文件偏移。
+    def test_reopening_shell_channels_preserves_redirected_files_and_offsets(self):
+        out = self.root / "delivered"
+        err = self.root / "diagnostic"
+        self.configure_shell_rounds(
+            """printf first > "$ANIX_OUT"; printf 'one\\n' > "$ANIX_ERR"; printf second > "$ANIX_OUT";""",
+            """printf third > "$ANIX_OUT"; printf 'two\\n' > "$ANIX_ERR"; printf 'three\\n' > "$ANIX_ERR";""")
+        out_data, err_data = b"firstsecondthird", b"one\ntwo\nthree\n"
+        for mode in ("r+b", "ab"):
+            with self.subTest(mode=mode):
+                self.calls.unlink(missing_ok=True)
+                prefix, suffix = b"prefix\x00", b"\xffuntouched-tail"
+                out.write_bytes(prefix + b"." * len(out_data) + suffix)
+                err.write_bytes(prefix + b"?" * len(err_data) + suffix)
+                originals = (out.read_bytes(), err.read_bytes())
+                with out.open(mode, buffering=0) as out_fd, err.open(mode, buffering=0) as err_fd:
+                    for stream in (out_fd, err_fd):
+                        stream.seek(len(prefix))
+                    proc = subprocess.run([self.binary, "-q", self.agent, "--", "redirect"], cwd=self.root, env=self.env,
+                                          stdin=subprocess.DEVNULL, stdout=out_fd, stderr=err_fd, timeout=10)
+                    positions = (out_fd.tell(), err_fd.tell())
+                requests = self.records(self.calls)
+                replies = [row for row in requests[-1]["ir"] if row.get("role") == "tool"]
+                self.assertEqual((proc.returncode, len(requests), [row["tool_call_id"] for row in replies]),
+                                 (0, 3, ["call-1", "call-2"]))
+                expected = tuple(original + data if mode == "ab" else prefix + data + suffix
+                                 for original, data in zip(originals, (out_data, err_data)))
+                # RFC-ASSERT §4.2-08
+                self.assertEqual((out.read_bytes(), err.read_bytes()), expected)
+                # RFC-ASSERT §4.1-16
+                self.assertEqual(positions, tuple(len(value) - (len(suffix) if mode == "r+b" else 0)
+                                                  for value in expected))
+
+    # RFC §4.1-17 — -q 提交成功时 stderr 只含显式诊断；对比一轮与两轮写入、首段有无 LF，最后一段以非文本字节结束。
+    def test_quiet_diagnostics_keep_byte_boundaries_between_tool_rounds(self):
+        last = b"last\xff"
+        (self.root / "diag-last").write_bytes(last)
+        for first, same_tool in ((b"first", True), (b"first\n", False), (b"first", False)):
+            with self.subTest(first=first, same_tool=same_tool):
+                (self.root / "diag-first").write_bytes(first)
+                commands = ['cat diag-first > "$ANIX_ERR"', 'cat diag-last > "$ANIX_ERR"']
+                if same_tool:
+                    commands = [" && ".join(commands)]
+                self.configure_shell_rounds(*commands, output="reply")
+                proc = self.invoke("-q")
+                self.assertEqual((proc.returncode, proc.stdout, len(self.records(self.calls))),
+                                 (0, b"final reply", len(commands) + 1))
+                # RFC-ASSERT §4.1-17
+                self.assertEqual(proc.stderr, first + last)
 
     def run_shell_peer(self, mode, args=None):
         fixture = Path(__file__).resolve().parents[1] / "fixtures/shell_peer.py"
