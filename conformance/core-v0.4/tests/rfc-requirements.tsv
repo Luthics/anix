@@ -133,6 +133,7 @@
 4.2-06	`anix` 拉起 Shell 子进程时构造独立进程组（`setpgid(0, 0)`）与以下通道；**环境变量（`$ANIX_OUT` / `$ANIX_ERR` / `$ANIX_CTL`）是唯一权威接口**，底层 FD 编号属于内核实现细节，外部脚本 **必须（MUST）** 使用环境变量重定向（如 `> "$ANIX_OUT"`），**严禁**硬编码数字 FD 避免与用户脚本 `exec 4>` 冲突：	外部 fd 4/9 和 Trace 文件不会继承给工具，公开侧信道与自用 FD 独立	!test_core_input_trace_and_child_sidechannels_have_independent_descriptors
 4.2-07	绑定主进程捕获管道，作为工具结果返回模型	大块侧信道持续写入时，捕获的两个文本流独立返回同一个工具 ID	!test_parallel_binary_sidechannels_arrive_in_full_without_entering_the_tool_result
 4.2-08	经匿名管道中转自动规避普通文件重定向时的 `O_TRUNC` 覆盖陷阱	在两轮工具调用反复重开侧信道，检验目的文件偏移覆盖和追加两种打开语义	!test_reopening_shell_channels_preserves_redirected_files_and_offsets
+4.2-09	主进程中转至外部 `fd 2`	父进程 fd 2 下游暂时写满，恢复读取后仍应交付该次工具写入的全部诊断字节	!test_explicit_output_survives_a_temporarily_full_downstream
 4.3-01	1. **目录结构**：`<MAILDIR>/{tmp,new,cur,done}`（不存在时以权限 `0700` 自动创建）。	并发投递创建四个私有队列，成功后仅 new 持有消息	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-02	* 若消息顶部包含 `Anix-*:` 头行（每行 `Key: Value`，以首个空行 `\n\n` 与正文分隔），内核解析以下标准头：	并发发送方生成唯一标识，头部与正文逐字节分隔	!test_concurrent_senders_publish_complete_distinct_envelopes
 4.3-03	1. 发送方创建私有临时回复目录 `<reply_dir>`（权限 `0700`），在消息头写入 `Anix-Reply-To: <reply_dir>` 后原子投递至目标 `<MAILDIR>/new/`；	两个同时等待的请求分别声明私有回复目录	!test_waiters_receive_independent_replies_in_reverse_order

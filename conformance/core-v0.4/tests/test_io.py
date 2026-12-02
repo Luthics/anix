@@ -1,5 +1,6 @@
 """Real POSIX descriptors, pseudo-terminals and a replaceable shell, driven by an offline Provider."""
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -388,18 +389,19 @@ wait "$out_writer" && wait "$err_writer"
                          (2, "call-1", f'[t{tool["turn_id"]}] exit=0', ["captured-err", "captured-out"]))
 
     # RFC §4.1-18 — 外部 fd 1 已有排队数据；立即读取或稍后读取，都必须按序拿回已交付的全部工具字节。
+    # RFC §4.2-09 — 对相同负载单独堵住 fd 2，读取恢复后仍须完整收到 ANIX_ERR 的原始内容。
     def test_explicit_output_survives_a_temporarily_full_downstream(self):
         payload = bytes(range(256)) * 64 + b"EOF"
         (self.root / "payload").write_bytes(payload)
         started = self.root / "writer-started"
-        diagnostic = self.root / "process-stderr"
-        self.configure_shell_rounds('touch writer-started && cat payload > "$ANIX_OUT"')
-        for delayed in (False, True):
-            with self.subTest(delayed_reader=delayed):
+        other_stream = self.root / "other-stream"
+        for channel, delayed in itertools.product(("ANIX_OUT", "ANIX_ERR"), (False, True)):
+            with self.subTest(channel=channel, delayed_reader=delayed):
+                self.configure_shell_rounds(f'touch writer-started && cat payload > "${channel}"')
                 self.calls.unlink(missing_ok=True)
                 started.unlink(missing_ok=True)
                 reader, writer = socket.socketpair()
-                with reader, writer, diagnostic.open("wb") as diag:
+                with reader, writer, other_stream.open("wb") as other:
                     # Fill the caller's socket before handing fd 1 to Core. Count short sends too.
                     writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
                     writer.setblocking(False)
@@ -411,8 +413,9 @@ wait "$out_writer" && wait "$err_writer"
                         pass
                     writer.setblocking(True)
                     argv = [self.binary, "-q", self.agent, "--", "relay"]
+                    stdout, stderr = (writer, other) if channel == "ANIX_OUT" else (other, writer)
                     with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
-                                          stdout=writer, stderr=diag) as child:
+                                          stdout=stdout, stderr=stderr) as child:
                         writer.close()
                         try:
                             if delayed:
@@ -439,9 +442,9 @@ wait "$out_writer" && wait "$err_writer"
                 delivered = output[queued:]
                 calls = self.records(self.calls)
                 tool, = [row for row in calls[-1]["ir"] if row.get("role") == "tool"]
-                self.assertEqual((len(calls), status, tool["text"].splitlines()[0], diagnostic.read_bytes()),
+                self.assertEqual((len(calls), status, tool["text"].splitlines()[0], other_stream.read_bytes()),
                                  (2, 0, f'[t{tool["turn_id"]}] exit=0', b""))
-                # RFC-ASSERT §4.1-18
+                # RFC-ASSERT §4.1-18, §4.2-09
                 self.assertEqual((len(delivered), hashlib.sha256(delivered).hexdigest()),
                                  (len(payload), hashlib.sha256(payload).hexdigest()))
 
