@@ -1,4 +1,5 @@
 """Exercise the real approval wrapper with harmless commands and independent peers."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 import time
 
 from offline_app import OfflineApp
+from test_maildir import envelope
 
 
 class RuntimeApproval(OfflineApp):
@@ -32,16 +34,145 @@ print("wrapped peer ran")
         return subprocess.run([*self.chain(*gate), "-c", command], cwd=self.root, env=self.env,
                               stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=6)
 
-    def through_core(self, command, *gate):
+    def prepare_core_approval(self, command, *gate):
         self.script({"shell": shlex.join(map(str, self.chain(*gate)))})
         tool = {"type": "tool_call", "name": "shell", "id": "approval-test", "arguments": {"cmd": command}}
         frames = [[tool, {"type": "done", "finish_reason": "tool_calls"}],
                   [{"type": "text_delta", "text": "provider finished"}, {"type": "done", "finish_reason": "stop"}]]
         (self.root / "responses.json").write_text(json.dumps(frames))
+
+    def through_core(self, command, *gate):
+        self.prepare_core_approval(command, *gate)
         self.success("-q")
         ir = self.records(self.calls)[-1]["ir"]
         reply, = [row for row in ir if row.get("role") == "tool"]
         return reply
+
+    def core_argv(self):
+        return [self.binary, "-q", "-c", self.wal, "--no-compact", "--notify", self.root / "notify",
+                "--notify-id", "approval-cycle"]
+
+    @contextmanager
+    def approval_terminal(self):
+        helper = Path(__file__).resolve().parents[3] / "tests/terminal_fixture.py"
+        fixture = runpy.run_path(str(helper))
+        read_until = fixture["read_until"]
+        prompt = b"approval-test$ "
+        self.env.update(TERM="dumb", PS1=prompt.decode())
+        self.prepare_core_approval("candidate command", "--mode", "ask")
+        argv = [*self.core_argv(), "--trace-fd=3", self.agent]
+        pipeline = "printf 'approval request' | " + shlex.join(map(str, argv))
+        (self.root / "start-pipeline").write_text(pipeline + " 3>trace.jsonl >payload\n")
+        shell = ["/bin/bash", "--noprofile", "--norc", "-i"]
+        with fixture["controlling_terminal"](shell, self.root, self.env) as (tty, _):
+            read_until(tty, prompt)
+            os.write(tty, b"stty -g > tty-before\n")
+            read_until(tty, prompt)
+            os.write(tty, b". ./start-pipeline\n")
+            read_until(tty, b"Allow?")
+            yield tty, prompt, read_until
+
+    def observe_recovered_terminal(self, tty, prompt, read_until):
+        os.write(tty, b'printf "%s" "$?" > status; stty -g > tty-after; printf recovered | cat > recovery\n')
+        read_until(tty, prompt)
+        os.write(tty, b"exit\n")
+        mode_restored = (self.root / "tty-before").read_bytes() == (self.root / "tty-after").read_bytes()
+        return (self.root / "status").read_bytes(), mode_restored, (self.root / "recovery").read_bytes()
+
+    # RFC §6.1-11 — Core 启动审批包装链。真实终端选 y 后下游须按原 argv 执行，选 n 后模型收到人工拒绝原因。
+    # RFC §R4-07 — 在启用 Bash 作业控制的前台管道中输入人工作答，无需终端外干预就能回到同一个 shell。
+    def test_manual_approval_accepts_input_under_core_job_control(self):
+        for choice in (b"y", b"n"):
+            with self.subTest(choice=choice):
+                self.calls.unlink(missing_ok=True)
+                self.wal.unlink(missing_ok=True)
+                self.observation.unlink(missing_ok=True)
+                diagnostic = ""
+                with self.approval_terminal() as (tty, prompt, read_until):
+                    os.write(tty, choice + b"\n")
+                    try:
+                        if choice == b"n":
+                            read_until(tty, b"Optional rejection reason")
+                            os.write(tty, b"operator declined\n")
+                        read_until(tty, prompt)
+                    except AssertionError as error:
+                        diagnostic = str(error)
+                        # Recover the PTY even when the approval process is stopped.
+                        os.write(tty, b"\x03")
+                        read_until(tty, prompt)
+                    terminal_result = self.observe_recovered_terminal(tty, prompt, read_until)
+                requests = self.records(self.calls)
+                outputs = [row["text"] for row in requests[-1]["ir"] if row.get("role") == "tool"]
+                observed = json.loads(self.observation.read_text()) if self.observation.exists() else None
+                approved = choice == b"y"
+                expected_call = {"args": ["prefix value", "-c", "candidate command"], "cwd": str(self.root)}
+                expected_output = "wrapped peer ran" if approved else "operator declined"
+                # RFC-ASSERT §6.1-11, §R4-07
+                self.assertEqual((not diagnostic, terminal_result, (self.root / "payload").read_bytes(),
+                                  len(requests), observed,
+                                  len(outputs), any(expected_output in output for output in outputs)),
+                                 (True, (b"0", True, b"recovered"), b"provider finished", 2,
+                                  expected_call if approved else None, 1, True), diagnostic)
+
+    # RFC §1.2-02 — 审批正在等待时只送一个终端 Ctrl+C，随后原 Bash 的终端状态和新管道仍可用。
+    # RFC §5.3-23 — 在六个独立会话刚看到提示时按 Ctrl+C，覆盖 Darwin 等待竞争；验证退出 130、投递通知和闭合叶续跑。
+    def test_ctrl_c_during_core_approval_restores_the_terminal_and_a_closed_leaf(self):
+        for trial in range(6):
+            with self.subTest(trial=trial):
+                self.calls.unlink(missing_ok=True)
+                self.wal.unlink(missing_ok=True)
+                with self.approval_terminal() as (tty, prompt, read_until):
+                    os.write(tty, b"\x03")
+                    terminal_output = read_until(tty, prompt)
+                    status, mode_restored, recovery = self.observe_recovered_terminal(tty, prompt, read_until)
+                # RFC-ASSERT §1.2-02
+                self.assertEqual((mode_restored, recovery), (True, b"recovered"))
+                events = self.records(self.trace)
+                end, = [row for row in events if row["type"] == "run_end"]
+                cycle, = [row for row in events if row["type"] == "cycle_end"]
+                notice, = (self.root / "notify/new").iterdir()
+                headers, _ = envelope(notice)
+                notice.unlink()
+                first_requests = len(self.records(self.calls))
+                (self.root / "responses.json").unlink()
+                resumed = self.invoke("-q", "-c", self.wal, "--leaf", str(end.get("leaf_id")), args=("after interrupt",))
+                ir = self.records(self.calls)[0]["ir"] if self.calls.exists() else []
+                open_tool_replayed = any(row.get("tool_calls") or row.get("role") == "tool" for row in ir)
+                users = [row["text"] for row in ir if row.get("role") == "user"]
+                # RFC-ASSERT §5.3-23
+                self.assertEqual((status, first_requests, self.observation.exists(), (self.root / "payload").read_bytes(),
+                                  end["exit_code"], cycle["reason"], headers.get("Anix-Exit-Code"),
+                                  headers.get("Anix-In-Reply-To"), resumed.returncode, resumed.stdout,
+                                  open_tool_replayed, users),
+                                 (b"130", 1, False, b"", 130, "interrupted", "130", "approval-cycle", 0, b"answer",
+                                  False, ["approval request", "after interrupt"]), (terminal_output, resumed.stderr))
+
+    # RFC §5.4-13 — 包装器因显式硬拒绝或没有控制终端请求介入时，Core 以 75 终止，不派发后续推理。
+    # RFC §R4-08 — 缺少 /dev/tty 或 deny --fail-on-deny 时均不启动被包装的 Shell。
+    def test_hard_approval_denial_stops_core_before_the_next_provider_request(self):
+        cases = (("--mode", "deny", "--fail-on-deny"), ("--mode", "ask"))
+        for gate in cases:
+            with self.subTest(gate=gate):
+                self.calls.unlink(missing_ok=True)
+                self.wal.unlink(missing_ok=True)
+                self.prepare_core_approval("candidate command", *gate)
+                with self.trace.open("wb") as trace:
+                    argv = [*self.core_argv(), f"--trace-fd={trace.fileno()}", self.agent, "--", "approval request"]
+                    result = subprocess.run(argv, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                            capture_output=True, start_new_session=True, pass_fds=(trace.fileno(),),
+                                            timeout=8)
+                events = self.records(self.trace)
+                cycle, = [row for row in events if row["type"] == "cycle_end"]
+                started = [row["tool_call_id"] for row in events if row["type"] == "tool_start"]
+                notice, = (self.root / "notify/new").iterdir()
+                headers, _ = envelope(notice)
+                notice.unlink()
+                # RFC-ASSERT §5.4-13, §R4-08
+                self.assertEqual((result.returncode, result.stdout, len(self.records(self.calls)), started,
+                                  self.observation.exists(), cycle["exit_code"], headers.get("Anix-Exit-Code"),
+                                  headers.get("Anix-In-Reply-To")),
+                                 (75, b"", 1, ["approval-test"], False, 75, "75", "approval-cycle"),
+                                 result.stderr)
 
     # RFC §6.1-04 — 通过实际 Core 调用包装器，模型收到放行时的真实工具输出或拒绝诊断和状态锚点。
     # RFC §R4-02 — deny 默认只允许显式白名单，开启 --fail-on-deny 的独立包装器对同一拒绝项返回 75。

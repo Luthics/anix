@@ -1,5 +1,5 @@
 1.2-01	* **Agent 即标准 POSIX 进程**：每个 `*.agent` 文件通过 Shebang 直接执行，与 `grep`、`awk`、`jq` 享有同等进程、管道、重定向与信号语义。	PATH 和绝对路径均能在未发送 EOF 的终端直接启动可执行 .agent	!test_executable_agent_by_path_and_name_with_live_tty
-1.2-02	同等进程、管道、重定向与信号语义	实际 Bash 前台管道以终端 Ctrl+C 中断后恢复原提示和管道	!test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt
+1.2-02	同等进程、管道、重定向与信号语义	实际 Bash 前台管道以终端 Ctrl+C 中断后恢复原提示和管道	!test_terminal_ctrl_c_interrupts_active_provider_and_restores_pipeline_prompt !test_ctrl_c_during_core_approval_restores_the_terminal_and_a_closed_leaf
 1.2-03	* **两轴正交内核**：内核只保留 **`shell`**（能力轴，支持任意包装器链如 `anix-approve -- msh`）与 **`output`**（静态 `fd 1` 输出契约轴）；**严禁**在内核内置审批 UI/策略、LLM SDK、MCP 客户端、技能/指南 Prompt 注入、视觉转译器、安全分类器、后台孙进程 `pidfd` 监视、Socket 服务器或项目目录隐式发现。	仅有 Core 的部署通过自定义审批和 Shell 能力轴执行；explicit 只交付实际工具字节	!test_core_only_binary_composes_independent_posix_strategies
 1.2-04	* **机制与策略彻底分离**：Shell 包装链（含审批、输出过滤与后台 reaper）、LLM 驱动（`[providers.<name>]`）、上下文摘要策略（`[compact].bin`）与上下文前置钩子（`hooks/pre-context.d/`）均通过语言无关的 POSIX 子进程线协议解耦。	公开协议分别连接外部 Shell、审批器、Provider、压缩器及前置钩子	!test_core_only_binary_composes_independent_posix_strategies
 1.2-05	* **确定性边界包裹概率性内核**：除模型推理本身外，所有 I/O 通道、FD 契约、Maildir 生命周期、WAL 校验、错误码、超时与权限位检查均遵循确定性行为（Fail-Fast / Fail-Closed）。	三个已撤回字段均触发静态拒绝；WAL 和 Provider 没有运行	!test_retired_policy_selectors_fail_before_wal_or_provider_dispatch
@@ -275,6 +275,7 @@
 5.3-20	丢弃未提交半成品 Turn	两种终止信号均不提交部分摘要，进程状态正确，既有 WAL 可续跑	!test_signals_send_term_to_the_active_external_compactor
 5.3-21	向当前活跃子进程组发送 `SIGTERM`	三个阶段的真实钩子均已读取输入，中断 Core 须转发 SIGTERM 并如期完成	!test_sigterm_cancels_an_active_hook_and_releases_the_wal #118
 5.3-22	同 `SIGINT` 优雅清理流程	钩子阶段中断退出 143，发送一次关联通知，随后独立进程可取得 WAL 锁	!test_sigterm_cancels_an_active_hook_and_releases_the_wal
+5.3-23	丢弃未提交半成品 Turn	六次独立审批在提示出现时分别按一次 Ctrl+C，退出 130、投递关联通知并用报告的闭合叶续跑	!test_ctrl_c_during_core_approval_restores_the_terminal_and_a_closed_leaf #128
 5.4-01	| **`1`** | `GENERAL_ERR` | 通用运行时错误：Provider 网络/协议失败、I/O 异常、WAL 损坏、`flock` 锁冲突（未启用 `--lock-wait`）、`fsck` 检出损坏。 |	实际 WAL 锁冲突退出 1	!test_wal_lock_conflict_timeout_then_success
 5.4-02	| **`124`** | `EX_TIMEOUT` | 预算或超时熔断：`max_turns`、`max_tokens`、Provider 超时、`--lock-wait` 超时、`anix send --wait --timeout` 超时。 |	验证限时等锁和推理预算熔断，跨 Maildir 回传退出码 124	!test_wal_lock_conflict_timeout_then_success !test_metered_tail_counts_utf8_bytes_at_the_hard_budget_boundary !test_last_permitted_turn_can_complete_but_cannot_open_another_request !test_large_provider_usage_blocks_only_the_next_inference !test_hard_budget_rechecks_the_committed_checkpoint_before_dispatch !test_hard_context_budget_replies_to_each_maildir_sender_before_any_provider_call !test_turn_budget_maildir_reply_contains_explicit_bytes_already_delivered
 5.4-03	| **`128+N`** | `SIGNAL` | 被信号 `N` 终止（`130` = `SIGINT`，`143` = `SIGTERM`）。 |	核实进程退出状态为 128 加实际信号编号	!test_interrupt_and_terminate_notify_and_release_writer_lock !test_interrupted_wait_cleans_the_reply_queue_and_preserves_the_request
@@ -283,6 +284,7 @@
 5.4-06	| **`2`** | `EX_USAGE` | 命令行参数非法、无效 `--trace-fd`、无效 `--leaf`、启动静态校验失败、Frontmatter/`config.toml` 语法或未知字段错误、`ir_version` 不兼容。 |	非法脚本、沙箱配置或发送参数返回 2，并在相应操作前拒绝	!test_malformed_agent_stops_before_creating_wal_or_dispatching !test_sandbox_rejects_invalid_cli_and_config_before_starting !test_invalid_send_timeout_stops_before_creating_either_maildir
 5.4-10	Provider 超时	真实 HTTP SSE 停止传输后退出 124，且只有第一次 HTTP 请求	!test_responses_idle_stream_times_out_without_dispatching_pending_tool
 5.4-12	Provider 超时	oneshot 进程带合法终结帧仍非零退出时，非超时错误映射为 1，超时状态映射为 124	!test_oneshot_abandons_completed_tool_frames_when_the_process_exits_nonzero
+5.4-13	Shell 包装器（如 `anix-approve`）返回退出码 `75` 请求挂起/外部介入	实际审批器的硬拒绝和无控制终端都使 Core 只调用一次 Provider 并投递 75	!test_hard_approval_denial_stops_core_before_the_next_provider_request #77
 6.1-01	1. **调用形式**：`<program> <prefix_args...> -c "<cmd>"`，工作目录为当前 `cwd`，独立进程组（`setpgid(0, 0)`）。	核对包装链 argv、cwd 以及 PID 与 PGID	!test_shell_channels_and_turn_result_for_all_output_modes !test_external_decider_routing_and_fallback_without_a_controlling_terminal !test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 6.1-02	* 若 Shell 包装器返回 `75`（`EX_TEMPFAIL`），由包装器策略决定是否透传为工具错误或由外部包装器自身拦截；若子进程返回 `124` 则置 `is_error = true`。	工具超时的反馈保留对应锚点并标为错误	!test_shell_channels_and_turn_result_for_all_output_modes !test_msh_timeout_and_signal_follow_per_call_options_and_environment_fallback !test_msh_kills_a_term_resistant_worker_and_releases_its_lock #77
 6.1-03	2. **环境与 FD 映射**：严格遵循 §3.4 与 §4.2（清空 `ANIX_*`，注入白名单、`$ANIX_INBOX`（若常驻）、`$ANIX_OUT`（若 `output=explicit`）、`$ANIX_ERR`、`$ANIX_CTL`、`$ANIX_TOOL_ARGS` 与可选 `$ANIX_EXEC_TIMEOUT_SEC`/`$ANIX_EXEC_KILL_ON_TIMEOUT`）。	核对完整工具参数及单独传递的超时字段	!test_shell_environment_and_generic_tool_args
@@ -293,6 +295,7 @@
 6.1-08	3. **退出码映射**：	不同工具退出状态进入对应工具结果的轮次锚点，并关联 Core 的实际工具结束事件	!test_trace_brackets_two_real_tools_between_provider_requests
 6.1-09	调用形式	包装器放行后实际启动的下游收到原工作目录、固定参数和原始 Unicode 命令	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
 6.1-10	内核向模型暴露单一通用工具	与公开工具名不匹配或禁用 Shell 时，离线 Provider 不能调度本地 Shell	!test_unadvertised_tool_cannot_reach_the_shell_in_either_capability_mode
+6.1-11	`<program> <prefix_args...> -c "<cmd>"`	前台管道中真实审批通过后才向下游发送原 argv，人工拒绝的原因按工具结果回喂	!test_manual_approval_accepts_input_under_core_job_control #127
 6.2-01	子进程可向 `$ANIX_CTL` 写入单行 UTF-8 JSONL 控制帧（单帧上限 64 KB）：	参考 aclr 在调用方指定的路径写入单行控制帧	!test_aclr_writes_one_frame_to_the_supplied_control_path !test_aview_image_inputs_preserve_orientation_and_bound_dimensions !test_aview_renders_selected_pdf_pages_into_distinct_private_images !test_aview_rejects_invalid_input_without_publishing_a_media_frame !test_aplan_markdown_flags_and_clear_publish_exact_steps
 6.2-02	可省略 `summary`	手工摘要逐字往返，自动摘要省略该键	!test_aclr_writes_one_frame_to_the_supplied_control_path
 6.2-03	`hold` 阻止 `--inbox` 在到期前因 `--idle-timeout` 退出；收到对应 `Anix-In-Reply-To: <id>` 消息或 `release` 帧时释放；超时自动合成 `hold-expired` 事件唤醒模型。	通过写入控制管道依次注册并释放不同 ID 的租约	!test_explicit_and_correlated_releases_only_remove_the_matching_lease
@@ -433,6 +436,8 @@ R4-03	* **决策顺序**：`auto` 直接 `exec` 转发；`deny` 仅放行白名�
 R4-04	打开 `/dev/tty` 提供	裁决器退出 2 后用真终端按 y、n、e 验证原命令、拒绝及编辑后的命令	!test_external_decider_can_escalate_to_real_tty_yes_no_and_editor
 R4-05	* **调用格式**：`anix-approve [--mode ask|auto|deny] [--safe-cmd <PREFIX>]... [--decider <BIN>] [--decider-timeout <SEC>] [--fail-on-deny] -- <SHELL_BIN> [SHELL_ARGS...] -c <CMD>`	两种裁决期限有不同的实际执行结果，验证重复选项与下游 argv	!test_decider_timeout_option_bounds_the_actual_wrapped_invocation
 R4-06	审批策略已从 Layer 1 内核移出，作为独立的可组合 POSIX 包装器存在：	独立审批包装器由 Shell 链启用，实际允许和拒绝会返回不同工具结果	!test_deny_allowlist_and_fail_on_deny_control_actual_execution
+R4-07	打开 `/dev/tty` 提供 `[y/n/e]` 交互	通过 Core 包装链的前台终端能接收 y 和 n 并正确交回终端	!test_manual_approval_accepts_input_under_core_job_control #127
+R4-08	无法打开 `/dev/tty` 时 Fail-Closed 退出 `75`	硬拒绝与没有控制终端的 ask 都阻止被包装的 Shell 启动	!test_hard_approval_denial_stops_core_before_the_next_provider_request
 R5-01	* **`aview [--max-dim 1568] [--pages 1-3] <path>`**：将本地图片/PDF 转码压缩至 `/tmp/aview_<uuid>.png`（`0600`），向 `$ANIX_CTL` 写入 `media` 帧。	图片路径与 stdin 在默认和显式尺寸上限下保留方向比例和颜色	!test_aview_image_inputs_preserve_orientation_and_bound_dimensions
 R5-02	[--pages 1-3]	默认和合法页区间由系统渲染器实际转换，检查图片几何、颜色与私有权限	!test_aview_renders_selected_pdf_pages_into_distinct_private_images #54
 R5-03	将本地图片/PDF 转码压缩	空输入、无效尺寸与非法页选项都不会发布附件	!test_aview_rejects_invalid_input_without_publishing_a_media_frame
