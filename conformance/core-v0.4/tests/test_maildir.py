@@ -3,7 +3,6 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
-import pty
 import signal
 import socket
 import stat
@@ -11,12 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import tty
 import unittest
 from xml.etree import ElementTree
 
 from test_history import text_frames, tool_frames
-from test_io import pty_bytes
 from tool_png import solid_png
 
 
@@ -69,7 +66,7 @@ def records(path):
 class Maildir(unittest.TestCase):
     def setUp(self):
         # Keep AF_UNIX addresses below the macOS sun_path limit, including on CI.
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.inbox = self.root / "inbox"
@@ -77,6 +74,9 @@ class Maildir(unittest.TestCase):
         self.calls = self.root / "calls.jsonl"
         self.env = {"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root / "run"),
                     "PATH": "/usr/bin:/bin"}
+        if os.name == "nt":
+            self.env.update(SystemRoot=os.environ["SystemRoot"], PATH=os.environ["PATH"], USERPROFILE=str(self.root),
+                            TEMP=str(self.root), TMP=str(self.root))
         self.binary = os.environ["ANIX_RFC_BINARY"]
 
     def command(self, *args, data=b""):
@@ -513,6 +513,10 @@ class Maildir(unittest.TestCase):
     # RFC §4.1-19 — pipe 与 raw PTY 对比，直接流式和按轮缓冲两种 reply 路径都只在非空且无 LF 的终端输出补 LF。
     # RFC §4.3-77 — 同一批次的独立回信文件和真实 send --wait stdout 都应等于收件进程实际 fd 1 的字节。
     def test_maildir_reply_matches_the_bytes_delivered_to_the_receivers_terminal(self):
+        import pty
+        import tty
+        from test_io import pty_bytes
+
         self.configure_receiver()
         peer = make_maildir(self.root / "peer-terminal")
         for shell in ("none", "/bin/sh"):

@@ -19,7 +19,9 @@ MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("application", type=Path, help="application checkout containing docs/RFC.md")
-    parser.add_argument("--inventory", action="store_true", help="show RFC line coverage and unresolved lines without a build")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cases", nargs="+", metavar="TEST", help="run the named RFC test methods in this suite")
+    selection.add_argument("--inventory", action="store_true", help="show RFC line coverage and unresolved lines without a build")
     platform = parser.add_mutually_exclusive_group()
     platform.add_argument("--linux-syscalls", action="store_true", help="run the Linux strace witnesses")
     platform.add_argument("--musl-target", choices=MUSL_TARGETS, help="build and test a native musl release")
@@ -57,6 +59,15 @@ def main():
             all_requirements[req.id] = req
         if root == suite:
             requirements, cases, edges = catalog, registered, linked
+    if args.cases:
+        requested = set(args.cases)
+        cases = {key: case for key, case in cases.items() if case.name in requested}
+        missing = requested - {case.name for case in cases.values()}
+        if missing:
+            parser.error("unknown RFC tests in the selected suite: " + ", ".join(sorted(missing)))
+        selected_ids = {req_id for case in cases.values() for req_id in case.assertions}
+        requirements = {key: req for key, req in requirements.items() if key in selected_ids}
+        edges = sum(len(case.assertions) for case in cases.values())
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, text=True).strip()
     print(f"Testing {revision} · {version} · {len(cases)} cases · {edges} assertion-linked pairs", flush=True)
     for req in requirements.values():
@@ -72,7 +83,7 @@ def main():
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         repo = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'
         harness = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SUITE, text=True).strip()
-        suite_path = suite.relative_to(SUITE.parents[1])
+        suite_path = suite.relative_to(SUITE.parents[1]).as_posix()
         with open(summary, "a", encoding="utf-8") as out:
             print(f"### {version} · [{revision[:8]}]({repo}/commit/{revision})\n", file=out)
             print("<details><summary>RFC 条款、用例与断言位置</summary>\n", file=out)
@@ -81,12 +92,12 @@ def main():
                 file = f"{repo}/blob/{harness}/{suite_path}/{case.path}"
                 for requirement, lines in case.assertions.items():
                     req = requirements[requirement]
-                    anchor = f"{repo}/blob/{revision}/{req.document}?plain=1#L{req.line}"
+                    anchor = f"{repo}/blob/{revision}/{req.document.as_posix()}?plain=1#L{req.line}"
                     links = ", ".join(f"[L{n}]({file}#L{n})" for n in lines)
                     print(f"| [§{req.id}]({anchor}) | [{case.name}]({file}#L{case.line}) | {links} |", file=out)
             print(file=out)
             for document in (index["RFC"], index["RUNTIME"]):
-                report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document}?plain=1")
+                report_inventory(app / document, all_requirements, out, f"{repo}/blob/{revision}/{document.as_posix()}?plain=1")
             print("\n</details>", file=out)
 
         def report(verified):

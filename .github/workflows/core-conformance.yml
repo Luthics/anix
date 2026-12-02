@@ -82,6 +82,31 @@ jobs:
           fi
           python3 -B harness/conformance/core-v0.4/check.py application --linux-syscalls
 
+  windows-maildir:
+    name: Native Windows Maildir client
+    needs: revision
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          path: application
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: application
+      - name: Verify Maildir client behavior and executed RFC assertions
+        run: >-
+          python -X utf8 -B harness/conformance/core-v0.4/check.py application --cases
+          test_invalid_send_timeout_stops_before_creating_either_maildir
+          test_wait_timeout_cleans_reply_directory_and_preserves_request
+          test_waiters_forward_every_standard_remote_exit_code_and_preserve_reply_bytes
+          test_waiter_preserves_arbitrary_reply_bytes_from_an_independent_peer
+          test_waiters_only_consume_published_replies_and_clean_their_own_queue
+
   static:
     name: Static musl (${{ matrix.target }})
     needs: revision
