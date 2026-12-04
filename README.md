@@ -17,7 +17,9 @@ Anix follows a strict, unidirectional 4-tier progression enforced at the **POSIX
 
 ## Quick Install
 
-Install the latest prebuilt release (`macOS` Apple Silicon / Intel, `Linux` x86_64 / arm64 static musl) into `~/.local`, along with a starter `~/.config/anix/config.toml`, `hooks/pre-context.d/{20-skills,30-tips}`, and `~/.config/anix/agents/bash.agent`:
+Install the latest prebuilt release (`macOS` Apple Silicon / Intel, `Linux` x86_64 / arm64 static musl, `Windows 10 1809+ / 11` x86_64) into `~/.local`, along with a starter `~/.config/anix/config.toml`, `hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}`, and `~/.config/anix/agents/bash.agent`:
+
+**Linux / macOS:**
 
 ```sh
 # Public repo (direct curl)
@@ -27,7 +29,15 @@ curl -fsSL https://raw.githubusercontent.com/Luthics/anix/main/install.sh | sh
 gh api repos/Luthics/anix/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-Then configure your provider endpoint and API key in `~/.config/anix/config.toml` (or export `OPENAI_API_KEY`), verify with `anix --doctor`, and run:
+**Windows (PowerShell 5.1 / PowerShell 7):**
+
+```powershell
+irm https://raw.githubusercontent.com/Luthics/anix/main/install.ps1 | iex
+```
+
+> **Windows shell note**: `msh.exe` defaults to PowerShell 7 (`pwsh.exe`) when installed and automatically falls back to built-in Windows PowerShell 5.1 (`powershell.exe`). Commands are executed via UTF-16LE `-EncodedCommand` with UTF-8 no-BOM encoding. Installing [PowerShell 7](https://aka.ms/powershell) is recommended for best performance and cross-platform syntax compatibility.
+
+Then configure your provider endpoint and API key in `~/.config/anix/config.toml` (or export `OPENAI_API_KEY` / `$env:OPENAI_API_KEY`), verify with `anix --doctor`, and run:
 
 ```sh
 anix --doctor
@@ -86,7 +96,8 @@ cargo xtest
 cargo build --release --workspace --target x86_64-unknown-linux-musl
 
 # Install locally built binaries & Layer 2 hooks into ~/.local and ~/.config/anix
-./scripts/install-local.sh
+./scripts/install-local.sh          # Linux / macOS
+.\scripts\install-local.ps1         # Windows (PowerShell)
 ```
 
 ## License

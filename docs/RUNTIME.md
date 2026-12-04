@@ -100,3 +100,13 @@ shell: anix-approve --decider ~/.config/anix/my-policy -- msh
 * **一键安装**：`install.sh` / `scripts/install-local.sh` 安装静态零依赖二进制至 `~/.local/{bin,libexec/anix}`，释放默认 `hooks/pre-context.d/{20-skills,30-tips}` 与初始配置模板。
 * **Linux 强化**：支持纯静态 `x86_64/aarch64-unknown-linux-musl` 构建，及 `--sandbox` Linux Landlock 只读/读写隔离。
 * **`anix --doctor`**：检查内核环境、配置文件、权限位、`shell` 与默认 Provider 连通性。
+
+## 9. Windows 原生运行说明（Win10 1809+ / Win11）
+
+* **一键安装**：`irm https://raw.githubusercontent.com/Luthics/anix/main/install.ps1 | iex`（下载统一 `.tar.gz` 发行包、SHA-256 校验、使用系统内置 `tar.exe` 解压并自动配置用户 `PATH`）。
+* **Shell 选择与 PowerShell 5.1 注意事项**：
+  * `msh.exe` 优先调用 PowerShell 7（`pwsh.exe`），未安装时自动回退至系统自带 Windows PowerShell 5.1（`powershell.exe`）；也可通过 `MSH_WIN_SHELL` 显式指定。
+  * 命令统一通过 UTF-16LE Base64 `-EncodedCommand` 传递并强制 UTF-8 无 BOM 编码；PowerShell 5.1 下不支持 `&&` / `||` 链式操作符，建议安装 PowerShell 7 以获得更好性能与语法体验。
+* **侧信道与 Trace**：
+  * `$env:ANIX_OUT` 与 `$env:ANIX_ERR` 为只写输出通道（使用 `Add-Content` / `Set-Content` 写入）；`$env:ANIX_CTL` 为 Win32 Named Pipe（由 `aview` / `aclr` / `aplan` / `asub` 自动写入）。
+  * 结构化 Trace 通道通过环境变量 `ANIX_TRACE_PIPE=\\.\pipe\...` 接入（替代 POSIX `--trace-fd=<N>`）。

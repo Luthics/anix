@@ -26,15 +26,23 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             musl: true
+            windows: false
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             musl: true
+            windows: false
           - target: aarch64-apple-darwin
             os: macos-latest
             musl: false
+            windows: false
           - target: x86_64-apple-darwin
             os: macos-latest
             musl: false
+            windows: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            musl: false
+            windows: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,8 +78,9 @@ jobs:
             fi
           done
 
-      - name: Package FHS archive
+      - name: Package FHS archive (Unix)
         id: package
+        if: "!matrix.windows"
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -101,6 +110,36 @@ jobs:
           mkdir -p artifacts
           tar -C dist -czf "artifacts/anix-${TAG}-${{ matrix.target }}.tar.gz" "anix-${TAG}-${{ matrix.target }}"
           printf 'version=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Package FHS archive (Windows)
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $dirName = "anix-$tag-${{ matrix.target }}"
+          $stage = Join-Path "dist" $dirName
+          $binDir = "target/${{ matrix.target }}/release"
+
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/libexec/anix/tools", "$stage/examples", "artifacts" | Out-Null
+          Copy-Item "$binDir/anix.exe" "$stage/bin/anix.exe"
+          foreach ($b in @("msh.exe", "anix-approve.exe", "anix-hook.exe", "anix-provider.exe")) {
+            Copy-Item "$binDir/$b" "$stage/libexec/anix/$b"
+          }
+          foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
+            Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/$alias"
+          }
+          foreach ($tool in @("aview.exe", "aclr.exe", "aplan.exe", "asub.exe", "aedit.exe")) {
+            Copy-Item "$binDir/$tool" "$stage/libexec/anix/tools/$tool"
+          }
+          Copy-Item "examples/bash.agent" "$stage/examples/bash.agent"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+
+          & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
 
       - name: Set up Docker Buildx
         if: matrix.musl

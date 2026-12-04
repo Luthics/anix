@@ -254,16 +254,12 @@ else
     fi
   done
 fi
-install -m 0755 "${STAGE}/libexec/anix/tools/aview" "${PREFIX}/libexec/anix/tools/aview"
-install -m 0755 "${STAGE}/libexec/anix/tools/aclr" "${PREFIX}/libexec/anix/tools/aclr"
-if [ -f "${STAGE}/libexec/anix/tools/aplan" ]; then
-  install -m 0755 "${STAGE}/libexec/anix/tools/aplan" "${PREFIX}/libexec/anix/tools/aplan"
-fi
-if [ -f "${STAGE}/libexec/anix/tools/asub" ]; then
-  install -m 0755 "${STAGE}/libexec/anix/tools/asub" "${PREFIX}/libexec/anix/tools/asub"
-fi
-if [ -f "${STAGE}/libexec/anix/tools/aedit" ]; then
-  install -m 0755 "${STAGE}/libexec/anix/tools/aedit" "${PREFIX}/libexec/anix/tools/aedit"
+if [ -d "${STAGE}/libexec/anix/tools" ]; then
+  for tool_bin in "${STAGE}"/libexec/anix/tools/*; do
+    if [ -f "$tool_bin" ]; then
+      install -m 0755 "$tool_bin" "${PREFIX}/libexec/anix/tools/$(basename "$tool_bin")"
+    fi
+  done
 fi
 
 mkdir -p "${CONFIG_DIR}" "${AGENTS_DIR}" "${CONFIG_DIR}/hooks/pre-context.d"
