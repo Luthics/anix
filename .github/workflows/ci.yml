@@ -38,16 +38,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Enforce workspace dependency & feature boundaries
         run: |
-          if grep -rnE '(bindings|ports|packaging)/' host/*/Cargo.toml core/*/Cargo.toml; then
-            echo "ERROR: core/ or host/ must not depend on bindings/, ports/, or packaging/" >&2
+          if grep -rnE '(bindings|ports|packaging)/' host/*/Cargo.toml core/*/Cargo.toml codecs/*/Cargo.toml; then
+            echo "ERROR: core/, codecs/, or host/ must not depend on bindings/, ports/, or packaging/" >&2
+            exit 1
+          fi
+          if grep -rnE 'codecs/|anix-llm-codec' core/*/Cargo.toml host/anix-core/Cargo.toml; then
+            echo "ERROR: core/ and host/anix-core must not depend on codecs/" >&2
+            exit 1
+          fi
+          if grep -rnE 'host/' codecs/*/Cargo.toml; then
+            echo "ERROR: codecs/ must not depend on host/" >&2
             exit 1
           fi
           if grep -rn 'legacy-win9x' host/ --exclude-dir=anix-os; then
             echo "ERROR: legacy-win9x feature must remain strictly confined to host/anix-os" >&2
             exit 1
           fi
-      - name: Verify core/ builds with no_std (--no-default-features)
-        run: cargo check --no-default-features -p anix-proto -p anix-kernel -p anix-transport
+      - name: Verify core/ and codecs/ build with no_std (--no-default-features)
+        run: cargo check --no-default-features -p anix-proto -p anix-kernel -p anix-transport -p anix-llm-codec
       - name: Verify standalone bindings (C ABI & WASM)
         run: |
           cargo clippy --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings

@@ -25,13 +25,18 @@ Ring 2: core/anix-transport    (#![no_std] + alloc)  ── Layer 2: Transport D
             │
     ┌───────┼──────────────────────────────┬────────────────────────┐
     ▼       ▼                              ▼                        ▼
+`codecs/` (`#![no_std]` + alloc, Layer 2)
+• codecs/anix-llm-codec  (OpenAI Responses / OpenAI Compat / Anthropic HTTP+SSE codec)
+    │
+    ├───────┬──────────────────────────────┬────────────────────────┐
+    ▼       ▼                              ▼                        ▼
 `host/`                     `bindings/`                  `ports/`
 Full-OS CLI runtime         Stable ABI exports           No-std self-hosted ports
 (root Cargo workspace)      (caller owns I/O)            (port owns I/O)
 • host/anix-os              • bindings/c     (libanix)   • ports/esp32c3  (RISC-V MCU)
 • host/anix-core            • bindings/wasm  (WASM)      • ports/linux001 (i386 a.out)
 • host/msh
-• host/anix-providers
+• host/anix-providers (thin ureq driver over `anix-llm-codec`)
 • host/anix-tools
     │
     ▼
@@ -43,8 +48,8 @@ Full-OS CLI runtime         Stable ABI exports           No-std self-hosted port
 Dependency direction is strictly acyclic:
 
 ```text
-(future sdk/) ──▶ bindings/ ──▶ core/ ◀── ports/
-                  packaging/ ──▶ host/ ──▶ core/
+(future sdk/) ──▶ bindings/ ──▶ codecs/ ──▶ core/ ◀── ports/
+                  packaging/ ──▶ host/ ───▶ codecs/ (anix-providers only; anix-core ──▶ core/ only)
 ```
 
 ## Layer 1 — Runtime Decoupling (`anix-kernel`)
@@ -62,6 +67,7 @@ Dependency direction is strictly acyclic:
 
 ## Workspace Hygiene Principle
 
-- Root `Cargo.toml` contains only `core/*` and `host/*`, and explicitly excludes `bindings/`, `ports/`, and `packaging/`.
+- Root `Cargo.toml` contains only `core/*`, `codecs/*`, and `host/*`, and explicitly excludes `bindings/`, `ports/`, and `packaging/`.
+- `core/*` and `host/anix-core` never depend on `codecs/*` (enforced by CI).
 - Exotic toolchains (`wasm-bindgen`, `js-sys`, `linked_list_allocator`, `esp-hal`, nightly `build-std`, `rust9x`) never enter the root workspace or `Cargo.lock`.
 - `legacy-win9x` is strictly confined to `host/anix-os` (enforced by CI).
