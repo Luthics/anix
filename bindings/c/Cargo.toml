@@ -17,6 +17,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 anix-kernel = { path = "../../core/anix-kernel" }
+anix-llm-codec = { path = "../../codecs/anix-llm-codec", default-features = false }
 anix-proto = { path = "../../core/anix-proto", default-features = false }
 anix-transport = { path = "../../core/anix-transport", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

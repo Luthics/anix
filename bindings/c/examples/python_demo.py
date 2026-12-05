@@ -38,10 +38,25 @@ def load_libanix() -> ctypes.CDLL:
     lib.anix_kernel_step.restype = ctypes.c_void_p
     lib.anix_kernel_request_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64]
     lib.anix_kernel_request_json.restype = ctypes.c_void_p
+    lib.anix_kernel_encode_http_request.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.anix_kernel_encode_http_request.restype = ctypes.c_void_p
     lib.anix_kernel_next_deadline_ms.argtypes = [ctypes.c_void_p]
     lib.anix_kernel_next_deadline_ms.restype = ctypes.c_int64
     lib.anix_kernel_phase_json.argtypes = [ctypes.c_void_p]
     lib.anix_kernel_phase_json.restype = ctypes.c_void_p
+    lib.anix_llm_classify_http_error.argtypes = [ctypes.c_uint16, ctypes.c_char_p, ctypes.c_int]
+    lib.anix_llm_classify_http_error.restype = ctypes.c_void_p
+    lib.anix_llm_decoder_new.argtypes = [ctypes.c_char_p]
+    lib.anix_llm_decoder_new.restype = ctypes.c_void_p
+    lib.anix_llm_decoder_on_headers.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.anix_llm_decoder_on_headers.restype = ctypes.c_void_p
+    lib.anix_llm_decoder_feed.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.anix_llm_decoder_feed.restype = ctypes.c_void_p
+    lib.anix_llm_decoder_finish.argtypes = [ctypes.c_void_p]
+    lib.anix_llm_decoder_finish.restype = ctypes.c_void_p
+    lib.anix_llm_decoder_is_terminated.argtypes = [ctypes.c_void_p]
+    lib.anix_llm_decoder_is_terminated.restype = ctypes.c_int
+    lib.anix_llm_decoder_free.argtypes = [ctypes.c_void_p]
     lib.anix_string_free.argtypes = [ctypes.c_void_p]
     return lib
 
@@ -122,45 +137,66 @@ def main() -> None:
                     )
                 )
                 assert req["type"] == "request" and req["session_id"] == "py-ffi-demo"
+                # Exercise zero-copy Sans-I/O HTTP request encoding + chunked SSE decoding via libanix.
+                http_req = json.loads(
+                    take_string(
+                        lib,
+                        lib.anix_kernel_encode_http_request(
+                            kernel,
+                            b"openai-compat",
+                            json.dumps(
+                                {
+                                    "base_url": "https://api.example.com/v1",
+                                    "api_key": "sk-demo",
+                                    "model": "mock-model",
+                                }
+                            ).encode("utf-8"),
+                        ),
+                    )
+                )
+                assert http_req["url"] == "https://api.example.com/v1/chat/completions"
+                assert ["Authorization", "Bearer sk-demo"] in http_req["headers"]
+
                 if turn == 1:
-                    pending += step(
-                        {
-                            "type": "provider_frame",
-                            "event": {
-                                "type": "tool_call",
-                                "id": "call-add-1",
-                                "name": "add",
-                                "arguments": {"a": 20, "b": 22},
-                            },
-                            "ts": "2026-01-01T00:00:02Z",
-                        },
-                        1100,
-                    )
-                    pending += step(
-                        {
-                            "type": "provider_frame",
-                            "event": {"type": "done", "finish_reason": "tool_calls"},
-                            "ts": "2026-01-01T00:00:02Z",
-                        },
-                        1100,
-                    )
+                    sse = (
+                        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-add-1","type":"function","function":{"name":"add","arguments":"{\\"a\\":20,\\"b\\":22}"}}]}}]}\n\n'
+                        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                    ts_str, t_ms = "2026-01-01T00:00:02Z", 1100
                 else:
-                    pending += step(
-                        {
-                            "type": "provider_frame",
-                            "event": {"type": "text_delta", "text": "The sum is 42."},
-                            "ts": "2026-01-01T00:00:04Z",
-                        },
-                        1300,
+                    sse = (
+                        'data: {"choices":[{"index":0,"delta":{"content":"The sum is "}}]}\n\n'
+                        'data: {"choices":[{"index":0,"delta":{"content":"42."},"finish_reason":"stop"}]}\n\n'
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                    ts_str, t_ms = "2026-01-01T00:00:04Z", 1300
+
+                decoder = lib.anix_llm_decoder_new(b"openai-compat")
+                assert decoder, lib.anix_last_error()
+                try:
+                    kind = take_string(
+                        lib,
+                        lib.anix_llm_decoder_on_headers(
+                            decoder, b'{"Content-Type": "text/event-stream"}'
+                        ),
                     )
-                    pending += step(
-                        {
-                            "type": "provider_frame",
-                            "event": {"type": "done", "finish_reason": "stop"},
-                            "ts": "2026-01-01T00:00:04Z",
-                        },
-                        1300,
-                    )
+                    assert kind == "event_stream"
+                    for i in range(0, len(sse), 11):
+                        chunk = sse[i : i + 11]
+                        decoded = json.loads(
+                            take_string(lib, lib.anix_llm_decoder_feed(decoder, chunk, len(chunk)))
+                        )
+                        for ev in decoded:
+                            pending += step(
+                                {"type": "provider_frame", "event": ev, "ts": ts_str}, t_ms
+                            )
+                    tail = json.loads(take_string(lib, lib.anix_llm_decoder_finish(decoder)))
+                    for ev in tail:
+                        pending += step({"type": "provider_frame", "event": ev, "ts": ts_str}, t_ms)
+                    assert lib.anix_llm_decoder_is_terminated(decoder) == 1
+                finally:
+                    lib.anix_llm_decoder_free(decoder)
             elif kind == "invoke_tool":
                 call = data["call"]
                 args = call["arguments"]
@@ -197,7 +233,14 @@ def main() -> None:
     assert any("The sum is 42." in (m.get("text") or "") for m in resumed_req["messages"])
     lib.anix_kernel_free(restored)
 
-    print("Python ctypes FFI smoke test passed (tool call + mailbox reply + WAL restore)!")
+    err_ev = json.loads(
+        take_string(
+            lib, lib.anix_llm_classify_http_error(429, b'{"error":{"message":"slow"}}', 0)
+        )
+    )
+    assert err_ev["code"] == "rate_limit" and err_ev["retryable"] is True
+
+    print("Python ctypes FFI smoke test passed (tool call + LLM codec + mailbox reply + WAL restore)!")
 
 
 if __name__ == "__main__":

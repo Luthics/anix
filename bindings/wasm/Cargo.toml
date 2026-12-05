@@ -16,9 +16,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anix-kernel = { path = "../../core/anix-kernel" }
+anix-llm-codec = { path = "../../codecs/anix-llm-codec", default-features = false }
 anix-proto = { path = "../../core/anix-proto", default-features = false }
 anix-transport = { path = "../../core/anix-transport", default-features = false }
 js-sys = "0.3"
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

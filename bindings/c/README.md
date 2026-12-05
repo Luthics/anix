@@ -1,6 +1,6 @@
 # Anix C ABI Binding (`bindings/c`)
 
-Compiles the pure Sans-I/O **`core/anix-kernel`** into a standard C ABI dynamic/static library so any language or host software can embed Anix directly:
+Compiles the pure Sans-I/O **`core/anix-kernel`** and **`codecs/anix-llm-codec`** into a standard C ABI dynamic/static library so any language or host software can embed both the Anix agent loop and OpenAI/Anthropic HTTP/SSE wire codec directly:
 
 | Platform | Dynamic Library | Static Library |
 |---|---|---|

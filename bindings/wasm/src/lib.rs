@@ -1,7 +1,8 @@
-//! Browser WebAssembly host adapter for `anix-kernel` + `anix-transport`.
+//! Browser WebAssembly host adapter for `anix-kernel`, `anix-transport`, and `anix-llm-codec`.
 //!
-//! Drives the pure Sans-I/O [`AgentKernel`] directly from native JS Promises / `async`
-//! without `Waker::noop()`, callback traits, or per-turn `IrStream` cloning.
+//! Drives the pure Sans-I/O [`AgentKernel`] and [`StreamDecoder`] directly from native JS
+//! Promises / `fetch()` / `ReadableStream` without `Waker::noop()`, callback traits,
+//! per-turn `IrStream` cloning, or a backend `anix-provider` process.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -9,15 +10,20 @@ use std::fmt::Display;
 use anix_kernel::{
     AgentKernel, KernelConfig, KernelEffect, KernelEvent, KernelFailure, SessionState,
 };
+use anix_llm_codec::{
+    Auth, Dialect, EncodeOptions, ResolvedMedia, ResponseKind, StreamDecoder, classify_http_error,
+    decode_models_response, encode_models_request, encode_request,
+};
 use anix_proto::IR_VERSION;
 use anix_proto::ir::{
     HeaderTag, IrHeader, IrMessage, IrMeta, OutputMode, StderrMode, ToolCall, ToolDef,
 };
-use anix_proto::provider::ProviderEvent;
+use anix_proto::provider::{ProviderEvent, ProviderRequestEnvelope, ProviderRequestRef};
 use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use anix_transport::codec::{envelope as env_codec, jsonl};
 use js_sys::{Date, Function, Promise};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -45,6 +51,225 @@ fn timestamp() -> Result<String, JsValue> {
         .to_iso_string()
         .as_string()
         .ok_or_else(|| js_err("could not read browser clock"))
+}
+
+fn parse_dialect(raw: &str) -> Result<Dialect, JsValue> {
+    Dialect::from_name(raw).ok_or_else(|| {
+        js_err(format!(
+            "unknown dialect `{raw}` (expected: openai-responses, openai-compat, anthropic)"
+        ))
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct WasmEncodeOptions {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    browser_direct: bool,
+    #[serde(default)]
+    extra_headers: Vec<(String, String)>,
+    #[serde(default)]
+    media_base64: BTreeMap<String, String>,
+}
+
+impl WasmEncodeOptions {
+    fn parse(raw: &str) -> Result<Self, JsValue> {
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(raw).map_err(|e| js_err(format!("invalid options_json: {e}")))
+    }
+
+    fn as_encode_options(&self) -> EncodeOptions<'_> {
+        EncodeOptions {
+            base_url: self.base_url.as_deref(),
+            api_key: self.api_key.as_deref(),
+            auth: None,
+            model: self.model.as_deref(),
+            session_id: self.session_id.as_deref(),
+            browser_direct: self.browser_direct,
+            extra_headers: self.extra_headers.clone(),
+        }
+    }
+
+    fn resolved_media(&self) -> ResolvedMedia {
+        let mut resolved = ResolvedMedia::new();
+        for (path, b64) in &self.media_base64 {
+            resolved.insert_base64(path.clone(), b64.clone());
+        }
+        resolved
+    }
+}
+
+fn parse_headers_json(raw: &str) -> Result<Vec<(String, String)>, JsValue> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| js_err(format!("invalid headers_json: {e}")))?;
+    match val {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = item
+                    .as_array()
+                    .ok_or_else(|| js_err("header entry must be a [name, value] array"))?;
+                if pair.len() != 2 {
+                    return Err(js_err("header entry must have exactly 2 strings"));
+                }
+                let k = pair[0]
+                    .as_str()
+                    .ok_or_else(|| js_err("header name must be a string"))?;
+                let v = pair[1]
+                    .as_str()
+                    .ok_or_else(|| js_err("header value must be a string"))?;
+                out.push((k.to_owned(), v.to_owned()));
+            }
+            Ok(out)
+        }
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| js_err(format!("header `{k}` value must be a string")))?;
+                out.push((k, s.to_owned()));
+            }
+            Ok(out)
+        }
+        _ => Err(js_err(
+            "headers_json must be a JSON object or [[k,v]] array",
+        )),
+    }
+}
+
+/// Encode a canonical `ProviderRequestEnvelope` JSON into an upstream HTTP request
+/// (`{ method, url, headers, body, has_media, warnings }`) for direct browser `fetch()`.
+#[wasm_bindgen]
+pub fn encode_llm_request(
+    dialect: &str,
+    request_json: &str,
+    options_json: &str,
+) -> Result<String, JsValue> {
+    let dialect = parse_dialect(dialect)?;
+    let envelope: ProviderRequestEnvelope = serde_json::from_str(request_json)
+        .map_err(|e| js_err(format!("invalid request_json: {e}")))?;
+    let opts = WasmEncodeOptions::parse(options_json)?;
+    let encode_opts = opts.as_encode_options();
+    let media = opts.resolved_media();
+
+    let req_model = envelope.model.clone();
+    let req_sid = envelope.session_id.clone();
+    let req_id = envelope.request_id.clone();
+    let timeout_sec = envelope.timeout_sec;
+    let stream = envelope.into_ir_stream();
+    let view = ProviderRequestRef::new(
+        &stream.header,
+        &stream.messages,
+        req_id.as_deref(),
+        req_sid.as_deref(),
+        req_model.as_deref(),
+        timeout_sec,
+    );
+
+    let encoded = encode_request(dialect, &view, &encode_opts, &media).map_err(js_err)?;
+    serde_json::to_string(&encoded).map_err(js_err)
+}
+
+/// Encode an upstream `/models` discovery HTTP `GET` request.
+#[wasm_bindgen]
+pub fn encode_llm_models_request(dialect: &str, options_json: &str) -> Result<String, JsValue> {
+    let dialect = parse_dialect(dialect)?;
+    let opts = WasmEncodeOptions::parse(options_json)?;
+    let auth = opts
+        .api_key
+        .as_deref()
+        .map(|k| Auth::for_dialect(dialect, k))
+        .unwrap_or(Auth::None);
+    let encoded =
+        encode_models_request(dialect, opts.base_url.as_deref(), auth, opts.browser_direct);
+    serde_json::to_string(&encoded).map_err(js_err)
+}
+
+/// Decode an upstream `/models` JSON payload into standardized `ListedModel[]` JSON.
+#[wasm_bindgen]
+pub fn decode_llm_models_response(raw_json: &str) -> Result<String, JsValue> {
+    let models = decode_models_response(raw_json).map_err(js_err)?;
+    serde_json::to_string(&models).map_err(js_err)
+}
+
+/// Classify a non-2xx HTTP status and response body into a canonical `ProviderEvent::Error` JSON.
+#[wasm_bindgen]
+pub fn classify_llm_http_error(
+    status: u16,
+    body: &str,
+    request_has_media: bool,
+) -> Result<String, JsValue> {
+    let event = classify_http_error(status, body, request_has_media);
+    serde_json::to_string(&event).map_err(js_err)
+}
+
+/// Stateful incremental SSE / JSON response decoder for browser `ReadableStream` chunks.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct LlmStreamDecoder {
+    inner: StreamDecoder,
+}
+
+#[wasm_bindgen]
+impl LlmStreamDecoder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(dialect: &str) -> Result<LlmStreamDecoder, JsValue> {
+        let dialect = parse_dialect(dialect)?;
+        Ok(Self {
+            inner: StreamDecoder::new(dialect),
+        })
+    }
+
+    /// Inspect HTTP response headers (`{...}` or `[[k, v], ...]`) to capture `x-codex-turn-state`
+    /// and auto-detect `application/json` fallback. Returns `"event_stream"` or `"json"`.
+    pub fn on_response_headers(&mut self, headers_json: &str) -> Result<String, JsValue> {
+        let owned = parse_headers_json(headers_json)?;
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let kind = self.inner.on_response_headers(&refs);
+        Ok(match kind {
+            ResponseKind::EventStream => "event_stream".into(),
+            ResponseKind::Json => "json".into(),
+        })
+    }
+
+    /// Feed raw bytes (`Uint8Array`) from a `fetch()` `ReadableStream` reader and return a
+    /// JSON array of decoded [`ProviderEvent`]s.
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<String, JsValue> {
+        let mut out = Vec::new();
+        self.inner.feed(chunk, &mut out);
+        serde_json::to_string(&out).map_err(js_err)
+    }
+
+    /// Signal clean EOF and flush final [`ProviderEvent`]s (guaranteeing `done` or `error`).
+    pub fn finish(&mut self) -> Result<String, JsValue> {
+        let mut out = Vec::new();
+        self.inner.finish(&mut out);
+        serde_json::to_string(&out).map_err(js_err)
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.inner.is_terminated()
+    }
+
+    pub fn had_error(&self) -> bool {
+        self.inner.had_error()
+    }
 }
 
 fn browser_header(tools: Vec<ToolDef>, max_turns: u32) -> IrHeader {
@@ -122,6 +347,161 @@ async fn call_tool(invoke_cb: &Function, call: &ToolCall) -> (i32, String) {
             Err(err) => (1, extract_js_error(err)),
         },
         Err(err) => (1, extract_js_error(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct KernelInitOptions {
+    #[serde(default = "default_session_id")]
+    session_id: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    tools: Vec<ToolDef>,
+    #[serde(default = "default_cwd")]
+    cwd: String,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    ts: String,
+    #[serde(default = "default_true")]
+    tree_mode: bool,
+    #[serde(default)]
+    config: KernelConfig,
+}
+
+fn default_session_id() -> String {
+    "wasm-session".into()
+}
+
+fn default_cwd() -> String {
+    "/".into()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl KernelInitOptions {
+    fn to_header(&self) -> IrHeader {
+        IrHeader {
+            ir_version: IR_VERSION,
+            record_type: HeaderTag::Header,
+            tools: self.tools.clone(),
+            max_output_tokens: self.max_output_tokens,
+            params: BTreeMap::new(),
+            meta: IrMeta {
+                stderr_mode: StderrMode::Auto,
+                output_mode: Some(OutputMode::Reply),
+                cwd: self.cwd.clone(),
+                turn_budget: Some(self.config.max_turns),
+                extra: BTreeMap::new(),
+            },
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// Low-level Sans-I/O kernel handle for hosts driving their own streaming `fetch()` /
+/// `ReadableStream` + [`LlmStreamDecoder`] loop (real-time deltas, zero `IrStream` cloning).
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct WasmKernel {
+    inner: AgentKernel,
+    init_wal: String,
+}
+
+#[wasm_bindgen]
+impl WasmKernel {
+    #[wasm_bindgen(constructor)]
+    pub fn new(init_json: &str, now_ms: f64) -> Result<WasmKernel, JsValue> {
+        let opts: KernelInitOptions = serde_json::from_str(init_json)
+            .map_err(|e| js_err(format!("invalid init_json: {e}")))?;
+        let header = opts.to_header();
+        let initial_msgs = if opts.system_prompt.is_empty() {
+            Vec::new()
+        } else {
+            vec![IrMessage::system(0, opts.system_prompt)]
+        };
+        let (session, wal_events) = SessionState::start_fresh(
+            opts.session_id,
+            header,
+            initial_msgs,
+            WalConfigSnapshot {
+                output: Some(OutputMode::Reply),
+                ..Default::default()
+            },
+            opts.tree_mode,
+            &opts.ts,
+        );
+        let mut init_wal = String::new();
+        for ev in &wal_events {
+            init_wal.push_str(&jsonl::encode_wal_event(ev).map_err(js_err)?);
+            init_wal.push('\n');
+        }
+        Ok(Self {
+            inner: AgentKernel::new(opts.config, session, now_ms.max(0.0) as u64),
+            init_wal,
+        })
+    }
+
+    pub fn from_wal(init_json: &str, wal_jsonl: &str, now_ms: f64) -> Result<WasmKernel, JsValue> {
+        let opts: KernelInitOptions = serde_json::from_str(init_json)
+            .map_err(|e| js_err(format!("invalid init_json: {e}")))?;
+        let header = opts.to_header();
+        let mut events = Vec::new();
+        for line in wal_jsonl.lines().filter(|l| !l.trim().is_empty()) {
+            events.push(jsonl::decode_wal_event(line).map_err(js_err)?);
+        }
+        let session = SessionState::replay_events(header, events, opts.session_id);
+        Ok(Self {
+            inner: AgentKernel::new(opts.config, session, now_ms.max(0.0) as u64),
+            init_wal: String::new(),
+        })
+    }
+
+    /// Initial WAL JSONL lines produced by `new()`.
+    pub fn init_wal(&self) -> String {
+        self.init_wal.clone()
+    }
+
+    /// Advance the Sans-I/O state machine with one JSON-encoded `KernelEvent` and return a
+    /// JSON array of `KernelEffect`s.
+    pub fn step(&mut self, event_json: &str, now_ms: f64) -> Result<String, JsValue> {
+        let event: KernelEvent = serde_json::from_str(event_json)
+            .map_err(|e| js_err(format!("invalid event_json: {e}")))?;
+        let effects = self.inner.step(event, now_ms.max(0.0) as u64);
+        serde_json::to_string(&effects).map_err(js_err)
+    }
+
+    /// Encode the current turn's active messages directly into an upstream HTTP request
+    /// (`{ method, url, headers, body, has_media, warnings }`) with zero `IrStream` cloning.
+    pub fn encode_http_request(
+        &self,
+        dialect: &str,
+        options_json: &str,
+    ) -> Result<String, JsValue> {
+        let dialect = parse_dialect(dialect)?;
+        let opts = WasmEncodeOptions::parse(options_json)?;
+        let encode_opts = opts.as_encode_options();
+        let media = {
+            let mut m = ResolvedMedia::new();
+            for (path, b64) in &opts.media_base64 {
+                m.insert_base64(path.clone(), b64.clone());
+            }
+            m
+        };
+        let view = self.inner.request_view(None, opts.model.as_deref(), None);
+        let encoded = encode_request(dialect, &view, &encode_opts, &media).map_err(js_err)?;
+        serde_json::to_string(&encoded).map_err(js_err)
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.inner.next_deadline_ms().map(|ms| ms as f64)
+    }
+
+    pub fn phase_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.phase()).map_err(js_err)
     }
 }
 

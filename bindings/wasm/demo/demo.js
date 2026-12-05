@@ -1,4 +1,10 @@
-import init, { BrowserSession, run_agent } from './anix_browser.js';
+import init, {
+    BrowserSession,
+    LlmStreamDecoder,
+    classify_llm_http_error,
+    encode_llm_request,
+    run_agent,
+} from './anix_browser.js';
 
 const button = document.querySelector('#run');
 const domButton = document.querySelector('#run-dom');
@@ -74,7 +80,61 @@ const defaultPrompt = query.get('prompt') ?? 'Return the exact receipt this page
 const defaultInstructions = 'Use the available capabilities when you need to observe local data. Reply briefly.';
 const domInstructions = 'The workspace is the editable DOM in the iframe. Inspect the relevant state before editing, then read it back in the same tool call when possible. A verified empty workspace satisfies a request to clear it. Use conversation history for follow-ups and give a short final reply once the request is answered.';
 
+async function inferDirect(request, config) {
+    const encoded = JSON.parse(encode_llm_request(config.dialect, request, JSON.stringify({
+        base_url: config.baseUrl || undefined,
+        api_key: config.apiKey || undefined,
+        model: config.model,
+        browser_direct: true,
+    })));
+    const headers = Object.fromEntries(encoded.headers);
+    const response = await fetch(encoded.url, {
+        method: encoded.method,
+        headers,
+        body: encoded.body,
+    });
+    if (!response.ok) {
+        const errBody = await response.text().catch(() => '');
+        return classify_llm_http_error(response.status, errBody, encoded.has_media) + '\n';
+    }
+    const decoder = new LlmStreamDecoder(config.dialect);
+    try {
+        const respHeaders = [];
+        response.headers.forEach((value, key) => respHeaders.push([key, value]));
+        decoder.on_response_headers(JSON.stringify(respHeaders));
+        const lines = [];
+        const pushEvents = (jsonArr) => {
+            for (const ev of JSON.parse(jsonArr)) lines.push(JSON.stringify(ev));
+        };
+        if (response.body) {
+            const reader = response.body.getReader();
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                pushEvents(decoder.feed(value));
+                if (decoder.is_terminated()) break;
+            }
+        } else {
+            pushEvents(decoder.feed(new Uint8Array(await response.arrayBuffer())));
+        }
+        pushEvents(decoder.finish());
+        return lines.join('\n') + '\n';
+    } finally {
+        decoder.free();
+    }
+}
+
 async function infer(request) {
+    const directDialect = query.get('dialect');
+    const directModel = query.get('model');
+    if (directDialect && directModel) {
+        return inferDirect(request, {
+            dialect: directDialect,
+            model: directModel,
+            baseUrl: query.get('base_url') ?? '',
+            apiKey: query.get('api_key') ?? sessionStorage.getItem('anix:api-key') ?? '',
+        });
+    }
     const response = await fetch('/provider', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

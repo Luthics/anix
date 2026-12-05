@@ -1,13 +1,14 @@
 /*
  * Anix C ABI (libanix.so / libanix.dylib / anix.dll)
  *
- * Pure Sans-I/O Agent Loop & Mailbox Kernel: zero threads, zero blocking I/O,
- * zero signal handlers, zero async runtime. Safe to embed in C, C++, Python,
- * Go, C#, Swift, Node.js, Lua, game engines, and legacy Win32/POSIX apps.
+ * Pure Sans-I/O Agent Loop, Mailbox Kernel, and LLM Wire Codec: zero threads,
+ * zero blocking I/O, zero signal handlers, zero async runtime. Safe to embed in
+ * C, C++, Python, Go, C#, Swift, Node.js, Bun, Lua, game engines, and legacy
+ * Win32/POSIX apps.
  *
  * Ownership rules:
- *   - Every non-NULL `char*` returned by `anix_kernel_*` (or written to
- *     `out_init_wal_jsonl`) MUST be freed with `anix_string_free()`.
+ *   - Every non-NULL `char*` returned by `anix_kernel_*` / `anix_llm_*` (or
+ *     written to `out_init_wal_jsonl`) MUST be freed with `anix_string_free()`.
  *   - `const char*` returned by `anix_version()` has static lifetime (do NOT free).
  *   - `const char*` returned by `anix_last_error()` is thread-local and valid
  *     until the next `anix_*` call on the same thread (do NOT free).
@@ -16,6 +17,7 @@
 #ifndef ANIX_H
 #define ANIX_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +25,7 @@ extern "C" {
 #endif
 
 typedef struct AnixKernel AnixKernel;
+typedef struct AnixLlmDecoder AnixLlmDecoder;
 
 /* Static version string (e.g. "0.0.13 (anix-kernel IR 1)"). Do not free. */
 const char* anix_version(void);
@@ -113,6 +116,31 @@ char* anix_kernel_request_json(
 );
 
 /*
+ * Encode the current turn's active messages directly into an upstream LLM HTTP
+ * request JSON (`{ method, url, headers, body, has_media, warnings }`) without
+ * cloning `IrStream`.
+ *
+ * `dialect`: "openai-responses" | "openai-compat" | "anthropic".
+ * `options_json`: optional JSON object (may be NULL):
+ *   {
+ *     "base_url": "https://api.openai.com/v1",
+ *     "api_key": "sk-...",
+ *     "model": "gpt-5",
+ *     "session_id": "sid-1",
+ *     "browser_direct": false,
+ *     "extra_headers": [["X-Title", "my-app"]],
+ *     "media_base64": { "/img.png": "iVBOR..." }
+ *   }
+ *
+ * Returns a heap-allocated JSON string or NULL on error. Free with `anix_string_free()`.
+ */
+char* anix_kernel_encode_http_request(
+    const AnixKernel* kernel,
+    const char* dialect,
+    const char* options_json
+);
+
+/*
  * Return the earliest monotonic millisecond deadline for hold leases or idle
  * timeout, or -1 if no deadline is active (or `kernel` is NULL).
  */
@@ -124,7 +152,87 @@ int64_t anix_kernel_next_deadline_ms(const AnixKernel* kernel);
  */
 char* anix_kernel_phase_json(const AnixKernel* kernel);
 
-/* Free any `char*` returned by `anix_kernel_*`. Passing NULL is a safe no-op. */
+/*
+ * Standalone Sans-I/O LLM HTTP request encoder for a canonical
+ * `ProviderRequestEnvelope` JSON string.
+ *
+ * Returns `{ method, url, headers, body, has_media, warnings }` JSON or NULL on error.
+ * Free with `anix_string_free()`.
+ */
+char* anix_llm_encode_request(
+    const char* dialect,
+    const char* request_json,
+    const char* options_json
+);
+
+/*
+ * Encode an upstream `/models` discovery HTTP GET request as JSON.
+ * Free with `anix_string_free()`.
+ */
+char* anix_llm_encode_models_request(
+    const char* dialect,
+    const char* options_json
+);
+
+/*
+ * Decode an upstream `/models` JSON response into standardized `ListedModel[]` JSON.
+ * Free with `anix_string_free()`.
+ */
+char* anix_llm_decode_models_response(const char* raw_json);
+
+/*
+ * Classify a non-2xx upstream HTTP status and error body into a canonical
+ * `ProviderEvent::Error` JSON string. Free with `anix_string_free()`.
+ */
+char* anix_llm_classify_http_error(
+    uint16_t status,
+    const char* body,
+    int request_has_media
+);
+
+/*
+ * Create a stateful incremental SSE / JSON response decoder for `dialect`
+ * ("openai-responses" | "openai-compat" | "anthropic").
+ * Returns NULL on error (inspect `anix_last_error()`).
+ */
+AnixLlmDecoder* anix_llm_decoder_new(const char* dialect);
+
+/*
+ * Inspect upstream HTTP response headers (`{...}` or `[["k","v"],...]`) to
+ * capture `x-codex-turn-state` and auto-detect `application/json` fallback.
+ * Returns `"event_stream"` or `"json"` (free with `anix_string_free()`), or NULL on error.
+ */
+char* anix_llm_decoder_on_headers(
+    AnixLlmDecoder* decoder,
+    const char* headers_json
+);
+
+/*
+ * Feed an arbitrary chunk of raw response bytes into `decoder` and return a
+ * JSON array of decoded `ProviderEvent` objects (free with `anix_string_free()`).
+ */
+char* anix_llm_decoder_feed(
+    AnixLlmDecoder* decoder,
+    const uint8_t* bytes,
+    size_t len
+);
+
+/*
+ * Signal EOF on the response body and flush final `ProviderEvent` objects
+ * (guaranteeing a terminal `done` or `error` event). Free with `anix_string_free()`.
+ */
+char* anix_llm_decoder_finish(AnixLlmDecoder* decoder);
+
+/* Return 1 if `decoder` emitted a terminal `done` or `error` event, else 0. */
+int anix_llm_decoder_is_terminated(const AnixLlmDecoder* decoder);
+
+/* Return 1 if `decoder` terminated with a `ProviderEvent::Error`, else 0. */
+int anix_llm_decoder_had_error(const AnixLlmDecoder* decoder);
+
+/* Destroy a decoder handle. Passing NULL is a safe no-op. */
+void anix_llm_decoder_free(AnixLlmDecoder* decoder);
+
+/* Free any `char*` returned by `anix_*`. Passing NULL is a safe no-op. */
 void anix_string_free(char* ptr);
 
 #ifdef __cplusplus
