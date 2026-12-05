@@ -161,6 +161,9 @@ pub enum SubCommand {
         /// Optional sender label (`Anix-From`).
         #[arg(long = "from", value_name = "LABEL")]
         from: Option<String>,
+        /// Repeatable Layer 4+ extension header (`Anix-X-<Key>: <Value>`, format `KEY=VALUE`).
+        #[arg(long = "x-header", value_name = "KEY=VALUE")]
+        x_headers: Vec<String>,
         /// Message body text (reads from stdin if omitted and stdin is not a TTY).
         message: Vec<String>,
     },
@@ -243,6 +246,7 @@ pub fn run() -> ExitCode {
                 in_reply_to,
                 control,
                 from,
+                x_headers,
                 message,
             } => crate::maildir::run_send(
                 &maildir,
@@ -251,6 +255,7 @@ pub fn run() -> ExitCode {
                 in_reply_to.as_deref(),
                 control.as_deref(),
                 from.as_deref(),
+                &x_headers,
                 &message,
             ),
             SubCommand::Fork { src, leaf, out } => crate::wal::fork_wal(&src, leaf, &out),
@@ -372,6 +377,10 @@ mod tests {
             "30",
             "--from",
             "orchestrator",
+            "--x-header",
+            "To=cap://coder",
+            "--x-header",
+            "Anix-X-Hop-Limit=4",
             "hello",
             "world",
         ])
@@ -381,8 +390,9 @@ mod tests {
             Some(SubCommand::Send {
                 wait: true,
                 timeout: Some(30),
+                ref x_headers,
                 ..
-            })
+            }) if x_headers == &["To=cap://coder", "Anix-X-Hop-Limit=4"]
         ));
 
         let cli = Cli::try_parse_from([

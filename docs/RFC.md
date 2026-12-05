@@ -203,7 +203,8 @@ Maildir 是 `anix-core` 唯一的进程间通信与唤醒原语。
      * `Anix-In-Reply-To: <id>`：关联的租约/消息 ID（收到时自动释放匹配的 `hold` 租约）；
      * `Anix-From: <label>`：可选发送方标识；
      * `Anix-Control: <op>`：内核控制指令（支持 `compact`，等价于 `SIGUSR1`）；
-     * `Anix-Exit-Code: <i32>`：由 `reply-to` 响应或 `--notify` 携带的退出码。
+     * `Anix-Exit-Code: <i32>`：由 `reply-to` 响应或 `--notify` 携带的退出码；
+     * `Anix-X-<Key>: <value>`：可选 Layer 4+ 路由/传输扩展头（键名归一化为 ASCII 小写后缀并存入 `headers.extra`，最多 32 项、单值 ≤ 1024 字节，文本与 JSON 序列化无损往返；可通过 `anix send --x-header KEY=VALUE` 重复指定；未知的非 `Anix-X-*` 头部继续忽略）。
 
 #### 4.3.2 同步一问一答（`anix send --wait [--timeout <SEC>]`）
 

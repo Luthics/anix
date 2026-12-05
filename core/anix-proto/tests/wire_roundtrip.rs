@@ -8,7 +8,10 @@ use anix_proto::ir::{
     HeaderTag, IrHeader, IrMessage, IrMeta, IrStream, MediaAttachment, OutputMode, StderrMode,
     ToolCall,
 };
-use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
+use anix_proto::maildir::{
+    MAX_EXTRA_HEADER_VAL_BYTES, MAX_EXTRA_HEADERS, MaildirEnvelope, MaildirHeaders,
+    format_x_header_name, normalize_x_header_key,
+};
 use anix_proto::provider::{
     ProviderEvent, ProviderRequestEnvelope, ProviderRequestRef, TokenUsage,
 };
@@ -161,12 +164,88 @@ fn framed_maildir_envelope_round_trips_all_headers() {
                 mime: "image/png".into(),
                 path: "/tmp/shot 1.png".into(),
             }],
+            extra: BTreeMap::from([
+                ("hop-limit".into(), "4".into()),
+                ("to".into(), "cap://coder".into()),
+            ]),
         },
         body: "Job done.\n\nDetails here.".into(),
     };
     let encoded = orig.format();
+    assert!(encoded.contains("Anix-X-Hop-Limit: 4\n"));
+    assert!(encoded.contains("Anix-X-To: cap://coder\n"));
     let decoded = MaildirEnvelope::parse(&encoded, "fallback");
     assert_eq!(decoded, orig);
+
+    // JSON round-trip preserves `extra` cleanly and omits it when empty.
+    let json = serde_json::to_string(&orig).expect("serialize envelope");
+    let from_json: MaildirEnvelope = serde_json::from_str(&json).expect("deserialize envelope");
+    assert_eq!(from_json, orig);
+
+    let plain = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("m1".into()),
+            ..Default::default()
+        },
+        body: "hi".into(),
+    };
+    let plain_json = serde_json::to_string(&plain).expect("serialize plain envelope");
+    assert!(!plain_json.contains("\"extra\""));
+}
+
+#[test]
+fn maildir_x_headers_only_parse_round_trip_and_enforce_bounds() {
+    // Envelope starting with `Anix-X-*` (no standard Anix-* headers before it) is still framed.
+    let raw = concat!(
+        "Anix-X-To: cap://researcher\n",
+        "anix-x-to: cap://coder\n",
+        "ANIX-X-Hop-Limit: 3\n",
+        "Anix-Unknown-Header: ignored\n",
+        "X-Random: also-ignored\n",
+        "Anix-X--BadKey: rejected\n",
+        "\n",
+        "run task\n"
+    );
+    let parsed = MaildirEnvelope::parse(raw, "001.msg");
+    assert_eq!(parsed.message_id(), "001.msg");
+    assert_eq!(parsed.body, "run task\n");
+    assert_eq!(parsed.headers.extra.len(), 2);
+    assert_eq!(
+        parsed.headers.extra.get("to").map(String::as_str),
+        Some("cap://coder")
+    );
+    assert_eq!(
+        parsed.headers.extra.get("hop-limit").map(String::as_str),
+        Some("3")
+    );
+
+    // Key normalization & wire formatting helpers.
+    assert_eq!(normalize_x_header_key("Anix-X-To").as_deref(), Some("to"));
+    assert_eq!(
+        normalize_x_header_key("Hop-Limit").as_deref(),
+        Some("hop-limit")
+    );
+    assert_eq!(
+        format_x_header_name("hop-limit").as_deref(),
+        Some("Anix-X-Hop-Limit")
+    );
+    assert_eq!(normalize_x_header_key(""), None);
+    assert_eq!(normalize_x_header_key("anix-x-"), None);
+    assert_eq!(normalize_x_header_key("-bad"), None);
+    assert_eq!(normalize_x_header_key("bad:key"), None);
+    assert_eq!(normalize_x_header_key("bad key"), None);
+
+    // Safety bounds: oversized values and headers beyond MAX_EXTRA_HEADERS are safely ignored.
+    let mut bounded_raw = String::new();
+    for i in 0..(MAX_EXTRA_HEADERS + 5) {
+        bounded_raw.push_str(&format!("Anix-X-K{i}: v{i}\n"));
+    }
+    let big_val = "x".repeat(MAX_EXTRA_HEADER_VAL_BYTES + 1);
+    bounded_raw.push_str(&format!("Anix-X-TooBig: {big_val}\n\nbody"));
+    let bounded = MaildirEnvelope::parse(&bounded_raw, "b.msg");
+    assert_eq!(bounded.headers.extra.len(), MAX_EXTRA_HEADERS);
+    assert!(!bounded.headers.extra.contains_key("toobig"));
+    assert_eq!(bounded.body, "body");
 }
 
 #[test]

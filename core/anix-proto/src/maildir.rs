@@ -3,11 +3,67 @@
 //! Plain text files placed directly into `<MAILDIR>/new/` are accepted with zero framing;
 //! structured messages prepend `Anix-*:` header lines terminated by a blank line (`\n\n`).
 
-use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec::Vec};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ir::MediaAttachment;
+
+/// Maximum number of `Anix-X-*` extension headers accepted per envelope (`no_std` safety bound).
+pub const MAX_EXTRA_HEADERS: usize = 32;
+/// Maximum byte length of a normalized `Anix-X-*` header key suffix (without `Anix-X-`).
+pub const MAX_EXTRA_HEADER_KEY_BYTES: usize = 64;
+/// Maximum byte length of an `Anix-X-*` header value (`no_std` safety bound).
+pub const MAX_EXTRA_HEADER_VAL_BYTES: usize = 1024;
+
+/// Normalize and validate an `Anix-X-*` extension header key into its canonical ASCII-lowercase
+/// suffix (without the `Anix-X-` prefix).
+///
+/// Accepts either bare suffixes (`"To"`, `"hop-limit"`) or full header names (`"Anix-X-To"`).
+/// Suffixes must be `1..=64` ASCII bytes containing only `[A-Za-z0-9_-]`, starting and ending
+/// with an ASCII alphanumeric byte.
+pub fn normalize_x_header_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let suffix = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("anix-x-") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let bytes = suffix.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_EXTRA_HEADER_KEY_BYTES {
+        return None;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return None;
+    }
+    Some(suffix.to_ascii_lowercase())
+}
+
+/// Format a normalized or raw extension key into canonical wire header form (`Anix-X-Hop-Limit`).
+pub fn format_x_header_name(raw_key: &str) -> Option<String> {
+    let norm = normalize_x_header_key(raw_key)?;
+    let mut out = String::with_capacity(7 + norm.len());
+    out.push_str("Anix-X-");
+    let mut cap_next = true;
+    for ch in norm.chars() {
+        if ch == '-' {
+            out.push('-');
+            cap_next = true;
+        } else if cap_next {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
 
 /// Optional structured headers at the top of a Maildir message file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +89,13 @@ pub struct MaildirHeaders {
     /// Optional local media attachments carried via repeatable `Anix-Media: <mime> <path>` headers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
+    /// Optional Layer 4+ routing/transport extension headers (`Anix-X-<Key>: <Value>`).
+    ///
+    /// Keys are stored as canonical ASCII-lowercase suffixes without the `Anix-X-` prefix
+    /// (e.g., `Anix-X-To: cap://coder` -> key `"to"`, value `"cap://coder"`).
+    /// Unknown non-`Anix-X-*` headers remain ignored by the kernel.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 impl MaildirHeaders {
@@ -44,6 +107,7 @@ impl MaildirHeaders {
             && self.control.is_none()
             && self.exit_code.is_none()
             && self.media.is_empty()
+            && self.extra.is_empty()
     }
 }
 
@@ -97,6 +161,17 @@ impl MaildirEnvelope {
             out.push(' ');
             out.push_str(&sanitize_header_val(&m.path));
             out.push('\n');
+        }
+        for (k, v) in &self.headers.extra {
+            if let Some(name) = format_x_header_name(k) {
+                let clean = sanitize_header_val(v);
+                if !clean.is_empty() && clean.len() <= MAX_EXTRA_HEADER_VAL_BYTES {
+                    out.push_str(&name);
+                    out.push_str(": ");
+                    out.push_str(&clean);
+                    out.push('\n');
+                }
+            }
         }
         out.push('\n');
         out.push_str(&self.body);
@@ -176,6 +251,17 @@ impl MaildirEnvelope {
                                     path: path.to_owned(),
                                 });
                             }
+                        }
+                    }
+                    k if k.starts_with("anix-x-")
+                        && !val.is_empty()
+                        && val.len() <= MAX_EXTRA_HEADER_VAL_BYTES =>
+                    {
+                        if let Some(suffix) = normalize_x_header_key(k)
+                            && (headers.extra.contains_key(&suffix)
+                                || headers.extra.len() < MAX_EXTRA_HEADERS)
+                        {
+                            headers.extra.insert(suffix, val.to_owned());
                         }
                     }
                     _ => {}

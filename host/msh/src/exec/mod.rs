@@ -258,12 +258,10 @@ pub fn deliver_reap_notify_once(
     let envelope = MaildirEnvelope {
         headers: MaildirHeaders {
             message_id: Some(format!("msh-job-{job_id}")),
-            reply_to: None,
             in_reply_to: Some(job_id.to_owned()),
             from: Some("msh".into()),
-            control: None,
             exit_code: Some(exit_code),
-            media: Vec::new(),
+            ..Default::default()
         },
         body,
     };

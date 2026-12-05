@@ -1,6 +1,7 @@
 //! Unified Maildir IPC, `anix send [--wait]`, `--notify`, and `--inbox` event loop
 //! with debounce batching, full rescan fallback, 60s safety scan, and crash recovery (RFC §4.3).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -8,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anix_proto::exit_code::ExitCode;
-use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
+use anix_proto::maildir::{
+    MAX_EXTRA_HEADER_VAL_BYTES, MAX_EXTRA_HEADERS, MaildirEnvelope, MaildirHeaders,
+    normalize_x_header_key,
+};
 use uuid::Uuid;
 
 use crate::fd;
@@ -72,12 +76,10 @@ pub fn deliver_reply(
     let env = MaildirEnvelope {
         headers: MaildirHeaders {
             message_id: Some(format!("reply_{}", Uuid::new_v4().simple())),
-            reply_to: None,
             in_reply_to: Some(in_reply_to.to_owned()),
             from: Some(from.to_owned()),
-            control: None,
             exit_code: Some(exit_code),
-            media: Vec::new(),
+            ..Default::default()
         },
         body: body.to_owned(),
     };
@@ -96,12 +98,10 @@ pub fn deliver_notify(
     let env = MaildirEnvelope {
         headers: MaildirHeaders {
             message_id: Some(format!("notify_{}", Uuid::new_v4().simple())),
-            reply_to: None,
             in_reply_to: notify_id.map(str::to_owned),
             from: Some(agent_name.to_owned()),
-            control: None,
             exit_code: Some(exit_code),
-            media: Vec::new(),
+            ..Default::default()
         },
         body: body.to_owned(),
     };
@@ -118,6 +118,7 @@ pub fn run_send(
     in_reply_to: Option<&str>,
     control: Option<&str>,
     from: Option<&str>,
+    x_headers: &[String],
     message_args: &[String],
 ) -> ExitCode {
     if timeout_sec.is_some() && !wait {
@@ -130,6 +131,13 @@ pub fn run_send(
         eprintln!("anix send: unsupported --control `{op}` (supported: `compact`)");
         return ExitCode::UsageError;
     }
+    let extra = match parse_x_headers(x_headers) {
+        Ok(map) => map,
+        Err(msg) => {
+            eprintln!("anix send: {msg}");
+            return ExitCode::UsageError;
+        }
+    };
 
     let signals = match SignalState::install() {
         Ok(s) => s,
@@ -186,8 +194,8 @@ pub fn run_send(
             in_reply_to: in_reply_to.map(str::to_owned),
             from: from.map(str::to_owned),
             control: control.map(str::to_owned),
-            exit_code: None,
-            media: Vec::new(),
+            extra,
+            ..Default::default()
         },
         body,
     };
@@ -540,4 +548,99 @@ fn list_sorted_entries(dir: &Path) -> io::Result<Vec<String>> {
     }
     names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(names)
+}
+
+fn parse_x_headers(specs: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut extra = BTreeMap::new();
+    for spec in specs {
+        let Some((raw_key, raw_val)) = spec.split_once('=') else {
+            return Err(format!("invalid --x-header `{spec}`: expected `KEY=VALUE`"));
+        };
+        let Some(key) = normalize_x_header_key(raw_key) else {
+            return Err(format!(
+                "invalid --x-header key `{raw_key}`: must be 1..=64 ASCII [A-Za-z0-9_-] starting and ending with alphanumeric"
+            ));
+        };
+        if raw_val.contains(['\r', '\n']) {
+            return Err(format!(
+                "invalid --x-header `{raw_key}`: value must not contain CR/LF"
+            ));
+        }
+        let val = raw_val.trim();
+        if val.is_empty() {
+            return Err(format!("invalid --x-header `{raw_key}`: value is empty"));
+        }
+        if val.len() > MAX_EXTRA_HEADER_VAL_BYTES {
+            return Err(format!(
+                "invalid --x-header `{raw_key}`: value exceeds {MAX_EXTRA_HEADER_VAL_BYTES} bytes"
+            ));
+        }
+        if !extra.contains_key(&key) && extra.len() >= MAX_EXTRA_HEADERS {
+            return Err(format!(
+                "too many --x-header entries (max {MAX_EXTRA_HEADERS})"
+            ));
+        }
+        extra.insert(key, val.to_owned());
+    }
+    Ok(extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_x_headers_normalizes_and_validates() {
+        let map = parse_x_headers(&[
+            "To=cap://coder".into(),
+            "Anix-X-Hop-Limit=4".into(),
+            "to=cap://reviewer".into(),
+        ])
+        .expect("valid x-headers");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("to").map(String::as_str), Some("cap://reviewer"));
+        assert_eq!(map.get("hop-limit").map(String::as_str), Some("4"));
+
+        assert!(parse_x_headers(&["MissingEquals".into()]).is_err());
+        assert!(parse_x_headers(&["=val".into()]).is_err());
+        assert!(parse_x_headers(&["To=".into()]).is_err());
+        assert!(parse_x_headers(&["Bad Key=val".into()]).is_err());
+        assert!(parse_x_headers(&["To=line1\nline2".into()]).is_err());
+    }
+
+    #[test]
+    fn run_send_delivers_x_headers_into_maildir_envelope() {
+        let guard = TempDirGuard(
+            env::temp_dir().join(format!("anix-maildir-xheader-{}", Uuid::new_v4().simple())),
+        );
+        let inbox = guard.0.join("outbox");
+        let code = run_send(
+            &inbox,
+            false,
+            None,
+            None,
+            None,
+            Some("agent-a"),
+            &["To=cap://coder".into(), "Anix-X-Hop-Limit=4".into()],
+            &["ship".into(), "it".into()],
+        );
+        assert_eq!(code, ExitCode::Success);
+
+        let entries = list_sorted_entries(&inbox.join("new")).expect("list new");
+        assert_eq!(entries.len(), 1);
+        let raw = fs::read_to_string(inbox.join("new").join(&entries[0])).expect("read msg");
+        assert!(raw.contains("Anix-X-To: cap://coder\n"));
+        assert!(raw.contains("Anix-X-Hop-Limit: 4\n"));
+        let parsed = MaildirEnvelope::parse(&raw, &entries[0]);
+        assert_eq!(parsed.headers.from.as_deref(), Some("agent-a"));
+        assert_eq!(
+            parsed.headers.extra.get("to").map(String::as_str),
+            Some("cap://coder")
+        );
+        assert_eq!(
+            parsed.headers.extra.get("hop-limit").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(parsed.body, "ship it");
+    }
 }
