@@ -1,6 +1,6 @@
 [package]
-name = "anix-browser"
-description = "Browser WebAssembly host adapter for the Sans-I/O anix-kernel and anix-transport"
+name = "anix-wasm"
+description = "WebAssembly binding for the Sans-I/O anix-kernel, anix-transport, and anix-llm-codec"
 version = "0.0.13"
 edition = "2024"
 rust-version = "1.85"

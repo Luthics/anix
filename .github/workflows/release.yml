@@ -374,7 +374,7 @@ jobs:
           workspaces: bindings/wasm
           key: release-wasm
 
-      - name: Build anix-browser WASM module
+      - name: Build anix-wasm WebAssembly module
         run: cargo build --release --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown
 
       - name: Generate web, bundler, and nodejs packages with matching wasm-bindgen-cli
@@ -393,7 +393,7 @@ jobs:
           WB_BIN="$RUNNER_TEMP/wasm-bindgen/wasm-bindgen"
           "${WB_BIN}" --version
 
-          WASM_IN="bindings/wasm/target/wasm32-unknown-unknown/release/anix_browser.wasm"
+          WASM_IN="bindings/wasm/target/wasm32-unknown-unknown/release/anix_wasm.wasm"
           STAGE="dist/anix-wasm-${TAG}"
           mkdir -p "${STAGE}/web" "${STAGE}/bundler" "${STAGE}/nodejs" "${STAGE}/demo" artifacts
 

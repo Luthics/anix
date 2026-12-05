@@ -12,9 +12,9 @@ Standalone WebAssembly binding built on the `#![no_std]` **`core/anix-kernel`**,
 rustup target add wasm32-unknown-unknown
 cd bindings/wasm
 cargo build --release --target wasm32-unknown-unknown
-wasm-bindgen --target web --no-typescript --out-dir /tmp/anix-browser-demo \
-  target/wasm32-unknown-unknown/release/anix_browser.wasm
-cp demo/index.html demo/dom.html demo/demo.js /tmp/anix-browser-demo/
+wasm-bindgen --target web --no-typescript --out-dir /tmp/anix-wasm-demo \
+  target/wasm32-unknown-unknown/release/anix_wasm.wasm
+cp demo/index.html demo/dom.html demo/demo.js /tmp/anix-wasm-demo/
 ```
 
 ## Run demo
@@ -22,7 +22,7 @@ cp demo/index.html demo/dom.html demo/demo.js /tmp/anix-browser-demo/
 Direct browser `fetch()` + `ReadableStream` (BYOK / CORS-enabled endpoint or thin transparent proxy, no `anix-provider` process required):
 
 ```sh
-python3 -m http.server 8780 --directory /tmp/anix-browser-demo
+python3 -m http.server 8780 --directory /tmp/anix-wasm-demo
 # Open: http://127.0.0.1:8780/?dialect=anthropic&model=claude-sonnet-4-5
 # (set sessionStorage.setItem('anix:api-key', 'sk-...') or pass &base_url=http://127.0.0.1:11434/v1&dialect=openai-compat&model=qwen3)
 ```
@@ -30,5 +30,5 @@ python3 -m http.server 8780 --directory /tmp/anix-browser-demo
 Or with the loopback `/provider` relay (used by `demo/check.mjs`):
 
 ```sh
-python3 bindings/wasm/demo/serve.py /tmp/anix-browser-demo /path/to/anix-provider
+python3 bindings/wasm/demo/serve.py /tmp/anix-wasm-demo /path/to/anix-provider
 ```

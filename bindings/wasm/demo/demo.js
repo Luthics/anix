@@ -4,7 +4,7 @@ import init, {
     classify_llm_http_error,
     encode_llm_request,
     run_agent,
-} from './anix_browser.js';
+} from './anix_wasm.js';
 
 const button = document.querySelector('#run');
 const domButton = document.querySelector('#run-dom');
