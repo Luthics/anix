@@ -23,25 +23,37 @@ Ring 2: core/anix-transport    (#![no_std] + alloc)  ── Layer 2: Transport D
         • JournalTransport   : append / flush `WalEvent`
         • codec              : `jsonl`, `envelope`, unified `serial_wire`, `mem::InMemoryBus`
             │
-    ┌───────┴──────────────────────────────────────────────┐
-    ▼                                                      ▼
-Modern OS Mainline (`host/`)                         Isolated Platforms (`platforms/`)
-  • host/anix-os        (POSIX / Win32 Layer 0)        • platforms/browser/  (WASM + fetch/DOM)
-  • host/anix-core      (Maildir / msh / pidfd /       • platforms/capi/     (.so / .dylib / .dll)
-                         kqueue / Win32)               • platforms/win9x/    (Win95/98/NT4/XP/Win7)
-  • host/msh · host/anix-providers · host/anix-tools   • platforms/linux001/ (i386 a.out + COM1)
-                                                       • platforms/esp32c3/  (RISC-V bare-metal)
-                                                       • Future: rtos / evm
+    ┌───────┼──────────────────────────────┬────────────────────────┐
+    ▼       ▼                              ▼                        ▼
+`host/`                     `bindings/`                  `ports/`
+Full-OS CLI runtime         Stable ABI exports           No-std self-hosted ports
+(root Cargo workspace)      (caller owns I/O)            (port owns I/O)
+• host/anix-os              • bindings/c     (libanix)   • ports/esp32c3  (RISC-V MCU)
+• host/anix-core            • bindings/wasm  (WASM)      • ports/linux001 (i386 a.out)
+• host/msh
+• host/anix-providers
+• host/anix-tools
+    │
+    ▼
+`packaging/`  (zero Rust crates; builds & packages `host/` for delivery environments)
+• packaging/docker          (OCI runtime container)
+• packaging/legacy-windows  (Win95 / Win98 / NT 4.0 / XP / Win7 cross-build + IAT shim)
+```
+
+Dependency direction is strictly acyclic:
+
+```text
+(future sdk/) ──▶ bindings/ ──▶ core/ ◀── ports/
+                  packaging/ ──▶ host/ ──▶ core/
 ```
 
 ## Layer 1 — Runtime Decoupling (`anix-kernel`)
 
 `anix-kernel` contains **no `std`, no `async`, no `Waker`, no OS syscalls, and no callback traits**:
 
-- **Modern OS (`anix-core`)**: native event-driven loop (`pidfd`/`kqueue`/`WaitForMultipleObjects`, hooks, sandbox, tracer) backed by `anix-kernel` with zero polling degradation.
-- **Browser WASM (`platforms/browser`)**: genuine JS `async/await` event loop driving `AgentKernel::step(...)` with automatic unclosed-tail recovery and `from_wal` persistence.
-- **Embedded / RTOS (`platforms/esp32c3`, FreeRTOS, Embassy)**: tiny blocking or event-queue loop sleeping until `kernel.next_deadline_ms()`, zero `IrStream::clone()`, streaming WAL directly to UART/Flash.
-- **Legacy Windows (`platforms/win9x`)**: compiles `host/` binaries (`anix`, `msh`, `anix-provider`) for Win95 / Win98 / NT 4.0 / XP / Win7 via a freestanding C11 IAT shim (`win9x-compat.c`), opt-in `legacy-win9x` feature, `COMMAND.COM` / `cmd.exe` fallback, and native Win32 console attributes.
+- **Full-OS Host (`host/anix-core`)**: native event-driven loop (`pidfd`/`kqueue`/`WaitForMultipleObjects`, hooks, sandbox, tracer) backed by `anix-kernel` with zero polling degradation, also retargetable to Win95–Win7 via `packaging/legacy-windows`.
+- **ABI Bindings (`bindings/c`, `bindings/wasm`)**: expose `AgentKernel::step(...)` over C ABI (`libanix.so`/`.dylib`/`.dll` + `anix.h`) and WebAssembly (`wasm-bindgen`) so Bun, Node, browsers, Workers, Python, Go, and C hosts drive their own native I/O loops.
+- **No-std Ports (`ports/esp32c3`, `ports/linux001`)**: standalone `#![no_std]` hosts sleeping until `kernel.next_deadline_ms()`, zero `IrStream::clone()`, streaming WAL and envelopes over UART/COM1.
 - **Transactional VMs (EVM / zkVM)**: one transaction = one deterministic `kernel.step(event, block_ts_ms)` emitting `KernelEffect`s as event logs.
 
 ## Layer 2 — Transport Decoupling (`anix-transport`)
@@ -50,4 +62,6 @@ Modern OS Mainline (`host/`)                         Isolated Platforms (`platfo
 
 ## Workspace Hygiene Principle
 
-Exotic target toolchains (`wasm-bindgen`, `js-sys`, `linked_list_allocator`, `esp-hal`, custom nightly `build-std` specs) live strictly inside standalone `platforms/*` manifests so the root `Cargo.toml` workspace remains fast, clean, and exclusively focused on modern OS delivery.
+- Root `Cargo.toml` contains only `core/*` and `host/*`, and explicitly excludes `bindings/`, `ports/`, and `packaging/`.
+- Exotic toolchains (`wasm-bindgen`, `js-sys`, `linked_list_allocator`, `esp-hal`, nightly `build-std`, `rust9x`) never enter the root workspace or `Cargo.lock`.
+- `legacy-win9x` is strictly confined to `host/anix-os` (enforced by CI).

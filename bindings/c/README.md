@@ -1,4 +1,4 @@
-# Anix C ABI Shared/Static Library (`platforms/capi`)
+# Anix C ABI Binding (`bindings/c`)
 
 Compiles the pure Sans-I/O **`core/anix-kernel`** into a standard C ABI dynamic/static library so any language or host software can embed Anix directly:
 
@@ -15,10 +15,10 @@ Compiles the pure Sans-I/O **`core/anix-kernel`** into a standard C ABI dynamic/
 ## Build
 
 ```sh
-cargo build --release --manifest-path platforms/capi/Cargo.toml
+cargo build --release --manifest-path bindings/c/Cargo.toml
 ```
 
-Artifacts are emitted to `platforms/capi/target/release/`:
+Artifacts are emitted to `bindings/c/target/release/`:
 - Linux: `libanix.so`, `libanix.a`
 - macOS: `libanix.dylib`, `libanix.a`
 - Windows: `anix.dll`, `anix.lib`
@@ -26,5 +26,5 @@ Artifacts are emitted to `platforms/capi/target/release/`:
 ## Run Python `ctypes` Demo
 
 ```sh
-python3 platforms/capi/examples/python_demo.py
+python3 bindings/c/examples/python_demo.py
 ```

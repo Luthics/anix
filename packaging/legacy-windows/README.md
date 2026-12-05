@@ -1,4 +1,4 @@
-# Legacy Windows Platform (`win9x` / NT 4.0 / XP / Win7)
+# Legacy Windows Packaging (`packaging/legacy-windows`)
 
 Build glue and Win32 IAT compatibility shim for running real native Rust `anix`, `msh`, and `anix-provider` binaries on legacy Windows systems:
 
@@ -11,19 +11,19 @@ Build glue and Win32 IAT compatibility shim for running real native Rust `anix`,
 ## Files
 
 - [`win9x-compat.c`](win9x-compat.c) — Freestanding C11 IAT import replacement layer (`REPLACE_IMPORT`) providing runtime `GetProcAddress` forwarding and safe Win9x fallbacks for 17 modern Win32 APIs (Job Objects, ToolHelp32W→A, `SetFilePointerEx`, `SystemFunction036`→`CryptGenRandom`, SSE-free `__security_init_cookie`, `EncodePointer`/`DecodePointer`, `GetModuleHandleExW`, etc.).
-- [`build.ps1`](build.ps1) — PowerShell driver that builds `anix-core`, `msh`, and `anix-providers` for `Win9x`, `XP`, or `Win7` into `platforms/win9x/target/legacy-<target>/` without touching the default workspace build.
+- [`build.ps1`](build.ps1) — PowerShell driver that builds `anix-core`, `msh`, and `anix-providers` for `Win9x`, `XP`, or `Win7` into `packaging/legacy-windows/target/legacy-<target>/` without touching the default workspace build.
 
 ## Usage
 
 ```powershell
 # Windows 95 / 98 / NT 4.0
-./platforms/win9x/build.ps1 -Target Win9x -SdkRoot C:\path\to\xwin
+./packaging/legacy-windows/build.ps1 -Target Win9x -SdkRoot C:\path\to\xwin
 
 # Windows XP
-./platforms/win9x/build.ps1 -Target XP -SdkRoot C:\path\to\xwin
+./packaging/legacy-windows/build.ps1 -Target XP -SdkRoot C:\path\to\xwin
 
 # Windows 7 x64
-./platforms/win9x/build.ps1 -Target Win7
+./packaging/legacy-windows/build.ps1 -Target Win7
 ```
 
 ## Runtime Tips for Win95 / Win98

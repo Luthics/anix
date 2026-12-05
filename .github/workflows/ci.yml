@@ -27,6 +27,32 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  boundaries:
+    name: Architecture Boundaries & Bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce workspace dependency & feature boundaries
+        run: |
+          if grep -rnE '(bindings|ports|packaging)/' host/*/Cargo.toml core/*/Cargo.toml; then
+            echo "ERROR: core/ or host/ must not depend on bindings/, ports/, or packaging/" >&2
+            exit 1
+          fi
+          if grep -rn 'legacy-win9x' host/ --exclude-dir=anix-os; then
+            echo "ERROR: legacy-win9x feature must remain strictly confined to host/anix-os" >&2
+            exit 1
+          fi
+      - name: Verify core/ builds with no_std (--no-default-features)
+        run: cargo check --no-default-features -p anix-proto -p anix-kernel -p anix-transport
+      - name: Verify standalone bindings (C ABI & WASM)
+        run: |
+          cargo clippy --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path bindings/wasm/Cargo.toml --all-targets -- -D warnings
+
   check-test:
     name: Clippy & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

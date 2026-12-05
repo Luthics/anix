@@ -104,7 +104,7 @@ if ($Target -eq 'Win7') {
         $rustTarget = 'i586-rust9x-windows-msvc'
         $buildEnvironment['CARGO_TARGET_I586_RUST9X_WINDOWS_MSVC_LINKER'] = 'rust-lld'
         $rustFlags += @('-Clink-arg=/SUBSYSTEM:CONSOLE,4.0', '-Clink-arg=/OSVERSION:4.0', "-Clink-arg=$compatibilityObject")
-        $cargoArgs += @('--features', 'anix-core/legacy-win9x,msh/legacy-win9x,anix-providers/legacy-win9x')
+        $cargoArgs += @('--features', 'anix-os/legacy-win9x')
     } else {
         $rustTarget = 'i686-rust9x-windows-msvc'
         $buildEnvironment['CARGO_TARGET_I686_RUST9X_WINDOWS_MSVC_LINKER'] = 'rust-lld'

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image="${1:?Usage: bash docker/smoke.sh IMAGE}"
+image="${1:?Usage: bash packaging/docker/smoke.sh IMAGE}"
 volume=$(docker volume create)
 container=''
 

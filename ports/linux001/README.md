@@ -1,4 +1,4 @@
-# Anix Freestanding Linux 0.01 Platform (`platforms/linux001`)
+# Anix Freestanding Linux 0.01 Port (`ports/linux001`)
 
 Standalone `#![no_std]` i386 host adapter built on **`anix-kernel`** + **`anix-transport::codec::serial_wire`**.
 
@@ -8,5 +8,5 @@ Standalone `#![no_std]` i386 host adapter built on **`anix-kernel`** + **`anix-t
 ## Build
 
 ```sh
-RUSTC_BOOTSTRAP=1 sh platforms/linux001/boot/build.sh /tmp/anix-linux001
+RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh /tmp/anix-linux001
 ```

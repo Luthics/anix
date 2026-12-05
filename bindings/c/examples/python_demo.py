@@ -24,7 +24,7 @@ def load_libanix() -> ctypes.CDLL:
     else:
         raise FileNotFoundError(
             f"Could not find compiled libanix in {candidates}. "
-            "Build first: cargo build --release --manifest-path platforms/capi/Cargo.toml"
+            "Build first: cargo build --release --manifest-path bindings/c/Cargo.toml"
         )
 
     lib.anix_version.restype = ctypes.c_char_p

@@ -1,4 +1,4 @@
-# Anix Browser WebAssembly Platform (`platforms/browser`)
+# Anix WebAssembly Binding (`bindings/wasm`)
 
 Standalone WebAssembly host adapter built on the `#![no_std]` **`anix-kernel`** Sans-I/O state machine and **`anix-transport`** codecs.
 
@@ -9,7 +9,7 @@ Standalone WebAssembly host adapter built on the `#![no_std]` **`anix-kernel`** 
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cd platforms/browser
+cd bindings/wasm
 cargo build --release --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir /tmp/anix-browser-demo \
   target/wasm32-unknown-unknown/release/anix_browser.wasm
@@ -19,5 +19,5 @@ cp demo/index.html demo/dom.html demo/demo.js /tmp/anix-browser-demo/
 ## Run demo
 
 ```sh
-python3 platforms/browser/demo/serve.py /tmp/anix-browser-demo /path/to/anix-provider
+python3 bindings/wasm/demo/serve.py /tmp/anix-browser-demo /path/to/anix-provider
 ```

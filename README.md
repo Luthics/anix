@@ -69,7 +69,7 @@ docker stop anix-worker
 
 Pass a different `.agent` or `--config` path to use your own agent or Provider. The image runs as UID/GID `10001`, so mounted input files must be readable by that user. For synchronous Maildir calls, run `anix send --wait` inside the worker container so both processes can access the temporary reply directory.
 
-To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build -f docker/Dockerfile --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash docker/smoke.sh anix-runtime:local` to test the result with an offline Mock Provider.
+To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build -f packaging/docker/Dockerfile --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash packaging/docker/smoke.sh anix-runtime:local` to test the result with an offline Mock Provider.
 
 The Release workflow publishes the multi-platform image to GitHub Container Registry on `v*` tag pushes using its `GITHUB_TOKEN`. A manually dispatched Release workflow builds and tests the images. GHCR packages are private on first publication by default. For a private package, sign in to `ghcr.io` with a personal access token (classic) that has `read:packages` access before pulling.
 

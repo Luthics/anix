@@ -1,4 +1,4 @@
-# Anix Bare-Metal ESP32-C3 Platform (`platforms/esp32c3`)
+# Anix Bare-Metal ESP32-C3 Port (`ports/esp32c3`)
 
 Standalone `#![no_std]` RISC-V host adapter built on **`anix-kernel`** + **`anix-transport::codec::serial_wire`**.
 
@@ -10,7 +10,7 @@ Standalone `#![no_std]` RISC-V host adapter built on **`anix-kernel`** + **`anix
 
 ```sh
 rustup target add riscv32imc-unknown-none-elf
-cd platforms/esp32c3
+cd ports/esp32c3
 cargo build --release
 espflash save-image --chip esp32c3 --merge --flash-size 4mb \
   target/riscv32imc-unknown-none-elf/release/anix-esp32c3 flash.bin

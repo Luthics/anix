@@ -1,7 +1,10 @@
 # Rust
 /target/
-/platforms/*/target/
-/platforms/*/Cargo.lock
+/bindings/*/target/
+/bindings/*/Cargo.lock
+/ports/*/target/
+/ports/*/Cargo.lock
+/packaging/*/target/
 /artifacts/
 **/*.rs.bk
 *.pdb

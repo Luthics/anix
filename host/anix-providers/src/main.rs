@@ -8,11 +8,11 @@ use anix_proto::provider::{ProviderEvent, ProviderMode, ProviderRequestEnvelope}
 use anix_providers::common::{ProviderEnv, TranslateError, build_http_agent, emit_event};
 use anix_providers::{Dialect, Invocation, parse_invocation};
 
-#[cfg(all(windows, target_arch = "x86", feature = "legacy-win9x"))]
+#[cfg(all(windows, target_arch = "x86"))]
 anix_os::install_legacy_win9x_allocator!();
 
 fn main() -> StdExitCode {
-    #[cfg(all(windows, target_arch = "x86", feature = "legacy-win9x"))]
+    #[cfg(all(windows, target_arch = "x86"))]
     anix_os::init_legacy_win9x();
 
     let args: Vec<String> = std::env::args().collect();

@@ -43,7 +43,7 @@ COPY --from=unpack /runtime/bin/ /home/anix/.local/bin/
 COPY --from=unpack /runtime/libexec/ /home/anix/.local/libexec/
 COPY --from=unpack /runtime/examples/ /usr/share/anix/examples/
 COPY --from=unpack /runtime/LICENSE /usr/share/anix/LICENSE
-COPY docker/config.toml /usr/share/anix/examples/config.toml
+COPY packaging/docker/config.toml /usr/share/anix/examples/config.toml
 
 USER anix
 WORKDIR /data
