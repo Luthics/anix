@@ -609,11 +609,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "legacy Windows build failed" }
 
           if ('${{ matrix.legacy_target }}' -eq 'Win9x') {
-            $objdump = Join-Path (Split-Path -Parent $env:WIN9X_CLANG) 'i686-w64-mingw32-objdump.exe'
+            $binTools = Split-Path -Parent $env:WIN9X_CLANG
+            $readobj = Join-Path $binTools 'llvm-readobj.exe'
+            $objdump = Join-Path $binTools 'llvm-objdump.exe'
             $forbidden = @('CreateJobObjectW', 'AssignProcessToJobObject', 'TerminateJobObject', 'SystemFunction036', 'SetFilePointerEx')
             foreach ($exe in @('anix.exe', 'msh.exe', 'anix-provider.exe')) {
-              $imports = & $objdump -p "$binDir/$exe" | Out-String
-              if ($LASTEXITCODE -ne 0) { throw "objdump failed on $exe" }
+              if (Test-Path $readobj) {
+                $imports = & $readobj --coff-imports "$binDir/$exe" | Out-String
+              } elseif (Test-Path $objdump) {
+                $imports = & $objdump -p "$binDir/$exe" | Out-String
+              } else {
+                throw "neither llvm-readobj.exe nor llvm-objdump.exe found in $binTools"
+              }
+              if ($LASTEXITCODE -ne 0) { throw "PE import inspection failed on $exe" }
               foreach ($sym in $forbidden) {
                 if ($imports -match "\b$sym\b") {
                   throw "Win9x binary $exe unexpectedly imports $sym directly"
