@@ -6,7 +6,7 @@
 //! - Native CLI (`host/anix-providers`, backed by `ureq`)
 //! - Browser WebAssembly (`bindings/wasm`, backed by `fetch()` + `ReadableStream`)
 //! - C ABI (`bindings/c`, backed by Bun/Node/Python/Go/C/Win95 hosts)
-//! - Bare-metal / embedded ports (`ports/esp32c3`, `ports/linux001`)
+//! - Bare-metal / embedded ports (`ports/esp32c3`, `ports/linux-i386`)
 //!
 //! This crate intentionally belongs to Layer 2 (`codecs/`), never `core/`, and has zero
 //! knowledge of OAuth flows, token refresh, or OS I/O.

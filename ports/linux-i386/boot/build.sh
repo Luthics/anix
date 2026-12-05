@@ -2,7 +2,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 target_crate=$(CDPATH= cd -- "$here/.." && pwd)
-out=${1:-$target_crate/target/linux001}
+out=${1:-$target_crate/target/linux-i386}
 format=${2:-aout}
 case "$format" in
     aout) linker="$here/aout.ld" ;;

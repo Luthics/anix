@@ -460,8 +460,8 @@ jobs:
           name: release-esp32c3
           path: artifacts/*.tar.gz
 
-  build-ports-linux001:
-    name: Retro Port (Linux 0.01 i386)
+  build-ports-linux-i386:
+    name: Legacy Linux Port (i386 a.out / ELF)
     needs: plan
     if: needs.plan.outputs.full_matrix == 'true'
     runs-on: ubuntu-latest
@@ -474,31 +474,31 @@ jobs:
         with:
           components: rust-src
 
-      - name: Build Linux 0.01 a.out and ELF artifacts
+      - name: Build legacy Linux i386 a.out and ELF artifacts
         shell: bash
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          OUT_AOUT="$RUNNER_TEMP/linux001-aout"
-          OUT_ELF="$RUNNER_TEMP/linux001-elf"
-          RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh "${OUT_AOUT}" aout
-          RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh "${OUT_ELF}" elf
+          OUT_AOUT="$RUNNER_TEMP/linux-i386-aout"
+          OUT_ELF="$RUNNER_TEMP/linux-i386-elf"
+          RUSTC_BOOTSTRAP=1 sh ports/linux-i386/boot/build.sh "${OUT_AOUT}" aout
+          RUSTC_BOOTSTRAP=1 sh ports/linux-i386/boot/build.sh "${OUT_ELF}" elf
 
-          STAGE="dist/anix-linux001-${TAG}"
+          STAGE="dist/anix-linux-i386-${TAG}"
           mkdir -p "${STAGE}/boot" artifacts
           cp "${OUT_AOUT}/anix.aout" "${STAGE}/anix.aout"
           cp "${OUT_ELF}/anix.elf" "${STAGE}/anix.elf"
-          cp ports/linux001/boot/relay.py ports/linux001/boot/guest.agent \
-            ports/linux001/boot/system-info.agent ports/linux001/boot/tools.json \
-            ports/linux001/boot/prompt.txt ports/linux001/boot/stage.sh "${STAGE}/boot/"
-          install -m 0644 ports/linux001/README.md LICENSE "${STAGE}/"
+          cp ports/linux-i386/boot/relay.py ports/linux-i386/boot/guest.agent \
+            ports/linux-i386/boot/system-info.agent ports/linux-i386/boot/tools.json \
+            ports/linux-i386/boot/prompt.txt ports/linux-i386/boot/stage.sh "${STAGE}/boot/"
+          install -m 0644 ports/linux-i386/README.md LICENSE "${STAGE}/"
 
-          tar -C dist -czf "artifacts/anix-linux001-${TAG}.tar.gz" "anix-linux001-${TAG}"
+          tar -C dist -czf "artifacts/anix-linux-i386-${TAG}.tar.gz" "anix-linux-i386-${TAG}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux001
+          name: release-linux-i386
           path: artifacts/*.tar.gz
 
   build-legacy-windows:
@@ -632,7 +632,7 @@ jobs:
       - build-bindings-c
       - build-bindings-wasm
       - build-ports-esp32c3
-      - build-ports-linux001
+      - build-ports-linux-i386
       - build-legacy-windows
     if: |
       always() &&
@@ -643,7 +643,7 @@ jobs:
       (needs.build-bindings-c.result == 'success' || needs.build-bindings-c.result == 'skipped') &&
       (needs.build-bindings-wasm.result == 'success' || needs.build-bindings-wasm.result == 'skipped') &&
       (needs.build-ports-esp32c3.result == 'success' || needs.build-ports-esp32c3.result == 'skipped') &&
-      (needs.build-ports-linux001.result == 'success' || needs.build-ports-linux001.result == 'skipped') &&
+      (needs.build-ports-linux-i386.result == 'success' || needs.build-ports-linux-i386.result == 'skipped') &&
       (needs.build-legacy-windows.result == 'success' || needs.build-legacy-windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:

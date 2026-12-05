@@ -1,4 +1,4 @@
-//! Linux 0.01 user ABI and the bounded, single-process allocator.
+//! Freestanding legacy Linux i386 (`int 0x80`, 0.01–2.4+ `a.out`/ELF) user ABI and bounded arena allocator.
 
 use alloc::{ffi::CString, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};

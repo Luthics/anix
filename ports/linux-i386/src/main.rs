@@ -8,7 +8,7 @@
 
 extern crate alloc;
 
-mod linux001;
+mod abi;
 
 use alloc::{collections::BTreeMap, ffi::CString, format, string::String, vec, vec::Vec};
 use core::ffi::CStr;
@@ -25,7 +25,7 @@ use anix_proto::wal::WalConfigSnapshot;
 use anix_transport::codec::jsonl;
 use anix_transport::codec::serial_wire::{self, SerialFrame};
 
-use linux001::{File, Invocation, Lines};
+use abi::{File, Invocation, Lines};
 
 const DEFAULT_MAX_TURNS: u32 = 4;
 const WAL_PATH: &CStr = c"/anix.wal";
@@ -34,26 +34,25 @@ type Result<T> = core::result::Result<T, String>;
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
-    let _ = linux001::write(2, b"Anix Rust: panic or exhausted arena\n");
-    linux001::wait_forever();
+    let _ = abi::write(2, b"Anix Rust: panic or exhausted arena\n");
+    abi::wait_forever();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn rust_main(stack: *const usize) -> i32 {
     // SAFETY: entry assembly passes the initial stack pointer untouched.
-    let invocation = match unsafe { linux001::invocation(stack) } {
+    let invocation = match unsafe { abi::invocation(stack) } {
         Ok(inv) => inv,
         Err(error) => {
-            let _ = linux001::write(2, format!("Anix Rust: {error}\n").as_bytes());
+            let _ = abi::write(2, format!("Anix Rust: {error}\n").as_bytes());
             return 2;
         }
     };
     let result = match invocation {
         Invocation::Help => {
-            linux001::write(1, b"Usage: anix AGENT PROMPT\n       anix --version\n")
-                .map_err(io_error)
+            abi::write(1, b"Usage: anix AGENT PROMPT\n       anix --version\n").map_err(io_error)
         }
-        Invocation::Version => linux001::write(
+        Invocation::Version => abi::write(
             1,
             format!("anix {} (IR {IR_VERSION})\n", env!("CARGO_PKG_VERSION")).as_bytes(),
         )
@@ -65,13 +64,13 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
             let agent = read_text(c"/etc/anix.agent")?;
             let prompt = read_text(c"/etc/anix.ask")?;
             run(agent.trim(), prompt.trim())?;
-            linux001::wait_forever()
+            abi::wait_forever()
         })(),
     };
     match result {
         Ok(()) => 0,
         Err(error) => {
-            let _ = linux001::write(2, format!("Anix Rust: {error}\n").as_bytes());
+            let _ = abi::write(2, format!("Anix Rust: {error}\n").as_bytes());
             1
         }
     }
@@ -82,7 +81,7 @@ fn io_error(code: i32) -> String {
 }
 
 fn now_ms() -> u64 {
-    (linux001::timestamp().max(0) as u64).saturating_mul(1000)
+    (abi::timestamp().max(0) as u64).saturating_mul(1000)
 }
 
 fn read_text(path: &CStr) -> Result<String> {
@@ -133,7 +132,7 @@ fn invoke_guest_tool(shell: &CStr, serial: &File, call: &ToolCall) -> (i32, Stri
         .get("cmd")
         .and_then(serde_json::Value::as_str)
     {
-        linux001::shell(shell, command, serial)
+        abi::shell(shell, command, serial)
     } else {
         let Some(values) = call
             .arguments
@@ -156,7 +155,7 @@ fn invoke_guest_tool(shell: &CStr, serial: &File, call: &ToolCall) -> (i32, Stri
             return (2, "Expected an absolute executable path in argv[0]".into());
         };
         let arguments: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
-        linux001::execute(path, &arguments, serial)
+        abi::execute(path, &arguments, serial)
     };
     match output {
         Ok((exit, bytes, truncated)) => {
@@ -193,7 +192,7 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
     let shell = CString::new(shell_path.trim()).map_err(|_| "invalid guest shell path")?;
     let serial = File::open(c"/dev/anixser", 2).map_err(io_error)?;
     serial.raw_serial().map_err(io_error)?;
-    linux001::write(1, b"Anix Rust: waiting for Provider on COM1\n").map_err(io_error)?;
+    abi::write(1, b"Anix Rust: waiting for Provider on COM1\n").map_err(io_error)?;
 
     let mut input = Lines::new(&serial);
     let mut line = Vec::new();
@@ -212,12 +211,12 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
     )?;
 
     if File::open(c"/etc/anix-rw", 0).is_ok() {
-        linux001::remount_root_writable().map_err(io_error)?;
+        abi::remount_root_writable().map_err(io_error)?;
     }
 
     let turns = turn_budget()?;
-    let start_ts = display_time(linux001::timestamp());
-    let session_id = format!("rust-tiny-{}-{start_ts}", linux001::pid());
+    let start_ts = display_time(abi::timestamp());
+    let session_id = format!("rust-tiny-{}-{start_ts}", abi::pid());
     let tool_name = tools
         .first()
         .filter(|_| tools.len() == 1)
@@ -267,7 +266,7 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
         KernelEvent::SubmitPrompt {
             text: prompt.into(),
             media: Vec::new(),
-            ts: display_time(linux001::timestamp()),
+            ts: display_time(abi::timestamp()),
         },
         now_ms(),
     );
@@ -302,7 +301,7 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
                                 let next = kernel.step(
                                     KernelEvent::ReceiveEnvelope {
                                         envelope: env,
-                                        ts: display_time(linux001::timestamp()),
+                                        ts: display_time(abi::timestamp()),
                                     },
                                     now_ms(),
                                 );
@@ -317,7 +316,7 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
                                 let next = kernel.step(
                                     KernelEvent::ProviderFrame {
                                         event,
-                                        ts: display_time(linux001::timestamp()),
+                                        ts: display_time(abi::timestamp()),
                                     },
                                     now_ms(),
                                 );
@@ -345,15 +344,15 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
                             output,
                             media: Vec::new(),
                             ctl_frames: Vec::new(),
-                            ts: display_time(linux001::timestamp()),
+                            ts: display_time(abi::timestamp()),
                         },
                         now_ms(),
                     );
                     pending.extend(next);
                 }
                 KernelEffect::CycleCompleted { reply, .. } => {
-                    linux001::write(1, reply.as_bytes()).map_err(io_error)?;
-                    linux001::write(1, b"\n").map_err(io_error)?;
+                    abi::write(1, reply.as_bytes()).map_err(io_error)?;
+                    abi::write(1, b"\n").map_err(io_error)?;
                 }
                 KernelEffect::CycleFailed { reason, .. } => {
                     cycle_error = Some(format_failure(&reason));
@@ -364,7 +363,7 @@ fn run(agent: &str, prompt: &str) -> Result<()> {
     }
 
     drop(wal_file);
-    linux001::sync();
+    abi::sync();
     match cycle_error {
         None => {
             export_wal(&serial)?;

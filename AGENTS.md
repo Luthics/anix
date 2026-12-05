@@ -12,7 +12,7 @@
 - `host/anix-core`（Layer 1，`anix`）：现代 OS 宿主解释器，**严禁依赖** `codecs/`、`msh` / `anix-providers` / `anix-tools` 以及 `bindings/` / `ports/` / `packaging/`，**严禁**内置审批策略、技能/指南 Prompt 注入、硬编码 `"msh"` 工具名或项目目录隐式发现。
 - `host/msh`（`msh`）、`host/anix-providers`（基于 `anix-llm-codec` 的薄 `ureq` 驱动 `anix-provider` 及 BusyBox 软链）、`host/anix-tools`（`aview`、`aclr`、`anix-approve`）与 `runtime/tips/`：属于 Layer 2（`anix-runtime`）可替换参考实现。
 - `bindings/`（`c`、`wasm`）：独立 workspace，只依赖 `core/` 与 `codecs/`，向外部语言与运行时暴露稳定 ABI。
-- `ports/`（`esp32c3`、`linux001`）：独立 workspace，面向无 `std` 环境的自托管移植，只依赖 `core/`（及按需 `codecs/`），自带 I/O 驱动。
+- `ports/`（`esp32c3`、`linux-i386`）：独立 workspace，面向无 `std` 环境的自托管移植，只依赖 `core/`（及按需 `codecs/`），自带 I/O 驱动。
 - `packaging/`（`docker`、`legacy-windows`）：不放 Rust crate，只消费 `host/` 产出特定环境交付制品；`legacy-win9x` feature 严格限定于 `host/anix-os` 内。
 - Linux 专属系统调用（`pidfd`、`PR_SET_PDEATHSIG`、Landlock）严格隔离在 `#[cfg(target_os = "linux")]` 模块（`host/anix-core/src/platform/linux.rs`）。
 

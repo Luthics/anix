@@ -34,7 +34,7 @@ Ring 2: core/anix-transport    (#![no_std] + alloc)  ── Layer 2: Transport D
 Full-OS CLI runtime         Stable ABI exports           No-std self-hosted ports
 (root Cargo workspace)      (caller owns I/O)            (port owns I/O)
 • host/anix-os              • bindings/c     (libanix)   • ports/esp32c3  (RISC-V MCU)
-• host/anix-core            • bindings/wasm  (WASM)      • ports/linux001 (i386 a.out)
+• host/anix-core            • bindings/wasm  (WASM)      • ports/linux-i386 (i386 a.out/ELF)
 • host/msh
 • host/anix-providers (thin ureq driver over `anix-llm-codec`)
 • host/anix-tools
@@ -58,7 +58,7 @@ Dependency direction is strictly acyclic:
 
 - **Full-OS Host (`host/anix-core`)**: native event-driven loop (`pidfd`/`kqueue`/`WaitForMultipleObjects`, hooks, sandbox, tracer) backed by `anix-kernel` with zero polling degradation, also retargetable to Win95–Win7 via `packaging/legacy-windows`.
 - **ABI Bindings (`bindings/c`, `bindings/wasm`)**: expose `AgentKernel::step(...)` over C ABI (`libanix.so`/`.dylib`/`.dll` + `anix.h`) and WebAssembly (`wasm-bindgen`) so Bun, Node, browsers, Workers, Python, Go, and C hosts drive their own native I/O loops.
-- **No-std Ports (`ports/esp32c3`, `ports/linux001`)**: standalone `#![no_std]` hosts sleeping until `kernel.next_deadline_ms()`, zero `IrStream::clone()`, streaming WAL and envelopes over UART/COM1.
+- **No-std Ports (`ports/esp32c3`, `ports/linux-i386`)**: standalone `#![no_std]` hosts sleeping until `kernel.next_deadline_ms()`, zero `IrStream::clone()`, streaming WAL and envelopes over UART/COM1 (covering Linux 0.01–2.4+ `a.out`/`ELF32`).
 - **Transactional VMs (EVM / zkVM)**: one transaction = one deterministic `kernel.step(event, block_ts_ms)` emitting `KernelEffect`s as event logs.
 
 ## Layer 2 — Transport Decoupling (`anix-transport`)

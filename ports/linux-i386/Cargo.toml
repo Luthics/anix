@@ -1,6 +1,6 @@
 [package]
-name = "anix-linux001"
-description = "Freestanding Linux 0.01 (i386) host adapter for anix-kernel and anix-transport"
+name = "anix-linux-i386"
+description = "Freestanding legacy Linux i386 (0.01 through 2.4+, a.out & ELF) host adapter for anix-kernel and anix-transport"
 version = "0.0.13"
 edition = "2024"
 rust-version = "1.85"
