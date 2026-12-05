@@ -1,0 +1,33 @@
+{
+  "id": "esp32c3-local-tools",
+  "agent": "If you need to observe local data, use the available capabilities. Reply briefly.",
+  "prompt": "Read the live device uptime and return it in milliseconds, with the label CHECK.",
+  "tools": [
+    {
+      "definition": {
+        "name": "device_clock",
+        "description": "Sample device uptime and attach a label.",
+        "parameters": {
+          "type": "object",
+          "properties": {"label": {"type": "string"}},
+          "required": ["label"],
+          "additionalProperties": false
+        }
+      },
+      "expression": {"concat": [{"argument": "label"}, {"literal": ": "}, "uptime_ms", {"literal": " ms"}]}
+    },
+    {
+      "definition": {
+        "name": "integer_product",
+        "description": "Multiply two integers.",
+        "parameters": {
+          "type": "object",
+          "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+          "required": ["a", "b"],
+          "additionalProperties": false
+        }
+      },
+      "expression": {"product": [{"argument": "a"}, {"argument": "b"}]}
+    }
+  ]
+}

@@ -4,7 +4,9 @@
 //! - Line 1: [`IrHeader`] (`type = "header"`, `ir_version = 1`)
 //! - Lines 2..N: [`IrMessage`] (`role = "system" | "user" | "assistant" | "tool"`)
 
-use std::collections::{BTreeMap, HashSet};
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{format, string::String, vec::Vec};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -258,93 +260,7 @@ impl IrStream {
         if self.header.ir_version != IR_VERSION {
             return Err(IrError::UnsupportedVersion(self.header.ir_version));
         }
-        if self.messages.is_empty() {
-            return Err(IrError::Invariant(
-                "stream must contain at least one message after header".into(),
-            ));
-        }
-
-        let mut i = 0;
-        let mut prev_turn_id: Option<u64> = None;
-        while i < self.messages.len() {
-            let msg = &self.messages[i];
-            let tid = msg.turn_id();
-            if let Some(prev) = prev_turn_id
-                && tid < prev
-            {
-                return Err(IrError::Invariant(format!(
-                    "turn_id decreased from {prev} to {tid}"
-                )));
-            }
-            prev_turn_id = Some(tid);
-
-            match msg {
-                IrMessage::Assistant {
-                    text, tool_calls, ..
-                } => {
-                    let has_text = text.as_deref().is_some_and(|t| !t.is_empty());
-                    if !has_text && tool_calls.is_empty() {
-                        return Err(IrError::Invariant(format!(
-                            "assistant turn {tid} has neither text nor tool_calls"
-                        )));
-                    }
-                    if !tool_calls.is_empty() {
-                        let expected: HashSet<&str> =
-                            tool_calls.iter().map(|tc| tc.id.as_str()).collect();
-                        let mut seen: HashSet<&str> = HashSet::with_capacity(expected.len());
-                        let mut j = i + 1;
-                        while j < self.messages.len() && seen.len() < expected.len() {
-                            match &self.messages[j] {
-                                IrMessage::Tool {
-                                    turn_id: tool_tid,
-                                    tool_call_id,
-                                    ..
-                                } => {
-                                    if *tool_tid < prev_turn_id.unwrap_or(0) {
-                                        return Err(IrError::Invariant(format!(
-                                            "tool turn_id decreased to {tool_tid}"
-                                        )));
-                                    }
-                                    prev_turn_id = Some(*tool_tid);
-                                    if !expected.contains(tool_call_id.as_str()) {
-                                        return Err(IrError::Invariant(format!(
-                                            "unexpected tool_call_id `{tool_call_id}` after assistant turn {tid}"
-                                        )));
-                                    }
-                                    if !seen.insert(tool_call_id.as_str()) {
-                                        return Err(IrError::Invariant(format!(
-                                            "duplicate tool_call_id `{tool_call_id}` after assistant turn {tid}"
-                                        )));
-                                    }
-                                    j += 1;
-                                }
-                                _ => {
-                                    return Err(IrError::Invariant(format!(
-                                        "non-tool message interleaved before all tool_calls from assistant turn {tid} were closed"
-                                    )));
-                                }
-                            }
-                        }
-                        if seen.len() != expected.len() {
-                            return Err(IrError::Invariant(format!(
-                                "unclosed tool_calls on assistant turn {tid}"
-                            )));
-                        }
-                        i = j;
-                        continue;
-                    }
-                }
-                IrMessage::Tool { tool_call_id, .. } => {
-                    return Err(IrError::Invariant(format!(
-                        "orphan tool message `{tool_call_id}` without preceding assistant tool_calls"
-                    )));
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-
-        Ok(())
+        validate_ir_messages(&self.messages)
     }
 
     /// Return the generic shell execution tool definition for any configured `tool_name` (v0.4.0 §6.1).
@@ -377,6 +293,97 @@ impl IrStream {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// Validate Section 9.1 structural invariants directly on a borrowed slice of [`IrMessage`]s.
+pub fn validate_ir_messages(messages: &[IrMessage]) -> Result<(), IrError> {
+    if messages.is_empty() {
+        return Err(IrError::Invariant(
+            "stream must contain at least one message after header".into(),
+        ));
+    }
+
+    let mut i = 0;
+    let mut prev_turn_id: Option<u64> = None;
+    while i < messages.len() {
+        let msg = &messages[i];
+        let tid = msg.turn_id();
+        if let Some(prev) = prev_turn_id
+            && tid < prev
+        {
+            return Err(IrError::Invariant(format!(
+                "turn_id decreased from {prev} to {tid}"
+            )));
+        }
+        prev_turn_id = Some(tid);
+
+        match msg {
+            IrMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                let has_text = text.as_deref().is_some_and(|t| !t.is_empty());
+                if !has_text && tool_calls.is_empty() {
+                    return Err(IrError::Invariant(format!(
+                        "assistant turn {tid} has neither text nor tool_calls"
+                    )));
+                }
+                if !tool_calls.is_empty() {
+                    let expected: BTreeSet<&str> =
+                        tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+                    let mut seen = BTreeSet::new();
+                    let mut j = i + 1;
+                    while j < messages.len() && seen.len() < expected.len() {
+                        match &messages[j] {
+                            IrMessage::Tool {
+                                turn_id: tool_tid,
+                                tool_call_id,
+                                ..
+                            } => {
+                                if *tool_tid < prev_turn_id.unwrap_or(0) {
+                                    return Err(IrError::Invariant(format!(
+                                        "tool turn_id decreased to {tool_tid}"
+                                    )));
+                                }
+                                prev_turn_id = Some(*tool_tid);
+                                if !expected.contains(tool_call_id.as_str()) {
+                                    return Err(IrError::Invariant(format!(
+                                        "unexpected tool_call_id `{tool_call_id}` after assistant turn {tid}"
+                                    )));
+                                }
+                                if !seen.insert(tool_call_id.as_str()) {
+                                    return Err(IrError::Invariant(format!(
+                                        "duplicate tool_call_id `{tool_call_id}` after assistant turn {tid}"
+                                    )));
+                                }
+                                j += 1;
+                            }
+                            _ => {
+                                return Err(IrError::Invariant(format!(
+                                    "non-tool message interleaved before all tool_calls from assistant turn {tid} were closed"
+                                )));
+                            }
+                        }
+                    }
+                    if seen.len() != expected.len() {
+                        return Err(IrError::Invariant(format!(
+                            "unclosed tool_calls on assistant turn {tid}"
+                        )));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            IrMessage::Tool { tool_call_id, .. } => {
+                return Err(IrError::Invariant(format!(
+                    "orphan tool message `{tool_call_id}` without preceding assistant tool_calls"
+                )));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

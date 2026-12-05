@@ -1,0 +1,17 @@
+[package]
+name = "anix-kernel"
+description = "Pure no_std Sans-I/O Agent Loop, Tree WAL, and Mailbox state machine for Anix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anix-proto = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true

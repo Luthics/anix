@@ -3,11 +3,16 @@
 //! event loop with debounce batching, crash dedup, `Anix-Reply-To` sync replies,
 //! `Anix-Control: compact`, and `--notify` exit callbacks (RFC §§4–8).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anix_kernel::{
+    ActiveHold, EntryMeta, HoldReleaseReason, MailboxState, SessionState as KernelSession,
+    format_tool_message,
+};
 use anix_proto::IR_VERSION;
 use anix_proto::ctl::CtlFrame;
 use anix_proto::exit_code::ExitCode;
@@ -17,7 +22,8 @@ use anix_proto::ir::{
 };
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::ContextWatermark;
-use anix_proto::wal::{WalConfigSnapshot, WalEvent};
+use anix_proto::wal::WalConfigSnapshot;
+use anix_transport::JournalTransport;
 use serde_json::{Map, Value};
 
 use crate::compact::{self, CompactError};
@@ -30,7 +36,7 @@ use crate::platform::{self, PreparedSandbox};
 use crate::provider::{self, ProviderError, ProviderPool, TextStreamMode};
 use crate::signal::{self, SignalState};
 use crate::trace::Tracer;
-use crate::wal::{self, ActiveEntry, WalStore};
+use crate::wal::{self, WalStore};
 
 /// Structured termination reason emitted on `cycle_end` Trace events (RFC §8.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,13 +69,6 @@ struct CycleOutcome {
     reason: CycleEndReason,
     turns: u32,
     delivered_output: String,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveHold {
-    id: String,
-    deadline: Instant,
-    label: Option<String>,
 }
 
 /// Entry point for executing a resolved `*.agent` session (one-shot or `--inbox`).
@@ -340,7 +339,7 @@ pub fn execute(cfg: &ResolvedConfig, script: &AgentScript, script_args: &[String
                         );
                         return code;
                     }
-                } else if state.entries.len() <= 1
+                } else if state.len() <= 1
                     && let Err(code) =
                         state.push_user_message("", Vec::new(), &mut wal, &stderr_tracker)
                 {
@@ -407,27 +406,36 @@ pub fn execute(cfg: &ResolvedConfig, script: &AgentScript, script_args: &[String
     exit_code
 }
 
+/// Hosted session wrapper delegating Tree WAL lineage, token budgets, fold closure,
+/// and hold leases directly to the `#![no_std]` [`anix_kernel`] state machines.
 struct SessionState {
-    session_id: String,
-    entries: Vec<ActiveEntry>,
-    assistant_usages: BTreeMap<u64, TokenUsage>,
-    last_checkpoint_turn: u64,
-    next_turn_id: u64,
-    tree_mode: bool,
-    head_id: Option<u64>,
-    next_node_id: u64,
+    kernel: KernelSession,
+    mailbox: MailboxState,
+    started_at: Instant,
     next_cycle_id: u64,
     turns_executed: u32,
-    run_usage: TokenUsage,
-    session_usage: TokenUsage,
     pending_compact: bool,
-    /// Active generic `hold` leases blocking `--idle-timeout` (RFC §4.3.3 & §6.2).
-    active_holds: Vec<ActiveHold>,
-    /// Maildir `message_id`s committed to WAL on this lineage (for crash dedup).
-    committed_message_ids: HashSet<String>,
+}
+
+impl Deref for SessionState {
+    type Target = KernelSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.kernel
+    }
+}
+
+impl DerefMut for SessionState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.kernel
+    }
 }
 
 impl SessionState {
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
     fn init(
         cfg: &ResolvedConfig,
         script: &AgentScript,
@@ -436,9 +444,12 @@ impl SessionState {
         wal: &mut WalStore,
         stderr_tracker: &StderrTracker,
     ) -> Result<Self, ExitCode> {
+        let started_at = Instant::now();
+        let header = make_ir_header(cfg);
+
         if replayed.is_fresh {
             let seed = IrStream {
-                header: make_ir_header(cfg),
+                header: header.clone(),
                 messages: vec![IrMessage::system(0, &script.prompt)],
             };
             let processed = match hooks::run_pre_context(
@@ -458,80 +469,61 @@ impl SessionState {
                 }
             };
 
-            let mut next_node_id = replayed.next_node_id;
-            let init_node_id = if replayed.tree_mode {
-                let id = next_node_id;
-                next_node_id = next_node_id.saturating_add(1);
-                Some(id)
-            } else {
-                None
-            };
-            let mut head_id = init_node_id;
-
             let ts = anix_os::timestamp_rfc3339_utc();
-            if let Err(err) = wal.append(&WalEvent::SessionInit {
-                id: init_node_id,
-                ir_version: IR_VERSION,
-                ts,
-                session_id: Some(session_id.clone()),
-                config: wal_config_snapshot(cfg),
-            }) {
-                stderr_tracker.writeln_line(&format!("anix: {err}"));
-                return Err(err.exit_code());
-            }
-
-            let mut max_tid = 0u64;
-            let mut entries = Vec::with_capacity(processed.messages.len());
-            for msg in processed.messages {
-                max_tid = max_tid.max(msg.turn_id());
-                let node_id = if replayed.tree_mode {
-                    let id = next_node_id;
-                    next_node_id = next_node_id.saturating_add(1);
-                    Some(id)
-                } else {
-                    None
-                };
-                let parent_id = if replayed.tree_mode { head_id } else { None };
-                if let Err(err) = wal.append_message(node_id, parent_id, &msg) {
+            let (kernel, init_events) = KernelSession::start_fresh(
+                session_id,
+                processed.header,
+                processed.messages,
+                wal_config_snapshot(cfg),
+                replayed.tree_mode,
+                &ts,
+            );
+            for ev in &init_events {
+                if let Err(err) = JournalTransport::append(wal, ev) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return Err(err.exit_code());
                 }
-                if replayed.tree_mode {
-                    head_id = node_id;
-                }
-                entries.push(ActiveEntry {
-                    node_id,
-                    message: msg,
-                    entry_usage: TokenUsage::default(),
-                });
             }
 
             return Ok(Self {
-                session_id,
-                entries,
-                assistant_usages: BTreeMap::new(),
-                last_checkpoint_turn: 0,
-                next_turn_id: max_tid.saturating_add(1).max(1),
-                tree_mode: replayed.tree_mode,
-                head_id,
-                next_node_id,
+                kernel,
+                mailbox: MailboxState::new(),
+                started_at,
                 next_cycle_id: 1,
                 turns_executed: 0,
-                run_usage: TokenUsage::default(),
-                session_usage: TokenUsage::default(),
                 pending_compact: false,
-                active_holds: Vec::new(),
-                committed_message_ids: HashSet::new(),
             });
         }
 
         // Resumed / forked / `--leaf` WAL session: preserve frozen prefix verbatim; append
         // trailing `runtime_update` ONLY if contract config drifted along this lineage.
-        let mut entries = replayed.entries;
-        let mut next_turn_id = replayed.next_turn_id;
-        let tree_mode = replayed.tree_mode;
-        let mut head_id = replayed.head_id;
-        let mut next_node_id = replayed.next_node_id;
+        let entries: Vec<(IrMessage, EntryMeta)> = replayed
+            .entries
+            .into_iter()
+            .map(|e| {
+                (
+                    e.message,
+                    EntryMeta {
+                        node_id: e.node_id,
+                        entry_usage: e.entry_usage,
+                    },
+                )
+            })
+            .collect();
+        let committed_ids = replayed.committed_message_ids.into_iter().collect();
+        let mut kernel = KernelSession::from_replayed(
+            session_id,
+            header,
+            entries,
+            replayed.assistant_usages,
+            replayed.last_checkpoint_turn,
+            replayed.next_turn_id,
+            replayed.tree_mode,
+            replayed.head_id,
+            replayed.next_node_id,
+            replayed.session_usage,
+            committed_ids,
+        );
 
         if let Some(prev_cfg) = replayed.latest_config {
             let mut diffs = Vec::new();
@@ -579,99 +571,29 @@ impl SessionState {
             }
 
             if !diffs.is_empty() {
-                let content = diffs.join("; ");
-                let turn_id = next_turn_id;
-                next_turn_id = next_turn_id.saturating_add(1);
-                let node_id = if tree_mode {
-                    let id = next_node_id;
-                    next_node_id = next_node_id.saturating_add(1);
-                    Some(id)
-                } else {
-                    None
-                };
-                let parent_id = if tree_mode { head_id } else { None };
                 let ts = anix_os::timestamp_rfc3339_utc();
-                if let Err(err) = wal.append(&WalEvent::RuntimeUpdate {
-                    id: node_id,
-                    parent_id,
-                    turn_id,
-                    ts,
-                    content: content.clone(),
-                    config: wal_config_snapshot(cfg),
-                }) {
+                let wal_event =
+                    kernel.push_runtime_update(diffs.join("; "), wal_config_snapshot(cfg), &ts);
+                if let Err(err) = JournalTransport::append(wal, &wal_event) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return Err(err.exit_code());
                 }
-                if tree_mode {
-                    head_id = node_id;
-                }
-                entries.push(ActiveEntry {
-                    node_id,
-                    message: IrMessage::system(
-                        turn_id,
-                        format!("<runtime_update>{content}</runtime_update>"),
-                    ),
-                    entry_usage: TokenUsage::default(),
-                });
             }
         }
 
         Ok(Self {
-            session_id,
-            entries,
-            assistant_usages: replayed.assistant_usages,
-            last_checkpoint_turn: replayed.last_checkpoint_turn,
-            next_turn_id,
-            tree_mode,
-            head_id,
-            next_node_id,
+            kernel,
+            mailbox: MailboxState::new(),
+            started_at,
             next_cycle_id: 1,
             turns_executed: 0,
-            run_usage: TokenUsage::default(),
-            session_usage: replayed.session_usage,
             pending_compact: false,
-            active_holds: Vec::new(),
-            committed_message_ids: replayed.committed_message_ids,
         })
     }
 
-    fn alloc_turn_id(&mut self) -> u64 {
-        let tid = self.next_turn_id;
-        self.next_turn_id = self.next_turn_id.saturating_add(1);
-        tid
-    }
-
-    fn alloc_node_id(&mut self) -> Option<u64> {
-        if self.tree_mode {
-            let id = self.next_node_id;
-            self.next_node_id = self.next_node_id.saturating_add(1);
-            Some(id)
-        } else {
-            None
-        }
-    }
-
-    fn current_parent_id(&self) -> Option<u64> {
-        if self.tree_mode { self.head_id } else { None }
-    }
-
-    /// Return the latest closed, resumable WAL node ID on the active lineage.
-    ///
-    /// Never returns an unclosed `assistant(tool_calls)` node, a partial `tool` result run, or an
-    /// empty assistant turn, so `cycle_end`/`run_end` `leaf_id` is ALWAYS accepted by `--leaf`.
-    fn last_closed_leaf_id(&self) -> Option<u64> {
-        if !self.tree_mode {
-            return None;
-        }
-        if self.entries.is_empty() {
-            return self.head_id;
-        }
-        last_closed_entry_node_id(&self.entries)
-    }
-
     fn reported_leaf_id(&self, cfg: &ResolvedConfig) -> Option<u64> {
-        if cfg.context.is_some() && self.tree_mode {
-            self.last_closed_leaf_id()
+        if cfg.context.is_some() && self.kernel.tree_mode {
+            self.kernel.last_closed_leaf_id()
         } else {
             None
         }
@@ -683,10 +605,6 @@ impl SessionState {
         cid
     }
 
-    fn messages_cloned(&self) -> Vec<IrMessage> {
-        self.entries.iter().map(|e| e.message.clone()).collect()
-    }
-
     fn push_message(
         &mut self,
         msg: IrMessage,
@@ -695,27 +613,12 @@ impl SessionState {
         wal: &mut WalStore,
         stderr_tracker: &StderrTracker,
     ) -> Result<(), ExitCode> {
-        let node_id = self.alloc_node_id();
-        let parent_id = self.current_parent_id();
-        if let Err(err) =
-            wal.append_message_with_meta(node_id, parent_id, &msg, usage, message_ids.clone())
-        {
+        let ts = anix_os::timestamp_rfc3339_utc();
+        let wal_event = self.kernel.push_message(msg, usage, message_ids, &ts);
+        if let Err(err) = JournalTransport::append(wal, &wal_event) {
             stderr_tracker.writeln_line(&format!("anix: {err}"));
             return Err(err.exit_code());
         }
-        for mid in message_ids {
-            if !mid.is_empty() {
-                self.committed_message_ids.insert(mid);
-            }
-        }
-        if self.tree_mode {
-            self.head_id = node_id;
-        }
-        self.entries.push(ActiveEntry {
-            node_id,
-            message: msg,
-            entry_usage: usage.unwrap_or_default(),
-        });
         Ok(())
     }
 
@@ -737,18 +640,15 @@ impl SessionState {
         wal: &mut WalStore,
         stderr_tracker: &StderrTracker,
     ) -> Result<(), ExitCode> {
-        let tid = self.alloc_turn_id();
-        let valid_media: Vec<MediaAttachment> = media
-            .into_iter()
-            .filter(|m| ALLOWED_MEDIA_MIMES.contains(&m.mime.as_str()))
-            .collect();
-        let msg = IrMessage::User {
-            turn_id: tid,
-            text: text.to_owned(),
-            media: valid_media,
-            extra: BTreeMap::new(),
-        };
-        self.push_message(msg, None, message_ids, wal, stderr_tracker)
+        let ts = anix_os::timestamp_rfc3339_utc();
+        let wal_event = self
+            .kernel
+            .push_user_message(text.to_owned(), media, message_ids, &ts);
+        if let Err(err) = JournalTransport::append(wal, &wal_event) {
+            stderr_tracker.writeln_line(&format!("anix: {err}"));
+            return Err(err.exit_code());
+        }
+        Ok(())
     }
 
     fn push_runtime_update(
@@ -758,80 +658,70 @@ impl SessionState {
         wal: &mut WalStore,
         stderr_tracker: &StderrTracker,
     ) -> Result<(), ExitCode> {
-        let turn_id = self.alloc_turn_id();
-        let node_id = self.alloc_node_id();
-        let parent_id = self.current_parent_id();
         let ts = anix_os::timestamp_rfc3339_utc();
-        if let Err(err) = wal.append(&WalEvent::RuntimeUpdate {
-            id: node_id,
-            parent_id,
-            turn_id,
-            ts,
-            content: content.clone(),
-            config: wal_config_snapshot(cfg),
-        }) {
+        let wal_event = self
+            .kernel
+            .push_runtime_update(content, wal_config_snapshot(cfg), &ts);
+        if let Err(err) = JournalTransport::append(wal, &wal_event) {
             stderr_tracker.writeln_line(&format!("anix: {err}"));
             return Err(err.exit_code());
         }
-        if self.tree_mode {
-            self.head_id = node_id;
-        }
-        self.entries.push(ActiveEntry {
-            node_id,
-            message: IrMessage::system(
-                turn_id,
-                format!("<runtime_update>{content}</runtime_update>"),
-            ),
-            entry_usage: TokenUsage::default(),
-        });
         Ok(())
     }
 
-    fn register_hold(&mut self, id: String, deadline_sec: u64, label: Option<String>) {
-        let deadline = Instant::now() + Duration::from_secs(deadline_sec.max(1));
-        if let Some(existing) = self.active_holds.iter_mut().find(|h| h.id == id) {
-            existing.deadline = deadline;
-            existing.label = label;
-        } else {
-            self.active_holds.push(ActiveHold {
-                id,
-                deadline,
-                label,
-            });
-        }
+    fn apply_compaction_outcome(&mut self, outcome: compact::CompactionOutcome) {
+        let entries = outcome
+            .new_entries
+            .into_iter()
+            .map(|e| {
+                (
+                    e.message,
+                    EntryMeta {
+                        node_id: e.node_id,
+                        entry_usage: e.entry_usage,
+                    },
+                )
+            })
+            .collect();
+        self.kernel.apply_compaction(
+            entries,
+            outcome.checkpoint_turn_id,
+            outcome.next_turn_id,
+            outcome.head_id,
+            outcome.next_node_id,
+            outcome.compact_usage,
+            outcome.cumulative_usage,
+        );
     }
 
-    fn release_hold(&mut self, id: &str) -> Option<ActiveHold> {
-        let pos = self.active_holds.iter().position(|h| h.id == id)?;
-        Some(self.active_holds.remove(pos))
+    fn register_hold(&mut self, id: String, deadline_sec: u64, label: Option<String>) {
+        let now_ms = self.now_ms();
+        self.mailbox.register_hold(id, deadline_sec, label, now_ms);
+    }
+
+    fn release_hold(
+        &mut self,
+        id: &str,
+        reason: HoldReleaseReason,
+    ) -> Option<anix_kernel::HoldRelease> {
+        self.mailbox.release_hold(id, reason)
     }
 
     fn earliest_hold_deadline(&self) -> Option<Instant> {
-        self.active_holds.iter().map(|h| h.deadline).min()
+        self.mailbox
+            .earliest_hold_deadline_ms()
+            .map(|ms| self.started_at + Duration::from_millis(ms))
     }
 
-    fn drain_expired_holds(&mut self, now: Instant) -> Vec<ActiveHold> {
-        let mut expired = Vec::new();
-        let mut i = 0;
-        while i < self.active_holds.len() {
-            if self.active_holds[i].deadline <= now {
-                expired.push(self.active_holds.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        expired
-    }
-
-    fn current_context_tokens(&self) -> u64 {
-        let msgs = self.messages_cloned();
-        compact::estimate_context_tokens(&msgs, &self.assistant_usages)
+    fn drain_expired_holds(&mut self) -> Vec<ActiveHold> {
+        let now_ms = self.now_ms();
+        self.mailbox.expire_holds(now_ms)
     }
 
     fn build_ir_stream(&self, cfg: &ResolvedConfig) -> IrStream {
         IrStream {
             header: make_ir_header(cfg),
-            messages: self.messages_cloned(),
+            messages: self.kernel.messages().to_vec(),
         }
     }
 }
@@ -1102,7 +992,7 @@ fn run_inbox_loop(
         }
 
         let next_hold_deadline = state.earliest_hold_deadline();
-        let active_holds_count = state.active_holds.len() as u64;
+        let active_holds_count = state.mailbox.active_holds().len() as u64;
 
         let mut dump_snapshot = || {
             stderr_tracker.ensure_newline();
@@ -1154,7 +1044,7 @@ fn run_inbox_loop(
                 }
             }
             Ok(InboxWaitOutcome::HoldExpired) => {
-                let expired = state.drain_expired_holds(Instant::now());
+                let expired = state.drain_expired_holds();
                 if expired.is_empty() {
                     continue;
                 }
@@ -1238,7 +1128,7 @@ fn process_inbox_batch(
 
         // Release any matching `hold` lease on `Anix-In-Reply-To`.
         if let Some(ref reply_id) = msg.envelope.headers.in_reply_to
-            && let Some(released) = state.release_hold(reply_id)
+            && let Some(released) = state.release_hold(reply_id, HoldReleaseReason::InReplyTo)
         {
             let mut rf = Map::new();
             rf.insert("id".into(), Value::String(released.id));
@@ -1272,7 +1162,7 @@ fn process_inbox_batch(
     // Control-only batch (e.g. `anix send <inbox> --control compact` with no user text or media):
     if body_sections.is_empty() && attached_media.is_empty() && saw_compact_control {
         state.pending_compact = false;
-        let current_msgs = state.messages_cloned();
+        let current_msgs = state.messages().to_vec();
         let outcome = compact::run_full_compaction(
             cfg,
             &script.prompt,
@@ -1292,18 +1182,7 @@ fn process_inbox_batch(
         );
         match outcome {
             Ok(c_out) => {
-                state.entries = c_out.new_entries;
-                state.assistant_usages.clear();
-                state.last_checkpoint_turn = c_out.checkpoint_turn_id;
-                state.next_turn_id = c_out.next_turn_id;
-                if state.tree_mode {
-                    state.head_id = c_out.head_id;
-                    state.next_node_id = c_out.next_node_id;
-                }
-                if let Some(ref cu) = c_out.compact_usage {
-                    state.run_usage.add_assign(cu);
-                }
-                state.session_usage = c_out.cumulative_usage;
+                state.apply_compaction_outcome(c_out);
                 for m in msgs {
                     let _ = queue.mark_done(m);
                 }
@@ -1469,7 +1348,7 @@ fn run_inference_cycle(
             };
             state.pending_compact = false;
 
-            let current_msgs = state.messages_cloned();
+            let current_msgs = state.messages().to_vec();
             match compact::run_full_compaction(
                 cfg,
                 &script.prompt,
@@ -1488,18 +1367,7 @@ fn run_inference_cycle(
                 tracer,
             ) {
                 Ok(outcome) => {
-                    state.entries = outcome.new_entries;
-                    state.assistant_usages.clear();
-                    state.last_checkpoint_turn = outcome.checkpoint_turn_id;
-                    state.next_turn_id = outcome.next_turn_id;
-                    if state.tree_mode {
-                        state.head_id = outcome.head_id;
-                        state.next_node_id = outcome.next_node_id;
-                    }
-                    if let Some(ref cu) = outcome.compact_usage {
-                        state.run_usage.add_assign(cu);
-                    }
-                    state.session_usage = outcome.cumulative_usage;
+                    state.apply_compaction_outcome(outcome);
                 }
                 Err(err) => {
                     if let CompactError::Provider(ref pe) = err
@@ -1604,28 +1472,7 @@ fn run_inference_cycle(
         };
 
         let assistant_turn_id = state.alloc_turn_id();
-        if let Some(u) = response.usage {
-            state.run_usage.add_assign(&u);
-            state.session_usage.add_assign(&u);
-            state.assistant_usages.insert(assistant_turn_id, u);
-        }
-
-        let assistant_msg = IrMessage::Assistant {
-            turn_id: assistant_turn_id,
-            text: if response.text.is_empty() && !response.tool_calls.is_empty() {
-                None
-            } else {
-                Some(response.text.clone())
-            },
-            reasoning: if response.reasoning.is_empty() {
-                None
-            } else {
-                Some(response.reasoning.clone())
-            },
-            tool_calls: response.tool_calls.clone(),
-            provider_opaque: response.provider_opaque.clone(),
-            extra: BTreeMap::new(),
-        };
+        let assistant_msg = response.assistant_message(assistant_turn_id);
 
         // Capture the latest closed, fork-safe WAL leaf BEFORE appending an open assistant message
         // with pending `tool_calls`, so shell commands can safely run `anix fork "$ANIX_WAL" --leaf "$ANIX_LEAF"`.
@@ -1995,7 +1842,9 @@ fn run_inference_cycle(
                         state.register_hold(id, deadline_sec, label);
                     }
                     CtlFrame::Release { id } => {
-                        if let Some(released) = state.release_hold(&id) {
+                        if let Some(released) =
+                            state.release_hold(&id, HoldReleaseReason::CtlRelease)
+                        {
                             let mut rf = Map::new();
                             rf.insert("id".into(), Value::String(released.id));
                             rf.insert("reason".into(), Value::String("ctl_release".into()));
@@ -2121,18 +1970,15 @@ fn run_inference_cycle(
             // Resolve `aclr -t <N>` (optional auto-summary) BEFORE committing the fold.
             let mut resolved_fold: Option<(u64, String, Option<TokenUsage>)> = None;
             if let Some((req_from, opt_summary)) = fold_request {
-                let candidate_tool_msg = IrMessage::Tool {
-                    turn_id: tool_turn_id,
-                    tool_call_id: tc.id.clone(),
+                let candidate_tool_msg = format_tool_message(
+                    tool_turn_id,
+                    &tc.id,
+                    shell_out.exit_code,
                     is_error,
-                    text: format!(
-                        "[t{tool_turn_id}] exit={}\n{output_body}",
-                        shell_out.exit_code
-                    ),
-                    media: media.clone(),
-                    extra: BTreeMap::new(),
-                };
-                let mut preview_msgs = state.messages_cloned();
+                    &output_body,
+                    media.clone(),
+                );
+                let mut preview_msgs = state.messages().to_vec();
                 preview_msgs.push(candidate_tool_msg);
                 let aligned_from =
                     wal::align_fold_from_turn(&preview_msgs, req_from).min(assistant_turn_id);
@@ -2193,19 +2039,14 @@ fn run_inference_cycle(
                 }
             }
 
-            let anchored_text = format!(
-                "[t{tool_turn_id}] exit={}\n{output_body}",
-                shell_out.exit_code
-            );
-
-            let tool_msg = IrMessage::Tool {
-                turn_id: tool_turn_id,
-                tool_call_id: tc.id.clone(),
+            let tool_msg = format_tool_message(
+                tool_turn_id,
+                &tc.id,
+                shell_out.exit_code,
                 is_error,
-                text: anchored_text,
+                &output_body,
                 media,
-                extra: BTreeMap::new(),
-            };
+            );
 
             if let Err(code) = state.push_message(tool_msg, None, Vec::new(), wal, stderr_tracker) {
                 return CycleOutcome {
@@ -2216,50 +2057,13 @@ fn run_inference_cycle(
                 };
             }
 
-            // Apply validated `aclr -t` tail fold.
+            // Apply validated `aclr -t` tail fold via `anix-kernel`.
             if let Some((aligned_from, summary, fold_usage)) = resolved_fold {
                 let to_turn = tool_turn_id;
-
-                let normalized_fold_usage = fold_usage.map(|u| u.normalized_5());
-                if let Some(ref fu) = normalized_fold_usage {
-                    state.run_usage.add_assign(fu);
-                    state.session_usage.add_assign(fu);
-                }
-
-                let mut kept = Vec::with_capacity(state.entries.len());
-                let mut pruned_total = TokenUsage::default();
-                for entry in std::mem::take(&mut state.entries) {
-                    if entry.message.turn_id() < aligned_from {
-                        kept.push(entry);
-                    } else {
-                        pruned_total.add_assign(&entry.entry_usage);
-                    }
-                }
-                state.assistant_usages.retain(|&tid, _| tid < aligned_from);
-
-                let pruned_usage = if state.tree_mode && !pruned_total.is_zero() {
-                    Some(pruned_total.normalized_5())
-                } else {
-                    None
-                };
-                let anchor_parent_id = if state.tree_mode {
-                    kept.last().and_then(|e| e.node_id)
-                } else {
-                    None
-                };
-                let fold_node_id = state.alloc_node_id();
-
                 let ts = anix_os::timestamp_rfc3339_utc();
-                if let Err(err) = wal.append(&WalEvent::Fold {
-                    id: fold_node_id,
-                    parent_id: anchor_parent_id,
-                    ts,
-                    from_turn: aligned_from,
-                    to_turn,
-                    summary: summary.clone(),
-                    fold_usage: normalized_fold_usage,
-                    pruned_usage,
-                }) {
+                let commit =
+                    state.commit_fold(aligned_from, to_turn, summary.clone(), fold_usage, &ts);
+                if let Err(err) = JournalTransport::append(wal, &commit.wal_event) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return CycleOutcome {
                         exit_code: err.exit_code(),
@@ -2268,24 +2072,9 @@ fn run_inference_cycle(
                         delivered_output: String::new(),
                     };
                 }
-
-                if state.tree_mode {
-                    state.head_id = fold_node_id;
-                }
-                let mut fold_entry_usage = pruned_total;
-                if let Some(ref fu) = normalized_fold_usage {
-                    fold_entry_usage.add_assign(fu);
-                }
-                let folded_msg = IrMessage::user(
-                    aligned_from,
-                    format!("<folded turns=\"{aligned_from}..{to_turn}\">{summary}</folded>"),
-                );
-                kept.push(ActiveEntry {
-                    node_id: fold_node_id,
-                    message: folded_msg,
-                    entry_usage: fold_entry_usage,
-                });
-                state.entries = kept;
+                let fold_node_id = commit.node_id;
+                let anchor_parent_id = commit.parent_id;
+                let normalized_fold_usage = commit.fold_usage;
 
                 let mut ff = Map::new();
                 ff.insert("from_turn".into(), Value::from(aligned_from));
@@ -2329,7 +2118,8 @@ fn run_inference_cycle(
                     for msg in &steered {
                         steered_ids.push(msg.message_id().to_owned());
                         if let Some(ref reply_id) = msg.envelope.headers.in_reply_to
-                            && let Some(released) = state.release_hold(reply_id)
+                            && let Some(released) =
+                                state.release_hold(reply_id, HoldReleaseReason::InReplyTo)
                         {
                             let mut rf = Map::new();
                             rf.insert("id".into(), Value::String(released.id));
@@ -2550,59 +2340,15 @@ fn diff_usage(after: TokenUsage, before: TokenUsage) -> TokenUsage {
     }
 }
 
-fn last_closed_entry_node_id(entries: &[ActiveEntry]) -> Option<u64> {
-    let mut end = entries.len();
-    while end > 0 {
-        match &entries[end - 1].message {
-            IrMessage::Assistant {
-                text, tool_calls, ..
-            } => {
-                let has_text = text.as_deref().is_some_and(|t| !t.is_empty());
-                if !tool_calls.is_empty() || !has_text {
-                    end -= 1;
-                    continue;
-                }
-                return entries[end - 1].node_id;
-            }
-            IrMessage::Tool { .. } => {
-                let mut tool_start = end;
-                while tool_start > 0
-                    && matches!(entries[tool_start - 1].message, IrMessage::Tool { .. })
-                {
-                    tool_start -= 1;
-                }
-                if tool_start > 0
-                    && let IrMessage::Assistant { tool_calls, .. } =
-                        &entries[tool_start - 1].message
-                    && !tool_calls.is_empty()
-                {
-                    let expected: HashSet<&str> =
-                        tool_calls.iter().map(|tc| tc.id.as_str()).collect();
-                    let mut seen: HashSet<&str> = HashSet::with_capacity(expected.len());
-                    let mut has_orphan = false;
-                    for entry in &entries[tool_start..end] {
-                        if let IrMessage::Tool { tool_call_id, .. } = &entry.message {
-                            if expected.contains(tool_call_id.as_str()) {
-                                seen.insert(tool_call_id.as_str());
-                            } else {
-                                has_orphan = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !has_orphan && seen.len() == expected.len() {
-                        return entries[end - 1].node_id;
-                    }
-                    end = tool_start - 1;
-                    continue;
-                }
-                end = tool_start;
-                continue;
-            }
-            _ => return entries[end - 1].node_id,
-        }
+#[cfg(test)]
+fn last_closed_entry_node_id(entries: &[crate::wal::ActiveEntry]) -> Option<u64> {
+    let msgs: Vec<IrMessage> = entries.iter().map(|e| e.message.clone()).collect();
+    let closed_len = anix_kernel::session::last_closed_message_len(&msgs);
+    if closed_len == 0 {
+        None
+    } else {
+        entries[closed_len - 1].node_id
     }
-    None
 }
 
 fn format_usage_summary(u: TokenUsage) -> String {
@@ -2634,8 +2380,8 @@ mod tests {
     use anix_proto::ir::ToolCall;
     use serde_json::json;
 
-    fn mk_entry(id: u64, message: IrMessage) -> ActiveEntry {
-        ActiveEntry {
+    fn mk_entry(id: u64, message: IrMessage) -> crate::wal::ActiveEntry {
+        crate::wal::ActiveEntry {
             node_id: Some(id),
             message,
             entry_usage: TokenUsage::default(),

@@ -4,6 +4,10 @@
 //! dependencies so `anix` and companion tools share a single deterministic source
 //! of truth for Canonical IR, Tree WAL, Maildir envelopes, `$ANIX_CTL`, Trace, and exit codes.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 pub mod ctl;
 pub mod exit_code;
 pub mod ir;

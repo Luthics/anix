@@ -1,0 +1,1 @@
+Call system_info before answering. Report the Linux release, Anix version and guest time from the returned readings. Preserve release provenance and reply briefly in ASCII.

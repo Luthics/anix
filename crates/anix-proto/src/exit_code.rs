@@ -1,5 +1,6 @@
 //! Standard POSIX / BSD `sysexits.h` exit codes for `anix` and companion binaries (Section 5.4).
 
+#[cfg(feature = "std")]
 use std::process::ExitCode as StdExitCode;
 
 /// Normative Anix exit codes.
@@ -32,6 +33,7 @@ impl ExitCode {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<ExitCode> for StdExitCode {
     fn from(code: ExitCode) -> Self {
         StdExitCode::from(code.as_u8())

@@ -1,0 +1,24 @@
+[package]
+name = "anix-transport"
+description = "Transport-independent communication ports, wire codecs, and in-memory bus for Anix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["anix-proto/std", "serde/std", "serde_json/std"]
+
+[dependencies]
+anix-proto = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+anix-kernel = { workspace = true }

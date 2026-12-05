@@ -1,9 +1,11 @@
 //! Append-Only Tree WAL JSONL schema for `-c <file>` / `--leaf <id>` / `anix fork` (Section 5.2).
 
+use alloc::{string::String, vec::Vec};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ir::{MediaAttachment, OutputMode, StderrMode, ToolCall};
+use crate::ir::{IrMessage, MediaAttachment, OutputMode, StderrMode, ToolCall};
 use crate::provider::TokenUsage;
 
 /// Contract-level configuration recorded in `session_init`, `branch_base`, `checkpoint`, and
@@ -150,6 +152,102 @@ impl WalEvent {
             | Self::Fold { parent_id, .. }
             | Self::Checkpoint { parent_id, .. } => *parent_id,
         }
+    }
+}
+
+/// Convert an [`IrMessage`] into its corresponding [`WalEvent::Message`].
+pub fn ir_message_to_wal_event(
+    id: Option<u64>,
+    parent_id: Option<u64>,
+    msg: &IrMessage,
+    ts: String,
+    usage: Option<TokenUsage>,
+    message_ids: Vec<String>,
+) -> WalEvent {
+    match msg {
+        IrMessage::System { turn_id, text, .. } => WalEvent::Message {
+            id,
+            parent_id,
+            turn_id: *turn_id,
+            role: WalRole::System,
+            ts,
+            text: Some(text.clone()),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            is_error: false,
+            media: Vec::new(),
+            provider_opaque: None,
+            usage: None,
+            message_ids: Vec::new(),
+        },
+        IrMessage::User {
+            turn_id,
+            text,
+            media,
+            ..
+        } => WalEvent::Message {
+            id,
+            parent_id,
+            turn_id: *turn_id,
+            role: WalRole::User,
+            ts,
+            text: Some(text.clone()),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            is_error: false,
+            media: media.clone(),
+            provider_opaque: None,
+            usage: None,
+            message_ids,
+        },
+        IrMessage::Assistant {
+            turn_id,
+            text,
+            reasoning,
+            tool_calls,
+            provider_opaque,
+            ..
+        } => WalEvent::Message {
+            id,
+            parent_id,
+            turn_id: *turn_id,
+            role: WalRole::Assistant,
+            ts,
+            text: text.clone(),
+            reasoning: reasoning.clone(),
+            tool_calls: tool_calls.clone(),
+            tool_call_id: None,
+            is_error: false,
+            media: Vec::new(),
+            provider_opaque: provider_opaque.clone(),
+            usage,
+            message_ids: Vec::new(),
+        },
+        IrMessage::Tool {
+            turn_id,
+            tool_call_id,
+            is_error,
+            text,
+            media,
+            ..
+        } => WalEvent::Message {
+            id,
+            parent_id,
+            turn_id: *turn_id,
+            role: WalRole::Tool,
+            ts,
+            text: Some(text.clone()),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.clone()),
+            is_error: *is_error,
+            media: media.clone(),
+            provider_opaque: None,
+            usage: None,
+            message_ids: Vec::new(),
+        },
     }
 }
 

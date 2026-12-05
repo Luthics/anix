@@ -1,5 +1,7 @@
 # Rust
 /target/
+/targets/*/target/
+/targets/*/Cargo.lock
 /artifacts/
 **/*.rs.bk
 *.pdb

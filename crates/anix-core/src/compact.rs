@@ -59,36 +59,8 @@ impl CompactError {
     }
 }
 
-/// Compute current effective context watermark `T_cur` per RFC §5.1.
-pub fn estimate_context_tokens(
-    messages: &[IrMessage],
-    assistant_usages: &BTreeMap<u64, TokenUsage>,
-) -> u64 {
-    if let Some((idx, base_usage)) = messages.iter().enumerate().rev().find_map(|(i, m)| {
-        if let IrMessage::Assistant { turn_id, .. } = m {
-            assistant_usages.get(turn_id).map(|u| (i, *u))
-        } else {
-            None
-        }
-    }) {
-        let base = base_usage
-            .input_tokens
-            .saturating_add(base_usage.output_tokens);
-        let tail_bytes: u64 = messages[idx + 1..]
-            .iter()
-            .filter_map(|m| serde_json::to_string(m).ok())
-            .map(|s| s.len() as u64)
-            .sum();
-        base.saturating_add(tail_bytes.div_ceil(3))
-    } else {
-        let total_bytes: u64 = messages
-            .iter()
-            .filter_map(|m| serde_json::to_string(m).ok())
-            .map(|s| s.len() as u64)
-            .sum();
-        total_bytes.div_ceil(3)
-    }
-}
+/// Compute current effective context watermark `T_cur` per RFC §5.1 (delegated to `anix-kernel`).
+pub use anix_kernel::estimate_context_tokens;
 
 /// Result of a completed full compaction checkpoint.
 #[derive(Debug)]

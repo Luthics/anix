@@ -12,8 +12,10 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "anix-core"
 version = "0.0.13"
 dependencies = [
+ "anix-kernel",
  "anix-os",
  "anix-proto",
+ "anix-transport",
  "clap",
  "libc",
  "serde",
@@ -25,6 +27,15 @@ dependencies = [
  "toml",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "anix-kernel"
+version = "0.0.13"
+dependencies = [
+ "anix-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -71,6 +82,16 @@ dependencies = [
  "serde_yaml_ng",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "anix-transport"
+version = "0.0.13"
+dependencies = [
+ "anix-kernel",
+ "anix-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

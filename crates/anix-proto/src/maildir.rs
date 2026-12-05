@@ -3,24 +3,35 @@
 //! Plain text files placed directly into `<MAILDIR>/new/` are accepted with zero framing;
 //! structured messages prepend `Anix-*:` header lines terminated by a blank line (`\n\n`).
 
+use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
+
+use serde::{Deserialize, Serialize};
+
 use crate::ir::MediaAttachment;
 
 /// Optional structured headers at the top of a Maildir message file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaildirHeaders {
     /// Globally unique message ID used for WAL crash deduplication (`Anix-Message-Id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     /// Temporary reply Maildir path for synchronous `anix send --wait` (`Anix-Reply-To`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     /// Correlated lease or message ID; releases matching `hold` leases (`Anix-In-Reply-To`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<String>,
     /// Optional sender label (`Anix-From`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// Kernel control operation such as `"compact"` (`Anix-Control`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<String>,
     /// Process exit code carried on `--wait` replies and `--notify` callbacks (`Anix-Exit-Code`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// Optional local media attachments carried via repeatable `Anix-Media: <mime> <path>` headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
 }
 
@@ -37,9 +48,11 @@ impl MaildirHeaders {
 }
 
 /// Parsed Maildir message (optional `Anix-*:` headers + UTF-8 body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaildirEnvelope {
+    #[serde(default)]
     pub headers: MaildirHeaders,
+    #[serde(default)]
     pub body: String,
 }
 

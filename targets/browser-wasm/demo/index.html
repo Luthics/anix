@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anix in WebAssembly</title>
+<style>
+  body { margin: 2rem auto; max-width: 48rem; padding: 0 1rem; color: #172033; background: #f5f7fa; font: 1rem/1.55 system-ui, sans-serif; }
+  h1 { font-size: 1.8rem; margin-bottom: .5rem; }
+  h2 { font-size: 1.2rem; margin-bottom: .5rem; }
+  button { padding: .5rem .9rem; font: inherit; }
+  iframe, textarea { box-sizing: border-box; width: 100%; border: 1px solid #c4cedd; background: white; }
+  iframe { display: block; height: 10.25rem; margin-bottom: .75rem; }
+  textarea { display: block; margin: .25rem 0 .75rem; padding: .5rem; font: inherit; resize: vertical; }
+  pre { padding: 1rem; background: white; border: 1px solid #c4cedd; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #dom-transcript { max-height: 17rem; overflow: auto; }
+  #dom-transcript strong { display: block; margin: .4rem 0 .15rem; }
+  #dom-transcript pre { margin: 0 0 .75rem; padding: .65rem .85rem; }
+</style>
+<h1>Anix in WebAssembly</h1>
+<button id="run" type="button">Run agent</button>
+<section aria-labelledby="dom-heading">
+  <h2 id="dom-heading">DOM workspace</h2>
+  <iframe id="dom-frame" title="Editable task DOM" sandbox="allow-scripts"></iframe>
+  <div id="dom-transcript" role="log" aria-label="Conversation with Agent"></div>
+  <form id="dom-form">
+    <label for="dom-prompt">Message to Agent</label>
+    <textarea id="dom-prompt" rows="2" placeholder="Ask a follow-up or give the Agent a task" required>Inspect the workspace. Set the status to Complete, increment the completed count by one, and set Note to Reviewed. Read back all three values.</textarea>
+    <button id="run-dom" type="submit" disabled>Send</button>
+  </form>
+</section>
+<p id="status" role="status"></p>
+<pre id="reply" aria-label="Agent reply" hidden></pre>
+<script type="module" src="demo.js"></script>
+</html>

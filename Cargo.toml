@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/anix-os",
     "crates/anix-proto",
+    "crates/anix-kernel",
+    "crates/anix-transport",
     "crates/anix-core",
     "crates/msh",
     "crates/anix-providers",
@@ -20,16 +22,18 @@ authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 [workspace.dependencies]
 anix-os = { path = "crates/anix-os" }
 anix-proto = { path = "crates/anix-proto" }
+anix-kernel = { path = "crates/anix-kernel" }
+anix-transport = { path = "crates/anix-transport" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
 signal-hook = "0.3"
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
 time = { version = "0.3", features = ["formatting", "parsing"] }
 toml = "0.8"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

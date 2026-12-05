@@ -1,5 +1,7 @@
 //! Structured JSONL Trace envelope (`--trace-fd=<N>` / `$XDG_RUNTIME_DIR/anix/journal.sock`, Section 8.4).
 
+use alloc::string::String;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

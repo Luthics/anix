@@ -1,0 +1,28 @@
+[package]
+name = "anix-esp32c3"
+description = "Bare-metal ESP32-C3 (RISC-V) host adapter for anix-kernel and anix-transport"
+version = "0.0.13"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/Luthics/anix"
+publish = false
+
+# Standalone embedded workspace so esp-hal/esp-alloc never pollute the native OS root workspace.
+[workspace]
+
+[dependencies]
+anix-kernel = { path = "../../crates/anix-kernel" }
+anix-proto = { path = "../../crates/anix-proto", default-features = false }
+anix-transport = { path = "../../crates/anix-transport", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+esp-hal = { version = "=1.0.0", features = ["esp32c3"] }
+esp-alloc = "=0.8.0"
+esp-bootloader-esp-idf = { version = "=0.3.0", features = ["esp32c3"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1

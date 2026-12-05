@@ -1,7 +1,7 @@
 //! Provider Adapter wire schemas: `coprocess` request envelope, `oneshot` mode,
 //! and streaming stdout JSONL events (Section 9.2).
 
-use std::collections::BTreeMap;
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -127,6 +127,71 @@ impl ProviderRequestEnvelope {
                 extra: self.header.extra,
             },
             messages: self.messages,
+        }
+    }
+}
+
+/// Zero-copy borrowed header section matching [`RequestHeader`] byte-for-byte on serialization.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RequestHeaderRef<'a> {
+    pub tools: &'a [ToolDef],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: &'a BTreeMap<String, Value>,
+    pub meta: &'a IrMeta,
+    #[serde(flatten)]
+    pub extra: &'a BTreeMap<String, Value>,
+}
+
+impl<'a> From<&'a IrHeader> for RequestHeaderRef<'a> {
+    fn from(h: &'a IrHeader) -> Self {
+        Self {
+            tools: &h.tools,
+            max_output_tokens: h.max_output_tokens,
+            params: &h.params,
+            meta: &h.meta,
+            extra: &h.extra,
+        }
+    }
+}
+
+/// Zero-copy borrowed view of [`ProviderRequestEnvelope`] for memory-constrained and Sans-I/O targets.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ProviderRequestRef<'a> {
+    pub ir_version: u32,
+    #[serde(rename = "type")]
+    pub record_type: RequestTag,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
+    pub header: RequestHeaderRef<'a>,
+    pub messages: &'a [IrMessage],
+}
+
+impl<'a> ProviderRequestRef<'a> {
+    pub fn new(
+        header: &'a IrHeader,
+        messages: &'a [IrMessage],
+        request_id: Option<&'a str>,
+        session_id: Option<&'a str>,
+        model: Option<&'a str>,
+        timeout_sec: Option<u64>,
+    ) -> Self {
+        Self {
+            ir_version: IR_VERSION,
+            record_type: RequestTag::Request,
+            request_id,
+            session_id: session_id.filter(|s| !s.trim().is_empty()),
+            model,
+            timeout_sec,
+            header: RequestHeaderRef::from(header),
+            messages,
         }
     }
 }
@@ -289,5 +354,41 @@ mod tests {
             cost: Some(0.002),
         });
         assert!((acc.cost.unwrap() - 0.003).abs() < 1e-9);
+    }
+
+    #[test]
+    fn provider_request_ref_matches_owned_envelope_wire_json() {
+        let stream = IrStream {
+            header: IrHeader {
+                ir_version: IR_VERSION,
+                record_type: HeaderTag::Header,
+                tools: Vec::new(),
+                max_output_tokens: Some(512),
+                params: BTreeMap::new(),
+                meta: IrMeta {
+                    stderr_mode: crate::ir::StderrMode::Auto,
+                    output_mode: Some(crate::ir::OutputMode::Reply),
+                    cwd: "/".into(),
+                    turn_budget: Some(4),
+                    extra: BTreeMap::new(),
+                },
+                extra: BTreeMap::new(),
+            },
+            messages: alloc::vec![IrMessage::system(0, "sys"), IrMessage::user(1, "hi")],
+        };
+        let owned = ProviderRequestEnvelope::from_stream(&stream, "req-1", "gpt-5", 80)
+            .with_session_id("sid-1");
+        let borrowed = ProviderRequestRef::new(
+            &stream.header,
+            &stream.messages,
+            Some("req-1"),
+            Some("sid-1"),
+            Some("gpt-5"),
+            Some(80),
+        );
+        assert_eq!(
+            serde_json::to_string(&owned).unwrap(),
+            serde_json::to_string(&borrowed).unwrap()
+        );
     }
 }

@@ -1,0 +1,14 @@
+[
+  {
+    "name": "guest_shell",
+    "description": "Run a noninteractive shell command on this Linux guest, with the original guest shell and installed programs. Returns the exit status and captured output.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "cmd": {"type": "string", "description": "Command for the guest shell."}
+      },
+      "required": ["cmd"],
+      "additionalProperties": false
+    }
+  }
+]

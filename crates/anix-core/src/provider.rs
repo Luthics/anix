@@ -2,7 +2,7 @@
 //! reusing HTTP/TLS pools across turns) and legacy `oneshot` mode, with pure event-driven
 //! stdout reading and exponential backoff retries (`1s / 2s / 4s`) (v1.1 §§6.3 & 9.2).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anix_kernel::ProviderTurn;
+pub use anix_kernel::ProviderTurnResult;
 use anix_proto::exit_code::ExitCode;
-use anix_proto::ir::{IrStream, StderrMode, ToolCall};
+use anix_proto::ir::{IrStream, StderrMode};
 use anix_proto::provider::{ProviderEvent, ProviderMode, ProviderRequestEnvelope, TokenUsage};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -72,17 +74,6 @@ impl ProviderError {
             Self::StrictMode(_) | Self::Timeout { .. } | Self::Interrupted(_) => None,
         }
     }
-}
-
-/// Aggregated result of a completed Provider inference turn.
-#[derive(Debug, Clone)]
-pub struct ProviderTurnResult {
-    pub text: String,
-    pub reasoning: String,
-    pub tool_calls: Vec<ToolCall>,
-    pub usage: Option<TokenUsage>,
-    pub provider_opaque: Option<Value>,
-    pub finish_reason: String,
 }
 
 struct CoprocessHandle {
@@ -517,14 +508,7 @@ pub fn invoke_provider(
 
 /// Shared event accumulator used across both `coprocess` and `oneshot` turns.
 struct TurnAccumulator {
-    text: String,
-    reasoning: String,
-    tool_calls: Vec<ToolCall>,
-    seen_tool_call_ids: HashSet<String>,
-    usage: Option<TokenUsage>,
-    provider_opaque: Option<Value>,
-    finish_reason: Option<String>,
-    last_error: Option<(String, String, bool)>,
+    turn: ProviderTurn,
     last_delta_ts: Option<String>,
     in_dim_ansi: bool,
     is_tty_stderr: bool,
@@ -552,14 +536,7 @@ impl TurnAccumulator {
         text_stream_mode: TextStreamMode,
     ) -> Self {
         Self {
-            text: String::new(),
-            reasoning: String::new(),
-            tool_calls: Vec::new(),
-            seen_tool_call_ids: HashSet::new(),
-            usage: None,
-            provider_opaque: None,
-            finish_reason: None,
-            last_error: None,
+            turn: ProviderTurn::default(),
             last_delta_ts: None,
             in_dim_ansi: false,
             is_tty_stderr: anix_os::isatty(anix_os::StdStream::Stderr),
@@ -588,82 +565,31 @@ impl TurnAccumulator {
         let Ok(event) = serde_json::from_str::<ProviderEvent>(trimmed) else {
             return ConsumeOutcome::Ignored;
         };
-        match event {
+        match &event {
             ProviderEvent::ReasoningDelta { text: delta } => {
-                self.reasoning.push_str(&delta);
                 self.last_delta_ts = Some(anix_os::timestamp_rfc3339_utc());
                 if self.text_stream_mode != TextStreamMode::Silent {
-                    tracer.emit_delta("reasoning_delta", &delta);
-                    self.write_stderr_delta(&delta, stderr_tracker);
+                    tracer.emit_delta("reasoning_delta", delta);
+                    self.write_stderr_delta(delta, stderr_tracker);
                 }
-                ConsumeOutcome::Activity
             }
             ProviderEvent::TextDelta { text: delta } => {
-                self.text.push_str(&delta);
                 self.last_delta_ts = Some(anix_os::timestamp_rfc3339_utc());
                 if self.text_stream_mode != TextStreamMode::Silent {
-                    tracer.emit_delta("text_delta", &delta);
+                    tracer.emit_delta("text_delta", delta);
                 }
                 match self.text_stream_mode {
-                    TextStreamMode::StderrIfAuto => {
-                        self.write_stderr_delta(&delta, stderr_tracker);
-                    }
-                    TextStreamMode::StdoutDirect => {
-                        self.write_stdout_delta(&delta, stderr_tracker);
-                    }
+                    TextStreamMode::StderrIfAuto => self.write_stderr_delta(delta, stderr_tracker),
+                    TextStreamMode::StdoutDirect => self.write_stdout_delta(delta, stderr_tracker),
                     TextStreamMode::BufferForReply | TextStreamMode::Silent => {}
                 }
-                ConsumeOutcome::Activity
             }
-            ProviderEvent::ToolCall {
-                id,
-                name,
-                arguments,
-            } => {
-                if !id.is_empty() && self.seen_tool_call_ids.insert(id.clone()) {
-                    self.tool_calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    });
-                }
-                ConsumeOutcome::Activity
-            }
-            ProviderEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cached_tokens,
-                cache_write_tokens,
-                reasoning_tokens,
-                cost,
-            } => {
-                self.usage = Some(TokenUsage {
-                    input_tokens,
-                    output_tokens,
-                    cached_tokens,
-                    cache_write_tokens,
-                    reasoning_tokens,
-                    cost,
-                });
-                ConsumeOutcome::Activity
-            }
-            ProviderEvent::Opaque { data } => {
-                self.provider_opaque = Some(data);
-                ConsumeOutcome::Activity
-            }
-            ProviderEvent::Heartbeat => ConsumeOutcome::Activity,
-            ProviderEvent::Error {
-                code,
-                message,
-                retryable,
-            } => {
-                self.last_error = Some((code, message, retryable));
-                ConsumeOutcome::Terminal
-            }
-            ProviderEvent::Done { finish_reason } => {
-                self.finish_reason = Some(finish_reason);
-                ConsumeOutcome::Terminal
-            }
+            _ => {}
+        }
+        if self.turn.ingest(event) {
+            ConsumeOutcome::Terminal
+        } else {
+            ConsumeOutcome::Activity
         }
     }
 
@@ -713,8 +639,8 @@ impl TurnAccumulator {
         started: Instant,
         provider_stderr: String,
     ) -> Result<ProviderTurnResult, Box<SingleAttemptFailure>> {
-        let finish_reason = self.finish_reason.unwrap_or_else(|| "stop".into());
-        if self.text.is_empty() && self.tool_calls.is_empty() {
+        if !self.turn.has_output() {
+            let finish_reason = self.turn.finish_reason.unwrap_or_else(|| "stop".into());
             let is_length = matches!(finish_reason.as_str(), "length" | "max_tokens");
             let (code, message, retryable) = if is_length {
                 (
@@ -739,22 +665,15 @@ impl TurnAccumulator {
                 output_truncated_empty: is_length,
                 interrupted: None,
                 provider_stderr,
-                partial_text: self.text,
-                partial_reasoning: self.reasoning,
+                partial_text: self.turn.text,
+                partial_reasoning: self.turn.reasoning,
                 last_delta_ts: self.last_delta_ts,
-                usage: self.usage,
+                usage: self.turn.usage,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             }));
         }
 
-        Ok(ProviderTurnResult {
-            text: self.text,
-            reasoning: self.reasoning,
-            tool_calls: self.tool_calls,
-            usage: self.usage,
-            provider_opaque: self.provider_opaque,
-            finish_reason,
-        })
+        Ok(self.turn.into_result())
     }
 }
 
@@ -951,10 +870,10 @@ fn run_coprocess_attempt(
             output_truncated_empty: false,
             interrupted,
             provider_stderr: String::new(),
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -973,10 +892,10 @@ fn run_coprocess_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -992,7 +911,7 @@ fn run_coprocess_attempt(
             .flatten()
             .and_then(|s| s.code());
         handle.terminate_now();
-        if let Some((code, message, retryable)) = acc.last_error {
+        if let Some((code, message, retryable)) = acc.turn.last_error {
             let is_timeout =
                 code == "timeout" || child_exit == Some(ExitCode::TimeoutOrBudget.as_i32());
             return Err(Box::new(SingleAttemptFailure {
@@ -1003,14 +922,14 @@ fn run_coprocess_attempt(
                 output_truncated_empty: false,
                 interrupted: None,
                 provider_stderr,
-                partial_text: acc.text,
-                partial_reasoning: acc.reasoning,
+                partial_text: acc.turn.text,
+                partial_reasoning: acc.turn.reasoning,
                 last_delta_ts: acc.last_delta_ts,
-                usage: acc.usage,
+                usage: acc.turn.usage,
                 elapsed_ms,
             }));
         }
-        if acc.finish_reason.is_some() {
+        if acc.turn.finish_reason.is_some() {
             return acc.finalize_ok(started, provider_stderr);
         }
         let (code, message) = if let Some(err) = read_io_err {
@@ -1036,10 +955,10 @@ fn run_coprocess_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -1047,7 +966,7 @@ fn run_coprocess_attempt(
     // Coprocess is healthy and idle awaiting the next request — return it to the pool!
     pool.coprocesses.insert(pool_key, handle);
 
-    if let Some((code, message, retryable)) = acc.last_error {
+    if let Some((code, message, retryable)) = acc.turn.last_error {
         let is_timeout = code == "timeout";
         return Err(Box::new(SingleAttemptFailure {
             code,
@@ -1057,10 +976,10 @@ fn run_coprocess_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -1199,7 +1118,7 @@ fn run_oneshot_attempt(
                 }
             }
             Err(err) => {
-                acc.last_error = Some(("stdout_read_error".into(), err.to_string(), true));
+                acc.turn.last_error = Some(("stdout_read_error".into(), err.to_string(), true));
                 break;
             }
         }
@@ -1241,10 +1160,10 @@ fn run_oneshot_attempt(
             output_truncated_empty: false,
             interrupted,
             provider_stderr: String::new(),
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -1261,10 +1180,10 @@ fn run_oneshot_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr: String::new(),
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
@@ -1272,7 +1191,7 @@ fn run_oneshot_attempt(
     let provider_stderr = stderr_handle.join().unwrap_or_default();
     let child_exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
     if child_exit_code == ExitCode::TimeoutOrBudget.as_i32() {
-        let (code, message, retryable) = acc.last_error.unwrap_or_else(|| {
+        let (code, message, retryable) = acc.turn.last_error.unwrap_or_else(|| {
             (
                 "timeout".into(),
                 format!("provider timed out after {}s", provider_cfg.timeout_sec),
@@ -1287,16 +1206,16 @@ fn run_oneshot_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }
 
-    if child_exit_code != 0 || acc.finish_reason.is_none() {
-        let (code, message, retryable) = acc.last_error.unwrap_or_else(|| {
+    if child_exit_code != 0 || acc.turn.finish_reason.is_none() {
+        let (code, message, retryable) = acc.turn.last_error.unwrap_or_else(|| {
             if child_exit_code != 0 {
                 (
                     "provider_exit_nonzero".into(),
@@ -1319,10 +1238,10 @@ fn run_oneshot_attempt(
             output_truncated_empty: false,
             interrupted: None,
             provider_stderr,
-            partial_text: acc.text,
-            partial_reasoning: acc.reasoning,
+            partial_text: acc.turn.text,
+            partial_reasoning: acc.turn.reasoning,
             last_delta_ts: acc.last_delta_ts,
-            usage: acc.usage,
+            usage: acc.turn.usage,
             elapsed_ms,
         }));
     }

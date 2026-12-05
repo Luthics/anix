@@ -1,5 +1,7 @@
 //! Unified side-channel control frames written to `$ANIX_CTL` by shell tools (Section 6.2).
 
+use alloc::{string::String, vec::Vec};
+
 use serde::{Deserialize, Serialize};
 
 /// Hard limit per JSONL control frame on `$ANIX_CTL` (64 KiB, Section 6.2).
