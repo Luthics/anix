@@ -4,17 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-Anix is an AI agent kernel built around files, pipes, and OS processes. It models an agent with three file-based primitives: an executable `*.agent` script, a forkable Tree WAL, and a Maildir queue.
+Anix is a lightweight runtime that turns AI agents into ordinary command-line programs. Write a prompt in a `*.agent` file, mark it executable, and run it like any other script in your terminal or shell pipeline.
 
-For an interactive coding terminal, use [anix-tui](https://github.com/Luthics/anix-tui). To embed the engine in C, Python, Go, or browsers, see [`bindings/`](bindings/README.md). The full wire specification lives in [`docs/RFC.md`](docs/RFC.md).
-
-## Overview
-
-Anix ships as static Rust binaries with no Node.js or Python runtime dependency. Each `*.agent` file runs directly via a shebang, reads from `stdin`, writes final output to `stdout`, and logs diagnostics to `stderr`. You can chain agents in shell pipelines, wake resident workers by dropping files into a Maildir (`anix send`), and branch sessions across concurrent processes with `anix fork`.
-
-The kernel keeps execution mechanism separate from policy. Shells (`msh`, `/bin/sh`), approval wrappers (`anix-approve`), LLM providers (`anix-provider`), context hooks (`pre-context.d/`), and terminal UIs (`anix-tui`) all run as separate processes across documented wire protocols, so any layer can be replaced independently.
-
-Because the core state machine (`anix-kernel`) has no OS, network, or async runtime dependencies, the same engine builds for Linux, macOS, Windows, Docker, browser WebAssembly, C ABI hosts, ESP32-C3 microcontrollers, and legacy systems back to Windows 95 and Linux 0.01.
+The runtime stays small by keeping the shell, approval prompts, model providers, and user interface in separate processes. You can swap any of those parts on your own, use the official terminal interface [anix-tui](https://github.com/Luthics/anix-tui), or embed the core engine in another language via [`bindings/`](bindings/README.md).
 
 ## Getting started
 
