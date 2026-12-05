@@ -303,7 +303,8 @@ fn discover_for_provider(
     }
 
     let mut cmd = Command::new(&resolved_bin);
-    cmd.arg("--list-models")
+    cmd.args(&prov.args)
+        .arg("--list-models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -313,9 +314,6 @@ fn discover_for_provider(
     }
     if !api_key.trim().is_empty() {
         cmd.env("ANIX_PROVIDER_API_KEY", &api_key);
-    }
-    if let Some(dialect) = prov.bin.strip_prefix("anix-provider-") {
-        cmd.env("ANIX_PROVIDER_DIALECT", dialect);
     }
 
     let out = match cmd.output() {

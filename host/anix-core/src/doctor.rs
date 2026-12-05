@@ -36,7 +36,7 @@ pub fn run(cli_config: Option<&Path>) -> ExitCode {
     let (default_provider, default_shell) = check_config(&config_file, must_exist);
     let default_provider_bin = default_provider
         .as_ref()
-        .map_or("anix-provider-openai-responses", |p| p.bin.as_str());
+        .map_or("anix-provider", |p| p.bin.as_str());
 
     // Step 1: Verify configured shell, default provider, and StrictModes.
     if !check_binaries(

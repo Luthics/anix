@@ -23,7 +23,8 @@ set -eu
 test "$(id -u)" -ne 0
 test -x /usr/share/anix/examples/bash.agent
 test -r /usr/share/anix/examples/config.toml
-test -x "$HOME/.local/libexec/anix/anix-provider-openai-compat"
+test -x "$HOME/.local/libexec/anix/anix-provider"
+"$HOME/.local/libexec/anix/anix-provider" --version >/dev/null
 test -x "$ANIX_HOOKS_DIR/pre-context.d/20-skills"
 test -w "$HOME/.local/share"
 test -w "$HOME/.local/state"

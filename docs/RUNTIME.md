@@ -23,7 +23,7 @@
 | **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |
 | **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |
 | **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |
-| **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过同目录 BusyBox 软链 `anix-provider-{openai-responses,openai-compat,anthropic}` 自动分流方言。 |
+| **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过 `[providers.<name>].args`（如 `args = ["openai-responses"]` / `["openai-compat"]` / `["anthropic"]`）指定方言，无需多份副本或软链。 |
 | **`aview`、`aclr`、`aplan`、`asub`、`aedit`** | `~/.local/libexec/anix/tools/` | 模型侧显式工具（其中 `aedit` 为纯独立跨平台原子编辑工具，其余通过 `$ANIX_CTL`/Maildir 协同）；由 `anix` 运行时前置注入子进程 `$PATH`。 |
 | **`20-skills`、`30-tips`** | `~/.config/anix/hooks/pre-context.d/` | 独立 `pre-context.d/` 可执行钩子脚本（与内置 `builtin-tips/` 一并安装），遵循 POSIX `StrictModes`。 |
 

@@ -205,12 +205,6 @@ try {
         $src = Join-Path $Stage "libexec\anix\$b"
         if (Test-Path $src) { Install-Binary $src (Join-Path $LibexecDir $b) }
     }
-    $provExe = Join-Path $LibexecDir "anix-provider.exe"
-    if (Test-Path $provExe) {
-        foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
-            Link-OrCopy $provExe (Join-Path $LibexecDir $alias)
-        }
-    }
     $stageTools = Join-Path $Stage "libexec\anix\tools"
     if (Test-Path $stageTools) {
         Get-ChildItem -Path $stageTools -File | ForEach-Object {
@@ -242,7 +236,8 @@ output = "reply"
 stderr = "auto"
 
 [providers.openai-responses]
-bin = "anix-provider-openai-responses"
+bin = "anix-provider"
+args = ["openai-responses"]
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 # api_key = "sk-..."   # Optional static key (api_key_env takes precedence when set)

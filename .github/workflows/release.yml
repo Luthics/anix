@@ -153,9 +153,6 @@ jobs:
           install -m 0755 "${BIN_DIR}/anix-approve" "${STAGE}/libexec/anix/anix-approve"
           install -m 0755 "${BIN_DIR}/anix-hook" "${STAGE}/libexec/anix/anix-hook"
           install -m 0755 "${BIN_DIR}/anix-provider" "${STAGE}/libexec/anix/anix-provider"
-          ln -sf anix-provider "${STAGE}/libexec/anix/anix-provider-openai-responses"
-          ln -sf anix-provider "${STAGE}/libexec/anix/anix-provider-openai-compat"
-          ln -sf anix-provider "${STAGE}/libexec/anix/anix-provider-anthropic"
           install -m 0755 "${BIN_DIR}/aview" "${STAGE}/libexec/anix/tools/aview"
           install -m 0755 "${BIN_DIR}/aclr" "${STAGE}/libexec/anix/tools/aclr"
           install -m 0755 "${BIN_DIR}/aplan" "${STAGE}/libexec/anix/tools/aplan"
@@ -182,9 +179,6 @@ jobs:
           Copy-Item "$binDir/anix.exe" "$stage/bin/anix.exe"
           foreach ($b in @("msh.exe", "anix-approve.exe", "anix-hook.exe", "anix-provider.exe")) {
             Copy-Item "$binDir/$b" "$stage/libexec/anix/$b"
-          }
-          foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
-            Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/$alias"
           }
           foreach ($tool in @("aview.exe", "aclr.exe", "aplan.exe", "asub.exe", "aedit.exe")) {
             Copy-Item "$binDir/$tool" "$stage/libexec/anix/tools/$tool"
@@ -637,9 +631,6 @@ jobs:
           Copy-Item "$binDir/anix.exe" "$stage/bin/anix.exe"
           Copy-Item "$binDir/msh.exe" "$stage/libexec/anix/msh.exe"
           Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/anix-provider.exe"
-          foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
-            Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/$alias"
-          }
           Copy-Item "packaging/legacy-windows/README.md", "LICENSE" "$stage/"
 
           & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName

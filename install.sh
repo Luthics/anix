@@ -242,17 +242,6 @@ if [ -f "${STAGE}/libexec/anix/anix-hook" ]; then
 fi
 if [ -f "${STAGE}/libexec/anix/anix-provider" ]; then
   install -m 0755 "${STAGE}/libexec/anix/anix-provider" "${PREFIX}/libexec/anix/anix-provider"
-  for alias_name in anix-provider-openai-responses anix-provider-openai-compat anix-provider-anthropic; do
-    if [ -e "${STAGE}/libexec/anix/${alias_name}" ] || [ -L "${STAGE}/libexec/anix/${alias_name}" ]; then
-      ln -sf anix-provider "${PREFIX}/libexec/anix/${alias_name}"
-    fi
-  done
-else
-  for prov_bin in "${STAGE}"/libexec/anix/anix-provider-*; do
-    if [ -f "$prov_bin" ]; then
-      install -m 0755 "$prov_bin" "${PREFIX}/libexec/anix/$(basename "$prov_bin")"
-    fi
-  done
 fi
 if [ -d "${STAGE}/libexec/anix/tools" ]; then
   for tool_bin in "${STAGE}"/libexec/anix/tools/*; do
@@ -285,7 +274,8 @@ output = "reply"
 stderr = "auto"
 
 [providers.openai-responses]
-bin = "anix-provider-openai-responses"
+bin = "anix-provider"
+args = ["openai-responses"]
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 # api_key = "sk-..."   # Optional static key (api_key_env takes precedence when set)
@@ -329,7 +319,7 @@ fi
 say ""
 say "Installed Anix successfully:"
 say "  $("${PREFIX}/bin/anix" --version)"
-say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider{,-openai-responses,-openai-compat,-anthropic},tools/{aview,aclr,aplan,asub,aedit}}"
+say "  Binaries: ${PREFIX}/bin/anix, ${PREFIX}/libexec/anix/{msh,anix-approve,anix-hook,anix-provider,tools/{aview,aclr,aplan,asub,aedit}}"
 say "  Hooks:    ${CONFIG_DIR}/hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}"
 say "  Config:   ${CONFIG_DIR}/config.toml"
 say "  Agents:   ${AGENTS_DIR}/bash.agent"

@@ -7,7 +7,6 @@ set -euo pipefail
 #   ~/.local/libexec/anix/anix-approve
 #   ~/.local/libexec/anix/anix-hook
 #   ~/.local/libexec/anix/anix-provider
-#   ~/.local/libexec/anix/anix-provider-{openai-responses,openai-compat,anthropic} -> anix-provider
 #   ~/.local/libexec/anix/tools/{aview,aclr,aplan,asub,aedit}
 #   ~/.config/anix/hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips} -> ~/.local/libexec/anix/anix-hook
 
@@ -33,9 +32,6 @@ install -m 0755 "${BIN_DIR}/msh" "${PREFIX}/libexec/anix/msh"
 install -m 0755 "${BIN_DIR}/anix-approve" "${PREFIX}/libexec/anix/anix-approve"
 install -m 0755 "${BIN_DIR}/anix-hook" "${PREFIX}/libexec/anix/anix-hook"
 install -m 0755 "${BIN_DIR}/anix-provider" "${PREFIX}/libexec/anix/anix-provider"
-ln -sf anix-provider "${PREFIX}/libexec/anix/anix-provider-openai-responses"
-ln -sf anix-provider "${PREFIX}/libexec/anix/anix-provider-openai-compat"
-ln -sf anix-provider "${PREFIX}/libexec/anix/anix-provider-anthropic"
 install -m 0755 "${BIN_DIR}/aview" "${PREFIX}/libexec/anix/tools/aview"
 install -m 0755 "${BIN_DIR}/aclr" "${PREFIX}/libexec/anix/tools/aclr"
 install -m 0755 "${BIN_DIR}/aplan" "${PREFIX}/libexec/anix/tools/aplan"
@@ -56,9 +52,6 @@ ls -lh "${PREFIX}/bin/anix" \
        "${PREFIX}/libexec/anix/anix-approve" \
        "${PREFIX}/libexec/anix/anix-hook" \
        "${PREFIX}/libexec/anix/anix-provider" \
-       "${PREFIX}/libexec/anix/anix-provider-openai-responses" \
-       "${PREFIX}/libexec/anix/anix-provider-openai-compat" \
-       "${PREFIX}/libexec/anix/anix-provider-anthropic" \
        "${PREFIX}/libexec/anix/tools/aview" \
        "${PREFIX}/libexec/anix/tools/aclr" \
        "${PREFIX}/libexec/anix/tools/aplan" \

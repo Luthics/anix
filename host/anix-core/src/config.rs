@@ -165,12 +165,6 @@ impl AgentPaths {
             return found;
         }
 
-        // Windows fallback for BusyBox multi-call provider binary (`anix-provider-<dialect>` -> `anix-provider.exe`).
-        #[cfg(windows)]
-        if spec.starts_with("anix-provider-") {
-            return self.resolve_component_bin("anix-provider");
-        }
-
         libexec_candidate
     }
 
@@ -228,6 +222,7 @@ pub struct RawDefaults {
 #[serde(deny_unknown_fields)]
 pub struct RawProviderConfig {
     pub bin: Option<String>,
+    pub args: Option<Vec<String>>,
     pub mode: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -294,6 +289,7 @@ pub enum ApiKeySource {
 pub struct ProviderConfig {
     pub name: String,
     pub bin: String,
+    pub args: Vec<String>,
     pub mode: ProviderMode,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -309,6 +305,7 @@ impl std::fmt::Debug for ProviderConfig {
         f.debug_struct("ProviderConfig")
             .field("name", &self.name)
             .field("bin", &self.bin)
+            .field("args", &self.args)
             .field("mode", &self.mode)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
@@ -724,7 +721,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
         DEFAULT_PROVIDER.into(),
         ProviderConfig {
             name: DEFAULT_PROVIDER.into(),
-            bin: "anix-provider-openai-responses".into(),
+            bin: "anix-provider".into(),
+            args: vec![DEFAULT_PROVIDER.into()],
             mode: ProviderMode::Coprocess,
             base_url: "https://api.openai.com/v1".into(),
             api_key: None,
@@ -746,7 +744,8 @@ pub(crate) fn merge_providers(
             .entry(name.clone())
             .or_insert_with(|| ProviderConfig {
                 name: name.clone(),
-                bin: format!("anix-provider-{name}"),
+                bin: "anix-provider".into(),
+                args: vec![name.clone()],
                 mode: ProviderMode::Coprocess,
                 base_url: String::new(),
                 api_key: None,
@@ -756,7 +755,13 @@ pub(crate) fn merge_providers(
                 static_models: Vec::new(),
             });
         if let Some(ref bin) = raw.bin {
+            if entry.bin != *bin && raw.args.is_none() {
+                entry.args.clear();
+            }
             entry.bin = bin.clone();
+        }
+        if let Some(ref args) = raw.args {
+            entry.args = args.clone();
         }
         if let Some(ref mode_raw) = raw.mode {
             entry.mode = ProviderMode::parse_str(mode_raw).map_err(|reason| {
@@ -1110,13 +1115,15 @@ provider = "deepseek"
 model = "deepseek-v4.1"
 
 [providers.deepseek]
-bin = "anix-provider-openai-compat"
+bin = "anix-provider"
+args = ["openai-compat"]
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 models = ["deepseek-v4.1", "deepseek-r1"]
 
 [providers.claude]
-bin = "anix-provider-anthropic"
+bin = "anix-provider"
+args = ["anthropic"]
 models = ["claude-sonnet-4-6", "claude-opus-4-6"]
 "#,
         )
@@ -1132,11 +1139,33 @@ models = ["claude-sonnet-4-6", "claude-opus-4-6"]
 
         let mut providers = default_providers();
         merge_providers(&mut providers, &raw.providers).unwrap();
+        assert_eq!(providers["deepseek"].bin, "anix-provider");
+        assert_eq!(providers["deepseek"].args, vec!["openai-compat"]);
+        assert_eq!(providers["claude"].args, vec!["anthropic"]);
+        assert_eq!(providers["openai-responses"].bin, "anix-provider");
+        assert_eq!(providers["openai-responses"].args, vec!["openai-responses"]);
+
+        // Overriding `bin` without `args` clears inherited default args for custom provider binaries.
+        let custom_raw: RawConfigFile = toml::from_str(
+            r#"
+[providers.openai-responses]
+bin = "/custom/mock-provider"
+"#,
+        )
+        .unwrap();
+        let mut custom_providers = default_providers();
+        merge_providers(&mut custom_providers, &custom_raw.providers).unwrap();
+        assert_eq!(
+            custom_providers["openai-responses"].bin,
+            "/custom/mock-provider"
+        );
+        assert!(custom_providers["openai-responses"].args.is_empty());
         providers.insert(
             "openrouter".into(),
             ProviderConfig {
                 name: "openrouter".into(),
-                bin: "anix-provider-openai-compat".into(),
+                bin: "anix-provider".into(),
+                args: vec!["openai-compat".into()],
                 mode: ProviderMode::Coprocess,
                 base_url: "https://openrouter.ai/api/v1".into(),
                 api_key: None,

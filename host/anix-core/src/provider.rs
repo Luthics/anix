@@ -93,7 +93,8 @@ impl CoprocessHandle {
         cwd: &Path,
     ) -> io::Result<Self> {
         let mut cmd = Command::new(bin_path);
-        cmd.current_dir(cwd)
+        cmd.args(&provider_cfg.args)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -106,9 +107,6 @@ impl CoprocessHandle {
             .env("ANIX_MODEL", model)
             .env("ANIX_PROVIDER_MODE", ProviderMode::Coprocess.as_str())
             .env("ANIX_SESSION_ID", session_id);
-        if let Some(dialect) = provider_cfg.bin.strip_prefix("anix-provider-") {
-            cmd.env("ANIX_PROVIDER_DIALECT", dialect);
-        }
 
         let mut child = platform::spawn_isolated_child(&mut cmd, None)?;
         let stdin = child.take_stdin();
@@ -191,7 +189,7 @@ impl CoprocessHandle {
 /// Session-scoped pool of persistent Provider coprocesses (v1.1 §9.2).
 #[derive(Default)]
 pub struct ProviderPool {
-    coprocesses: BTreeMap<(String, PathBuf, String), CoprocessHandle>,
+    coprocesses: BTreeMap<(String, PathBuf, Vec<String>, String), CoprocessHandle>,
     next_req_id: u64,
 }
 
@@ -705,6 +703,7 @@ fn run_coprocess_attempt(
     let pool_key = (
         provider_cfg.name.clone(),
         bin_path.to_path_buf(),
+        provider_cfg.args.clone(),
         provider_cfg.base_url.clone(),
     );
 
@@ -1013,7 +1012,8 @@ fn run_oneshot_attempt(
     let started = Instant::now();
 
     let mut cmd = Command::new(bin_path);
-    cmd.current_dir(cwd)
+    cmd.args(&provider_cfg.args)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1026,9 +1026,6 @@ fn run_oneshot_attempt(
         .env("ANIX_MODEL", model)
         .env("ANIX_PROVIDER_MODE", ProviderMode::Oneshot.as_str())
         .env("ANIX_SESSION_ID", session_id);
-    if let Some(dialect) = provider_cfg.bin.strip_prefix("anix-provider-") {
-        cmd.env("ANIX_PROVIDER_DIALECT", dialect);
-    }
 
     let mut child = match platform::spawn_isolated_child(&mut cmd, None) {
         Ok(c) => c,

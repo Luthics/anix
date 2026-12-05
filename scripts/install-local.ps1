@@ -51,10 +51,6 @@ Copy-Item (Join-Path $BinSrc "anix.exe") (Join-Path $BinDir "anix.exe") -Force
 foreach ($b in @("msh.exe", "anix-approve.exe", "anix-hook.exe", "anix-provider.exe")) {
     Copy-Item (Join-Path $BinSrc $b) (Join-Path $LibexecDir $b) -Force
 }
-$provExe = Join-Path $LibexecDir "anix-provider.exe"
-foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
-    Link-OrCopy $provExe (Join-Path $LibexecDir $alias)
-}
 foreach ($tool in @("aview.exe", "aclr.exe", "aplan.exe", "asub.exe", "aedit.exe")) {
     Copy-Item (Join-Path $BinSrc $tool) (Join-Path $ToolsDir $tool) -Force
 }

@@ -349,7 +349,8 @@ output = "reply"
 stderr = "auto"
 
 [providers.openai-responses]
-bin = "anix-provider-openai-responses"
+bin = "anix-provider"
+args = ["openai-responses"] # 可选，透传给 Provider 可执行文件的固定参数列表
 mode = "coprocess" # coprocess | oneshot
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"

@@ -2,6 +2,7 @@
 provider = "openai-responses"
 
 [providers.openai-responses]
-bin = "anix-provider-openai-responses"
+bin = "anix-provider"
+args = ["openai-responses"]
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
