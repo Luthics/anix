@@ -398,6 +398,18 @@ fn classifies_http_errors_and_parses_models_discovery() {
         ProviderEvent::Error { code, retryable: false, .. } if code == ERROR_CODE_UNSUPPORTED_MEDIA
     ));
     assert!(matches!(
+        classify_http_error(401, "invalid key", false),
+        ProviderEvent::Error { code, retryable: false, .. } if code == "auth_error"
+    ));
+    assert!(matches!(
+        classify_http_error(402, "insufficient credits", false),
+        ProviderEvent::Error { code, retryable: false, .. } if code == "payment_required"
+    ));
+    assert!(matches!(
+        classify_http_error(404, "model not found", false),
+        ProviderEvent::Error { code, retryable: false, .. } if code == "not_found"
+    ));
+    assert!(matches!(
         classify_http_error(400, "model does not support image inputs", false),
         ProviderEvent::Error { code, retryable: false, .. } if code == "client_error"
     ));

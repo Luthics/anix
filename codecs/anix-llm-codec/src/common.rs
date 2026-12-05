@@ -217,6 +217,12 @@ pub fn classify_http_error(status: u16, err_body: &str, request_has_media: bool)
         ("rate_limit", true)
     } else if status == 408 || status == 529 || status >= 500 {
         ("server_error", true)
+    } else if status == 401 || status == 403 {
+        ("auth_error", false)
+    } else if status == 402 {
+        ("payment_required", false)
+    } else if status == 404 {
+        ("not_found", false)
     } else if is_unsupported_media_error(status, err_body, request_has_media) {
         (ERROR_CODE_UNSUPPORTED_MEDIA, false)
     } else {

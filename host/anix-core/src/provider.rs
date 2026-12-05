@@ -110,7 +110,15 @@ impl ProviderError {
                 *retryable
                     || matches!(
                         code.as_str(),
-                        "http_401"
+                        "auth_error"
+                            | "authentication_error"
+                            | "permission_error"
+                            | "payment_required"
+                            | "billing_error"
+                            | "not_found"
+                            | "rate_limit"
+                            | "server_error"
+                            | "http_401"
                             | "http_402"
                             | "http_403"
                             | "http_404"
