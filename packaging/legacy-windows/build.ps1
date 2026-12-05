@@ -8,6 +8,7 @@ param(
     [string]$Win9xCompiler = 'i686-w64-mingw32-clang.exe',
     [string]$Win9xCompatibilityObject,
     [string]$TargetDir,
+    [switch]$Release,
     [ValidateRange(1, 16)]
     [int]$Jobs = 2
 )
@@ -61,6 +62,11 @@ $buildEnvironment = @{
     CARGO_PROFILE_DEV_INCREMENTAL = 'false'
 }
 $cargoArgs = @('build', '--locked', '--jobs', [string]$Jobs, '-p', 'anix-core', '-p', 'msh', '-p', 'anix-providers')
+$profileDir = 'debug'
+if ($Release) {
+    $cargoArgs += '--release'
+    $profileDir = 'release'
+}
 
 if ($Target -eq 'Win7') {
     # The Tier 3 target builds its standard library from the stable rust-src component.
@@ -126,7 +132,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Cargo exited with status $LASTEXITCODE."
     }
-    Join-Path $buildEnvironment['CARGO_TARGET_DIR'] "$rustTarget/debug"
+    Join-Path $buildEnvironment['CARGO_TARGET_DIR'] "$rustTarget/$profileDir"
 } finally {
     foreach ($entry in $previousEnvironment.GetEnumerator()) {
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')

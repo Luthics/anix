@@ -11,10 +11,14 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST9X_RELEASE: rust9x-1.100.1-v1
+  XWIN_VERSION: 0.10.0
+  LLVM_MINGW_RELEASE: '20261202'
+  ESPFLASH_VERSION: v4.7.0
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
+  build-host:
+    name: Host CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -58,7 +62,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-host-${{ matrix.target }}
 
       - name: Build release binaries
         env:
@@ -159,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-host-${{ matrix.target }}
           path: artifacts/*.tar.gz
 
       - name: Log in to GHCR
@@ -193,9 +197,401 @@ jobs:
           path: image-digests/${{ matrix.target }}
           if-no-files-found: error
 
+  build-bindings-c:
+    name: C ABI Binding (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            windows: false
+            smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            windows: false
+            smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            windows: false
+            smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            windows: false
+            smoke: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            windows: true
+            smoke: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/c
+          key: release-capi-${{ matrix.target }}
+
+      - name: Build libanix (cdylib + staticlib)
+        run: cargo build --release --manifest-path bindings/c/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Smoke test Python ctypes FFI (Unix)
+        if: matrix.smoke && !matrix.windows
+        shell: bash
+        run: |
+          mkdir -p bindings/c/target/release
+          cp bindings/c/target/${{ matrix.target }}/release/libanix.* bindings/c/target/release/
+          python3 bindings/c/examples/python_demo.py
+
+      - name: Smoke test Python ctypes FFI (Windows)
+        if: matrix.smoke && matrix.windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "bindings/c/target/release" | Out-Null
+          Copy-Item "bindings/c/target/${{ matrix.target }}/release/anix.dll" "bindings/c/target/release/anix.dll"
+          python bindings/c/examples/python_demo.py
+          if ($LASTEXITCODE -ne 0) { throw "python_demo.py failed with exit code $LASTEXITCODE" }
+
+      - name: Package libanix archive (Unix)
+        if: "!matrix.windows"
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          STAGE="dist/libanix-${TAG}-${{ matrix.target }}"
+          OUT_DIR="bindings/c/target/${{ matrix.target }}/release"
+
+          install -d -m 0755 "${STAGE}/lib" "${STAGE}/include" "${STAGE}/examples"
+          cp -f "${OUT_DIR}"/libanix.* "${STAGE}/lib/"
+          install -m 0644 bindings/c/include/anix.h "${STAGE}/include/anix.h"
+          install -m 0644 bindings/c/examples/python_demo.py "${STAGE}/examples/python_demo.py"
+          install -m 0644 bindings/c/README.md LICENSE "${STAGE}/"
+
+          mkdir -p artifacts
+          tar -C dist -czf "artifacts/libanix-${TAG}-${{ matrix.target }}.tar.gz" "libanix-${TAG}-${{ matrix.target }}"
+
+      - name: Package libanix archive (Windows)
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $dirName = "libanix-$tag-${{ matrix.target }}"
+          $stage = Join-Path "dist" $dirName
+          $outDir = "bindings/c/target/${{ matrix.target }}/release"
+
+          New-Item -ItemType Directory -Force -Path "$stage/lib", "$stage/include", "$stage/examples", "artifacts" | Out-Null
+          foreach ($f in @("anix.dll", "anix.dll.lib", "anix.lib")) {
+            if (Test-Path "$outDir/$f") {
+              Copy-Item "$outDir/$f" "$stage/lib/$f"
+            }
+          }
+          Copy-Item "bindings/c/include/anix.h" "$stage/include/anix.h"
+          Copy-Item "bindings/c/examples/python_demo.py" "$stage/examples/python_demo.py"
+          Copy-Item "bindings/c/README.md", "LICENSE" "$stage/"
+
+          & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-capi-${{ matrix.target }}
+          path: artifacts/*.tar.gz
+
+  build-bindings-wasm:
+    name: WebAssembly Binding (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/wasm
+          key: release-wasm
+
+      - name: Build anix-browser WASM module
+        run: cargo build --release --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown
+
+      - name: Generate web, bundler, and nodejs packages with matching wasm-bindgen-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+
+          WB_VER=$(cargo metadata --manifest-path bindings/wasm/Cargo.toml --format-version 1 \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | head -n 1)
+          echo "Resolved wasm-bindgen version: ${WB_VER}"
+
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1
+          WB_BIN="$RUNNER_TEMP/wasm-bindgen/wasm-bindgen"
+          "${WB_BIN}" --version
+
+          WASM_IN="bindings/wasm/target/wasm32-unknown-unknown/release/anix_browser.wasm"
+          STAGE="dist/anix-wasm-${TAG}"
+          mkdir -p "${STAGE}/web" "${STAGE}/bundler" "${STAGE}/nodejs" "${STAGE}/demo" artifacts
+
+          "${WB_BIN}" --target web --out-dir "${STAGE}/web" "${WASM_IN}"
+          "${WB_BIN}" --target bundler --out-dir "${STAGE}/bundler" "${WASM_IN}"
+          "${WB_BIN}" --target nodejs --out-dir "${STAGE}/nodejs" "${WASM_IN}"
+          cp bindings/wasm/demo/index.html bindings/wasm/demo/dom.html bindings/wasm/demo/demo.js bindings/wasm/demo/serve.py "${STAGE}/demo/"
+          install -m 0644 bindings/wasm/README.md LICENSE "${STAGE}/"
+
+          tar -C dist -czf "artifacts/anix-wasm-${TAG}.tar.gz" "anix-wasm-${TAG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm
+          path: artifacts/*.tar.gz
+
+  build-ports-esp32c3:
+    name: Embedded Port (ESP32-C3 RISC-V)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ports/esp32c3
+          key: release-esp32c3
+
+      - name: Build bare-metal ESP32-C3 ELF
+        working-directory: ports/esp32c3
+        run: cargo build --release
+
+      - name: Convert ELF to flashable merged .bin and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+
+          mkdir -p "$RUNNER_TEMP/espflash"
+          curl -fsSL "https://github.com/esp-rs/espflash/releases/download/${ESPFLASH_VERSION}/espflash-x86_64-unknown-linux-gnu.zip" \
+            -o "$RUNNER_TEMP/espflash.zip"
+          unzip -q "$RUNNER_TEMP/espflash.zip" -d "$RUNNER_TEMP/espflash"
+          ESPFLASH_BIN=$(find "$RUNNER_TEMP/espflash" -type f -name espflash | head -n 1)
+          chmod +x "${ESPFLASH_BIN}"
+
+          ELF="ports/esp32c3/target/riscv32imc-unknown-none-elf/release/anix-esp32c3"
+          STAGE="dist/anix-esp32c3-${TAG}"
+          mkdir -p "${STAGE}" artifacts
+          cp "${ELF}" "${STAGE}/anix-esp32c3.elf"
+          "${ESPFLASH_BIN}" save-image --chip esp32c3 --merge "${ELF}" "${STAGE}/anix-esp32c3-merged.bin"
+          install -m 0644 ports/esp32c3/session.example.json ports/esp32c3/README.md LICENSE "${STAGE}/"
+
+          tar -C dist -czf "artifacts/anix-esp32c3-${TAG}.tar.gz" "anix-esp32c3-${TAG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-esp32c3
+          path: artifacts/*.tar.gz
+
+  build-ports-linux001:
+    name: Retro Port (Linux 0.01 i386)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Build Linux 0.01 a.out and ELF artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+
+          OUT_AOUT="$RUNNER_TEMP/linux001-aout"
+          OUT_ELF="$RUNNER_TEMP/linux001-elf"
+          RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh "${OUT_AOUT}" aout
+          RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh "${OUT_ELF}" elf
+
+          STAGE="dist/anix-linux001-${TAG}"
+          mkdir -p "${STAGE}/boot" artifacts
+          cp "${OUT_AOUT}/anix.aout" "${STAGE}/anix.aout"
+          cp "${OUT_ELF}/anix.elf" "${STAGE}/anix.elf"
+          cp ports/linux001/boot/relay.py ports/linux001/boot/guest.agent \
+            ports/linux001/boot/system-info.agent ports/linux001/boot/tools.json \
+            ports/linux001/boot/prompt.txt ports/linux001/boot/stage.sh "${STAGE}/boot/"
+          install -m 0644 ports/linux001/README.md LICENSE "${STAGE}/"
+
+          tar -C dist -czf "artifacts/anix-linux001-${TAG}.tar.gz" "anix-linux001-${TAG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux001
+          path: artifacts/*.tar.gz
+
+  build-legacy-windows:
+    name: Legacy Windows (${{ matrix.legacy_target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - legacy_target: Win7
+            archive_suffix: windows-win7-x86_64
+            needs_rust9x: false
+            needs_clang: false
+          - legacy_target: XP
+            archive_suffix: windows-xp-i686
+            needs_rust9x: true
+            needs_clang: false
+          - legacy_target: Win9x
+            archive_suffix: windows-win9x-i586
+            needs_rust9x: true
+            needs_clang: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Install rust9x toolchain and xwin SDK
+        if: matrix.needs_rust9x
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'legacy-tools'
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+
+          # 1. Prebuilt rust9x toolchain
+          $rust9xArchive = Join-Path $toolsDir 'rust9x.7z'
+          $rust9xDir = Join-Path $toolsDir 'rust9x'
+          Invoke-WebRequest -Uri "https://github.com/rust9x/rust/releases/download/$($env:RUST9X_RELEASE)/$($env:RUST9X_RELEASE)-x86_64-pc-windows-msvc.7z" -OutFile $rust9xArchive
+          & 7z x -y "-o$rust9xDir" $rust9xArchive | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed extracting rust9x" }
+          $rustcExe = Get-ChildItem -Path $rust9xDir -Recurse -Filter 'rustc.exe' | Select-Object -First 1
+          if (-not $rustcExe) { throw "rustc.exe not found inside rust9x archive" }
+          $toolchainRoot = Split-Path -Parent (Split-Path -Parent $rustcExe.FullName)
+          & rustup toolchain link anix-rust9x $toolchainRoot
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain link failed" }
+
+          # 2. xwin CRT & Windows SDK (x86 + x86_64)
+          $xwinArchive = Join-Path $toolsDir 'xwin.tar.gz'
+          $xwinDir = Join-Path $toolsDir 'xwin-bin'
+          $sdkDir = Join-Path $toolsDir 'xwin-sdk'
+          New-Item -ItemType Directory -Force -Path $xwinDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Jake-Shadle/xwin/releases/download/$($env:XWIN_VERSION)/xwin-$($env:XWIN_VERSION)-x86_64-pc-windows-msvc.tar.gz" -OutFile $xwinArchive
+          & tar.exe -xzf $xwinArchive -C $xwinDir
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed extracting xwin" }
+          $xwinExe = Get-ChildItem -Path $xwinDir -Recurse -Filter 'xwin.exe' | Select-Object -First 1
+          if (-not $xwinExe) { throw "xwin.exe not found" }
+          & $xwinExe.FullName --accept-license --arch x86,x86_64 splat --output $sdkDir
+          if ($LASTEXITCODE -ne 0) { throw "xwin splat failed" }
+          "XWIN_SDK_ROOT=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install llvm-mingw for Win9x C11 IAT shim
+        if: matrix.needs_clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'legacy-tools'
+          $mingwZip = Join-Path $toolsDir 'llvm-mingw.zip'
+          $mingwDir = Join-Path $toolsDir 'llvm-mingw'
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$($env:LLVM_MINGW_RELEASE)/llvm-mingw-$($env:LLVM_MINGW_RELEASE)-ucrt-x86_64.zip" -OutFile $mingwZip
+          & 7z x -y "-o$mingwDir" $mingwZip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed extracting llvm-mingw" }
+          $clangExe = Get-ChildItem -Path $mingwDir -Recurse -Filter 'i686-w64-mingw32-clang.exe' | Select-Object -First 1
+          if (-not $clangExe) { throw "i686-w64-mingw32-clang.exe not found" }
+          "WIN9X_CLANG=$($clangExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build and package legacy Windows binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+
+          if ('${{ matrix.legacy_target }}' -eq 'Win7' -and (Test-Path 'C:\msys64\mingw64\bin\gcc.exe')) {
+            $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          }
+
+          $buildArgs = @{
+            Target = '${{ matrix.legacy_target }}'
+            Release = $true
+            Jobs = 4
+          }
+          if ($env:XWIN_SDK_ROOT) {
+            $buildArgs['SdkRoot'] = $env:XWIN_SDK_ROOT
+          }
+          if ($env:WIN9X_CLANG) {
+            $buildArgs['Win9xCompiler'] = $env:WIN9X_CLANG
+          }
+
+          $binDir = (& ./packaging/legacy-windows/build.ps1 @buildArgs | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "legacy Windows build failed" }
+
+          $dirName = "anix-$tag-${{ matrix.archive_suffix }}"
+          $stage = Join-Path "dist" $dirName
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/libexec/anix", "artifacts" | Out-Null
+          Copy-Item "$binDir/anix.exe" "$stage/bin/anix.exe"
+          Copy-Item "$binDir/msh.exe" "$stage/libexec/anix/msh.exe"
+          Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/anix-provider.exe"
+          foreach ($alias in @("anix-provider-openai-responses.exe", "anix-provider-openai-compat.exe", "anix-provider-anthropic.exe")) {
+            Copy-Item "$binDir/anix-provider.exe" "$stage/libexec/anix/$alias"
+          }
+          Copy-Item "packaging/legacy-windows/README.md", "LICENSE" "$stage/"
+
+          & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-legacy-${{ matrix.legacy_target }}
+          path: artifacts/*.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs:
+      - build-host
+      - build-bindings-c
+      - build-bindings-wasm
+      - build-ports-esp32c3
+      - build-ports-linux001
+      - build-legacy-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -209,7 +605,9 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: |
+          ls -lh *.tar.gz
+          sha256sum *.tar.gz > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
