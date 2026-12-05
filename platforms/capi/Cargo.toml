@@ -1,0 +1,29 @@
+[package]
+name = "anix-capi"
+description = "C ABI shared/static library (libanix.so / libanix.dylib / anix.dll) wrapping the Sans-I/O anix-kernel"
+version = "0.0.13"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Luthics/anix"
+publish = false
+
+# Standalone target workspace so C ABI cdylib/staticlib never pollutes the native CLI workspace.
+[workspace]
+
+[lib]
+name = "anix"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+anix-kernel = { path = "../../core/anix-kernel" }
+anix-proto = { path = "../../core/anix-proto", default-features = false }
+anix-transport = { path = "../../core/anix-transport", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

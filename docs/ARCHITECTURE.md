@@ -29,7 +29,8 @@ Modern OS Mainline (`host/`)                         Isolated Platforms (`platfo
   • host/anix-os        (POSIX / Win32 Layer 0)        • platforms/browser/  (WASM + fetch/DOM)
   • host/anix-core      (Maildir / msh / pidfd /       • platforms/linux001/ (i386 a.out + COM1)
                          kqueue / Win32)               • platforms/esp32c3/  (RISC-V bare-metal)
-  • host/msh · host/anix-providers · host/anix-tools   • Future: rtos / evm / win95
+  • host/msh · host/anix-providers · host/anix-tools   • platforms/capi/     (.so / .dylib / .dll)
+                                                       • Future: rtos / evm / win95
 ```
 
 ## Layer 1 — Runtime Decoupling (`anix-kernel`)

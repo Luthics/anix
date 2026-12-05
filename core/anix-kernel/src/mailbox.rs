@@ -8,9 +8,10 @@ use alloc::{format, string::String, vec::Vec};
 
 use anix_proto::ir::MediaAttachment;
 use anix_proto::maildir::MaildirEnvelope;
+use serde::{Deserialize, Serialize};
 
 /// Active lease registered via `CtlFrame::Hold` preventing idle exit until released or expired.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveHold {
     pub id: String,
     pub deadline_ms: u64,
@@ -18,7 +19,8 @@ pub struct ActiveHold {
 }
 
 /// Reason a hold lease was released.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HoldReleaseReason {
     CtlRelease,
     InReplyTo,

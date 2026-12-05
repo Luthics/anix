@@ -13,10 +13,11 @@ use anix_proto::ir::{
 };
 use anix_proto::provider::{ProviderEvent, ProviderRequestRef, TokenUsage};
 use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole, ir_message_to_wal_event};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Per-entry metadata stored parallel to [`SessionState::messages`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntryMeta {
     pub node_id: Option<u64>,
     pub entry_usage: TokenUsage,

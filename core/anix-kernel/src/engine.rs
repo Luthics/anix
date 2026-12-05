@@ -13,6 +13,7 @@ use anix_proto::ir::{ALLOWED_MEDIA_MIMES, IrError, IrMessage, MediaAttachment, T
 use anix_proto::maildir::MaildirEnvelope;
 use anix_proto::provider::{ProviderEvent, ProviderRequestRef, TokenUsage};
 use anix_proto::wal::WalEvent;
+use serde::{Deserialize, Serialize};
 
 use crate::mailbox::{ActiveHold, HoldReleaseReason, MailboxState, format_expired_holds_notice};
 use crate::session::{
@@ -20,15 +21,28 @@ use crate::session::{
 };
 
 /// Configuration parameters governing the kernel loop and budgets.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelConfig {
+    #[serde(default = "default_max_turns")]
     pub max_turns: u32,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
     pub compact_threshold: Option<u64>,
+    #[serde(default)]
     pub idle_timeout_ms: Option<u64>,
     /// When `true`, tool calls whose name is absent from `session.header.tools` are rejected
     /// directly by the kernel with `exit_code = 2` without dispatching `InvokeTool`.
+    #[serde(default = "default_true")]
     pub validate_tool_names: bool,
+}
+
+const fn default_max_turns() -> u32 {
+    32
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for KernelConfig {
@@ -44,14 +58,16 @@ impl Default for KernelConfig {
 }
 
 /// Kind of streaming delta emitted by the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeltaKind {
     Text,
     Reasoning,
 }
 
 /// Reason a full compaction checkpoint was requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompactReason {
     Requested,
     AutoThreshold,
@@ -67,7 +83,8 @@ impl CompactReason {
 }
 
 /// Structured cycle failure reasons.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum KernelFailure {
     MaxTurns,
     MaxTokens {
@@ -101,7 +118,8 @@ impl KernelFailure {
 }
 
 /// Current execution phase of [`AgentKernel`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
 pub enum KernelPhase {
     Idle,
     WaitingCompact,
@@ -140,48 +158,66 @@ enum InternalPhase {
 }
 
 /// Events fed into [`AgentKernel::step`] by the host adapter.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum KernelEvent {
     /// Submit a direct user prompt (one-shot, interactive turn, or browser send).
     SubmitPrompt {
         text: String,
+        #[serde(default)]
         media: Vec<MediaAttachment>,
+        #[serde(default)]
         ts: String,
     },
     /// Deliver an inbound message envelope from any transport (Maildir, Serial, WebSocket, etc.).
     ReceiveEnvelope {
         envelope: MaildirEnvelope,
+        #[serde(default)]
         ts: String,
     },
     /// Feed one streaming [`ProviderEvent`] frame during `Inferring`.
-    ProviderFrame { event: ProviderEvent, ts: String },
+    ProviderFrame {
+        event: ProviderEvent,
+        #[serde(default)]
+        ts: String,
+    },
     /// Report a transport-level Provider failure (e.g., network/timeout/process exit).
     ProviderTransportError {
         code: String,
         message: String,
+        #[serde(default)]
         retryable: bool,
+        #[serde(default)]
         usage: Option<TokenUsage>,
     },
     /// Report completion of the currently dispatched [`KernelEffect::InvokeTool`].
     ToolFinished {
         call_id: String,
         exit_code: i32,
+        #[serde(default)]
         is_error: bool,
         output: String,
+        #[serde(default)]
         media: Vec<MediaAttachment>,
+        #[serde(default)]
         ctl_frames: Vec<CtlFrame>,
+        #[serde(default)]
         ts: String,
     },
     /// Provide the summary produced for [`KernelEffect::NeedFoldSummary`].
     FoldSummaryReady {
         summary: String,
+        #[serde(default)]
         usage: Option<TokenUsage>,
+        #[serde(default)]
         ts: String,
     },
     /// Report that auto-fold summarization failed; the kernel continues without folding.
     FoldSummaryFailed {
         error: String,
+        #[serde(default)]
         usage: Option<TokenUsage>,
+        #[serde(default)]
         ts: String,
     },
     /// Provide the completed checkpoint entries for [`KernelEffect::NeedCompact`].
@@ -189,10 +225,13 @@ pub enum KernelEvent {
         new_entries: Vec<(IrMessage, EntryMeta)>,
         checkpoint_turn_id: u64,
         next_turn_id: u64,
+        #[serde(default)]
         head_id: Option<u64>,
         next_node_id: u64,
+        #[serde(default)]
         compact_usage: Option<TokenUsage>,
         cumulative_usage: TokenUsage,
+        #[serde(default)]
         ts: String,
     },
     /// Report that full compaction failed.
@@ -202,11 +241,15 @@ pub enum KernelEvent {
     /// Abort the active cycle (e.g., `SIGINT` / `SIGTERM` / user stop).
     Cancel,
     /// Notify the kernel that host clock reached `now_ms` (checks hold expirations & idle exit).
-    Tick { ts: String },
+    Tick {
+        #[serde(default)]
+        ts: String,
+    },
 }
 
 /// Semantic side-effects returned by [`AgentKernel::step`] for the host to execute.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum KernelEffect {
     /// Persist a single WAL record (JSONL file, Flash, IndexedDB, UART export, etc.).
     PersistWal(WalEvent),
