@@ -19,7 +19,6 @@ workspace = true
 anix-kernel.workspace = true
 anix-os.workspace = true
 anix-proto.workspace = true
-anix-transport.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

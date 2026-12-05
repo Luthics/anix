@@ -24,5 +24,4 @@ pub mod runtime;
 pub mod signal;
 pub mod strict_modes;
 pub mod trace;
-pub mod transports;
 pub mod wal;

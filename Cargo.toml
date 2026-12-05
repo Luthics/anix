@@ -24,7 +24,6 @@ authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 [workspace.dependencies]
 anix-proto = { path = "core/anix-proto" }
 anix-kernel = { path = "core/anix-kernel" }
-anix-transport = { path = "core/anix-transport" }
 anix-llm-codec = { path = "codecs/anix-llm-codec" }
 anix-os = { path = "host/anix-os" }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }

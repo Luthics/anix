@@ -23,7 +23,7 @@ use anix_proto::ir::{HeaderTag, IrHeader, IrMessage, IrMeta, OutputMode, StderrM
 use anix_proto::provider::{ProviderRequestEnvelope, ProviderRequestRef};
 use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use anix_transport::codec::jsonl;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const VERSION_CSTR: &CStr = c"0.0.13 (anix-kernel IR 1)";
@@ -34,27 +34,46 @@ thread_local! {
 }
 
 fn clear_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn set_error(msg: impl AsRef<str>) {
     let clean = msg.as_ref().replace('\0', " ");
     let cstr = CString::new(clean).unwrap_or_else(|_| c"unknown error".to_owned());
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(cstr);
-    });
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(cstr));
 }
 
-fn into_c_string(s: String) -> Option<*mut c_char> {
-    match CString::new(s) {
-        Ok(c) => Some(c.into_raw()),
+fn ffi_ptr<T>(fn_name: &str, body: impl FnOnce() -> Result<*mut T, String>) -> *mut T {
+    clear_error();
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => {
+            set_error(err);
+            ptr::null_mut()
+        }
         Err(_) => {
-            set_error("serialized output contained an interior NUL byte");
-            None
+            set_error(format!("panic inside {fn_name}"));
+            ptr::null_mut()
         }
     }
+}
+
+fn ffi_string(fn_name: &str, body: impl FnOnce() -> Result<String, String>) -> *mut c_char {
+    ffi_ptr(fn_name, || {
+        CString::new(body()?)
+            .map(CString::into_raw)
+            .map_err(|_| "serialized output contained an interior NUL byte".to_owned())
+    })
+}
+
+fn ffi_json<T: Serialize>(
+    fn_name: &str,
+    label: &str,
+    body: impl FnOnce() -> Result<T, String>,
+) -> *mut c_char {
+    ffi_string(fn_name, || {
+        serde_json::to_string(&body()?).map_err(|e| format!("failed to serialize {label}: {e}"))
+    })
 }
 
 unsafe fn read_required_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, String> {
@@ -264,8 +283,7 @@ pub unsafe extern "C" fn anix_kernel_new(
     now_ms: u64,
     out_init_wal_jsonl: *mut *mut c_char,
 ) -> *mut AnixKernel {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_ptr("anix_kernel_new", || {
         // SAFETY: Preconditions documented on `anix_kernel_new`.
         let raw = unsafe { read_required_str(init_json, "init_json") }?;
         let opts: InitOptions =
@@ -294,30 +312,19 @@ pub unsafe extern "C" fn anix_kernel_new(
                 buf.push_str(&jsonl::encode_wal_event(ev).map_err(|e| format!("WAL encode: {e}"))?);
                 buf.push('\n');
             }
-            let cptr =
-                into_c_string(buf).ok_or_else(|| "failed encoding WAL C string".to_owned())?;
+            let cptr = CString::new(buf)
+                .map(CString::into_raw)
+                .map_err(|_| "serialized WAL contained an interior NUL byte".to_owned())?;
             // SAFETY: Caller passed a valid writable out-pointer.
             unsafe {
                 *out_init_wal_jsonl = cptr;
             }
         }
 
-        Ok::<*mut AnixKernel, String>(Box::into_raw(Box::new(AnixKernel {
+        Ok(Box::into_raw(Box::new(AnixKernel {
             inner: AgentKernel::new(opts.config, session, now_ms),
         })))
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_new");
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 /// Restore an [`AnixKernel`] handle by replaying previously persisted WAL JSONL lines.
@@ -330,8 +337,7 @@ pub unsafe extern "C" fn anix_kernel_from_wal(
     wal_jsonl: *const c_char,
     now_ms: u64,
 ) -> *mut AnixKernel {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_ptr("anix_kernel_from_wal", || {
         // SAFETY: Preconditions documented on `anix_kernel_from_wal`.
         let raw_init = unsafe { read_required_str(init_json, "init_json") }?;
         let raw_wal = unsafe { read_required_str(wal_jsonl, "wal_jsonl") }?;
@@ -350,22 +356,10 @@ pub unsafe extern "C" fn anix_kernel_from_wal(
         }
 
         let session = SessionState::replay_events(header, events, opts.session_id);
-        Ok::<*mut AnixKernel, String>(Box::into_raw(Box::new(AnixKernel {
+        Ok(Box::into_raw(Box::new(AnixKernel {
             inner: AgentKernel::new(opts.config, session, now_ms),
         })))
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_from_wal");
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 /// Destroy an [`AnixKernel`] handle. Passing NULL is a safe no-op.
@@ -398,8 +392,7 @@ pub unsafe extern "C" fn anix_kernel_step(
     event_json: *const c_char,
     now_ms: u64,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_kernel_step", "effects", || {
         if kernel.is_null() {
             return Err("`kernel` must not be NULL".to_owned());
         }
@@ -408,24 +401,8 @@ pub unsafe extern "C" fn anix_kernel_step(
         let event: KernelEvent =
             serde_json::from_str(raw_event).map_err(|e| format!("invalid event_json: {e}"))?;
         // SAFETY: Caller guarantees exclusive access to live `kernel`.
-        let k = unsafe { &mut *kernel };
-        let effects = k.inner.step(event, now_ms);
-        let encoded = serde_json::to_string(&effects)
-            .map_err(|e| format!("failed to serialize effects: {e}"))?;
-        into_c_string(encoded).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_step");
-            ptr::null_mut()
-        }
-    }
+        Ok(unsafe { &mut *kernel }.inner.step(event, now_ms))
+    })
 }
 
 /// Serialize the current turn's Canonical Provider Request directly from the kernel's borrowed
@@ -441,8 +418,7 @@ pub unsafe extern "C" fn anix_kernel_request_json(
     model: *const c_char,
     timeout_sec: u64,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_string("anix_kernel_request_json", || {
         if kernel.is_null() {
             return Err("`kernel` must not be NULL".to_owned());
         }
@@ -451,24 +427,11 @@ pub unsafe extern "C" fn anix_kernel_request_json(
         let model_opt = unsafe { read_optional_str(model, "model") }?;
         let timeout_opt = (timeout_sec > 0).then_some(timeout_sec);
         // SAFETY: Caller guarantees live shared reference to `kernel`.
-        let k = unsafe { &*kernel };
-        let view = k.inner.request_view(req_id, model_opt, timeout_opt);
-        let encoded =
-            jsonl::encode_request(&view).map_err(|e| format!("failed to encode request: {e}"))?;
-        into_c_string(encoded).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_request_json");
-            ptr::null_mut()
-        }
-    }
+        let view = unsafe { &*kernel }
+            .inner
+            .request_view(req_id, model_opt, timeout_opt);
+        jsonl::encode_request(&view).map_err(|e| format!("failed to encode request: {e}"))
+    })
 }
 
 /// Encode the current turn's active messages directly into an upstream LLM HTTP request
@@ -484,39 +447,23 @@ pub unsafe extern "C" fn anix_kernel_encode_http_request(
     dialect: *const c_char,
     options_json: *const c_char,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_kernel_encode_http_request", "HTTP request", || {
         if kernel.is_null() {
             return Err("`kernel` must not be NULL".to_owned());
         }
         // SAFETY: Preconditions documented on `anix_kernel_encode_http_request`.
-        let dialect_str = unsafe { read_required_str(dialect, "dialect") }?;
-        let opts_raw = unsafe { read_optional_str(options_json, "options_json") }?;
-        let dialect = parse_dialect(dialect_str)?;
-        let opts = CapiEncodeOptions::parse(opts_raw)?;
+        let dialect = parse_dialect(unsafe { read_required_str(dialect, "dialect") }?)?;
+        let opts =
+            CapiEncodeOptions::parse(unsafe { read_optional_str(options_json, "options_json") }?)?;
         let encode_opts = opts.as_encode_options();
         let media = opts.resolved_media();
         // SAFETY: Caller guarantees live shared reference to `kernel`.
-        let k = unsafe { &*kernel };
-        let view = k.inner.request_view(None, opts.model.as_deref(), None);
-        let encoded = encode_request(dialect, &view, &encode_opts, &media)
-            .map_err(|e| format!("failed to encode HTTP request: {e}"))?;
-        let json_out = serde_json::to_string(&encoded)
-            .map_err(|e| format!("failed to serialize HTTP request: {e}"))?;
-        into_c_string(json_out).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_encode_http_request");
-            ptr::null_mut()
-        }
-    }
+        let view = unsafe { &*kernel }
+            .inner
+            .request_view(None, opts.model.as_deref(), None);
+        encode_request(dialect, &view, &encode_opts, &media)
+            .map_err(|e| format!("failed to encode HTTP request: {e}"))
+    })
 }
 
 /// Return the earliest monotonic millisecond deadline for hold leases or idle timeout, or `-1`
@@ -529,15 +476,14 @@ pub unsafe extern "C" fn anix_kernel_next_deadline_ms(kernel: *const AnixKernel)
     if kernel.is_null() {
         return -1;
     }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees live pointer.
-        let k = unsafe { &*kernel };
-        match k.inner.next_deadline_ms() {
+        match unsafe { &*kernel }.inner.next_deadline_ms() {
             Some(ms) => i64::try_from(ms).unwrap_or(i64::MAX),
             None => -1,
         }
-    }));
-    res.unwrap_or(-1)
+    }))
+    .unwrap_or(-1)
 }
 
 /// Return the current [`anix_kernel::KernelPhase`] encoded as JSON.
@@ -546,29 +492,13 @@ pub unsafe extern "C" fn anix_kernel_next_deadline_ms(kernel: *const AnixKernel)
 /// `kernel` must be a valid pointer returned by `anix_kernel_new` / `anix_kernel_from_wal`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anix_kernel_phase_json(kernel: *const AnixKernel) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_kernel_phase_json", "phase", || {
         if kernel.is_null() {
             return Err("`kernel` must not be NULL".to_owned());
         }
         // SAFETY: Caller guarantees live pointer.
-        let k = unsafe { &*kernel };
-        let encoded = serde_json::to_string(&k.inner.phase())
-            .map_err(|e| format!("failed to encode phase: {e}"))?;
-        into_c_string(encoded).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_kernel_phase_json");
-            ptr::null_mut()
-        }
-    }
+        Ok(unsafe { &*kernel }.inner.phase())
+    })
 }
 
 /// Standalone Sans-I/O LLM HTTP request encoder for a canonical `ProviderRequestEnvelope` JSON.
@@ -582,23 +512,23 @@ pub unsafe extern "C" fn anix_llm_encode_request(
     request_json: *const c_char,
     options_json: *const c_char,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_encode_request", "HTTP request", || {
         // SAFETY: Preconditions documented on `anix_llm_encode_request`.
-        let dialect_str = unsafe { read_required_str(dialect, "dialect") }?;
+        let dialect = parse_dialect(unsafe { read_required_str(dialect, "dialect") }?)?;
         let req_raw = unsafe { read_required_str(request_json, "request_json") }?;
-        let opts_raw = unsafe { read_optional_str(options_json, "options_json") }?;
-        let dialect = parse_dialect(dialect_str)?;
+        let opts =
+            CapiEncodeOptions::parse(unsafe { read_optional_str(options_json, "options_json") }?)?;
         let envelope: ProviderRequestEnvelope =
             serde_json::from_str(req_raw).map_err(|e| format!("invalid request_json: {e}"))?;
-        let opts = CapiEncodeOptions::parse(opts_raw)?;
         let encode_opts = opts.as_encode_options();
         let media = opts.resolved_media();
 
-        let req_model = envelope.model.clone();
-        let req_sid = envelope.session_id.clone();
-        let req_id = envelope.request_id.clone();
-        let timeout_sec = envelope.timeout_sec;
+        let (req_model, req_sid, req_id, timeout_sec) = (
+            envelope.model.clone(),
+            envelope.session_id.clone(),
+            envelope.request_id.clone(),
+            envelope.timeout_sec,
+        );
         let stream = envelope.into_ir_stream();
         let view = ProviderRequestRef::new(
             &stream.header,
@@ -608,24 +538,9 @@ pub unsafe extern "C" fn anix_llm_encode_request(
             req_model.as_deref(),
             timeout_sec,
         );
-        let encoded = encode_request(dialect, &view, &encode_opts, &media)
-            .map_err(|e| format!("failed to encode HTTP request: {e}"))?;
-        let json_out = serde_json::to_string(&encoded)
-            .map_err(|e| format!("failed to serialize HTTP request: {e}"))?;
-        into_c_string(json_out).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_encode_request");
-            ptr::null_mut()
-        }
-    }
+        encode_request(dialect, &view, &encode_opts, &media)
+            .map_err(|e| format!("failed to encode HTTP request: {e}"))
+    })
 }
 
 /// Encode an upstream `/models` discovery HTTP `GET` request as JSON.
@@ -638,36 +553,23 @@ pub unsafe extern "C" fn anix_llm_encode_models_request(
     dialect: *const c_char,
     options_json: *const c_char,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_encode_models_request", "models request", || {
         // SAFETY: Preconditions documented on `anix_llm_encode_models_request`.
-        let dialect_str = unsafe { read_required_str(dialect, "dialect") }?;
-        let opts_raw = unsafe { read_optional_str(options_json, "options_json") }?;
-        let dialect = parse_dialect(dialect_str)?;
-        let opts = CapiEncodeOptions::parse(opts_raw)?;
+        let dialect = parse_dialect(unsafe { read_required_str(dialect, "dialect") }?)?;
+        let opts =
+            CapiEncodeOptions::parse(unsafe { read_optional_str(options_json, "options_json") }?)?;
         let auth = opts
             .api_key
             .as_deref()
             .map(|k| Auth::for_dialect(dialect, k))
             .unwrap_or(Auth::None);
-        let encoded =
-            encode_models_request(dialect, opts.base_url.as_deref(), auth, opts.browser_direct);
-        let json_out = serde_json::to_string(&encoded)
-            .map_err(|e| format!("failed to serialize models request: {e}"))?;
-        into_c_string(json_out).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_encode_models_request");
-            ptr::null_mut()
-        }
-    }
+        Ok(encode_models_request(
+            dialect,
+            opts.base_url.as_deref(),
+            auth,
+            opts.browser_direct,
+        ))
+    })
 }
 
 /// Decode an upstream `/models` JSON response into standardized `ListedModel[]` JSON.
@@ -676,28 +578,11 @@ pub unsafe extern "C" fn anix_llm_encode_models_request(
 /// `raw_json` must be a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anix_llm_decode_models_response(raw_json: *const c_char) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_decode_models_response", "models", || {
         // SAFETY: Preconditions documented on `anix_llm_decode_models_response`.
         let raw = unsafe { read_required_str(raw_json, "raw_json") }?;
-        let models =
-            decode_models_response(raw).map_err(|e| format!("invalid models response: {e}"))?;
-        let json_out = serde_json::to_string(&models)
-            .map_err(|e| format!("failed to serialize models: {e}"))?;
-        into_c_string(json_out).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_decode_models_response");
-            ptr::null_mut()
-        }
-    }
+        decode_models_response(raw).map_err(|e| format!("invalid models response: {e}"))
+    })
 }
 
 /// Classify a non-2xx HTTP status and body into a canonical `ProviderEvent::Error` JSON string.
@@ -710,27 +595,15 @@ pub unsafe extern "C" fn anix_llm_classify_http_error(
     body: *const c_char,
     request_has_media: c_int,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_classify_http_error", "error event", || {
         // SAFETY: Preconditions documented on `anix_llm_classify_http_error`.
         let body_str = unsafe { read_optional_str(body, "body") }?.unwrap_or("");
-        let event = classify_http_error(status, body_str, request_has_media != 0);
-        let json_out = serde_json::to_string(&event)
-            .map_err(|e| format!("failed to serialize error event: {e}"))?;
-        into_c_string(json_out).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_classify_http_error");
-            ptr::null_mut()
-        }
-    }
+        Ok(classify_http_error(
+            status,
+            body_str,
+            request_has_media != 0,
+        ))
+    })
 }
 
 /// Create a stateful incremental SSE / JSON response decoder handle for `dialect`.
@@ -739,27 +612,13 @@ pub unsafe extern "C" fn anix_llm_classify_http_error(
 /// `dialect` must be a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anix_llm_decoder_new(dialect: *const c_char) -> *mut AnixLlmDecoder {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_ptr("anix_llm_decoder_new", || {
         // SAFETY: Preconditions documented on `anix_llm_decoder_new`.
-        let dialect_str = unsafe { read_required_str(dialect, "dialect") }?;
-        let dialect = parse_dialect(dialect_str)?;
-        Ok::<*mut AnixLlmDecoder, String>(Box::into_raw(Box::new(AnixLlmDecoder {
+        let dialect = parse_dialect(unsafe { read_required_str(dialect, "dialect") }?)?;
+        Ok(Box::into_raw(Box::new(AnixLlmDecoder {
             inner: StreamDecoder::new(dialect),
         })))
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_decoder_new");
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 /// Inspect HTTP response headers (`{...}` or `[[k,v],...]`) to capture `x-codex-turn-state`
@@ -773,38 +632,24 @@ pub unsafe extern "C" fn anix_llm_decoder_on_headers(
     decoder: *mut AnixLlmDecoder,
     headers_json: *const c_char,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_string("anix_llm_decoder_on_headers", || {
         if decoder.is_null() {
             return Err("`decoder` must not be NULL".to_owned());
         }
         // SAFETY: Preconditions documented on `anix_llm_decoder_on_headers`.
-        let raw = unsafe { read_optional_str(headers_json, "headers_json") }?;
-        let owned = parse_headers_json(raw)?;
+        let owned =
+            parse_headers_json(unsafe { read_optional_str(headers_json, "headers_json") }?)?;
         let refs: Vec<(&str, &str)> = owned
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         // SAFETY: Caller guarantees exclusive access to live `decoder`.
-        let d = unsafe { &mut *decoder };
-        let kind = match d.inner.on_response_headers(&refs) {
+        let kind = match unsafe { &mut *decoder }.inner.on_response_headers(&refs) {
             ResponseKind::EventStream => "event_stream",
             ResponseKind::Json => "json",
         };
-        into_c_string(kind.to_owned()).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_decoder_on_headers");
-            ptr::null_mut()
-        }
-    }
+        Ok(kind.to_owned())
+    })
 }
 
 /// Feed raw response bytes (`bytes[0..len]`) into the decoder and return a JSON array of
@@ -819,8 +664,7 @@ pub unsafe extern "C" fn anix_llm_decoder_feed(
     bytes: *const u8,
     len: usize,
 ) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_decoder_feed", "provider events", || {
         if decoder.is_null() {
             return Err("`decoder` must not be NULL".to_owned());
         }
@@ -832,26 +676,11 @@ pub unsafe extern "C" fn anix_llm_decoder_feed(
             // SAFETY: Caller guarantees `bytes` is valid for `len` bytes.
             unsafe { std::slice::from_raw_parts(bytes, len) }
         };
-        // SAFETY: Caller guarantees exclusive access to live `decoder`.
-        let d = unsafe { &mut *decoder };
         let mut events = Vec::new();
-        d.inner.feed(slice, &mut events);
-        let encoded = serde_json::to_string(&events)
-            .map_err(|e| format!("failed to serialize provider events: {e}"))?;
-        into_c_string(encoded).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_decoder_feed");
-            ptr::null_mut()
-        }
-    }
+        // SAFETY: Caller guarantees exclusive access to live `decoder`.
+        unsafe { &mut *decoder }.inner.feed(slice, &mut events);
+        Ok(events)
+    })
 }
 
 /// Signal EOF on the response stream and flush final `ProviderEvent`s (guaranteeing `done`
@@ -861,31 +690,15 @@ pub unsafe extern "C" fn anix_llm_decoder_feed(
 /// `decoder` must be a valid pointer returned by `anix_llm_decoder_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anix_llm_decoder_finish(decoder: *mut AnixLlmDecoder) -> *mut c_char {
-    clear_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_json("anix_llm_decoder_finish", "provider events", || {
         if decoder.is_null() {
             return Err("`decoder` must not be NULL".to_owned());
         }
-        // SAFETY: Caller guarantees exclusive access to live `decoder`.
-        let d = unsafe { &mut *decoder };
         let mut events = Vec::new();
-        d.inner.finish(&mut events);
-        let encoded = serde_json::to_string(&events)
-            .map_err(|e| format!("failed to serialize provider events: {e}"))?;
-        into_c_string(encoded).ok_or_else(|| "failed creating C string".to_owned())
-    }));
-
-    match res {
-        Ok(Ok(ptr)) => ptr,
-        Ok(Err(err)) => {
-            set_error(err);
-            ptr::null_mut()
-        }
-        Err(_) => {
-            set_error("panic inside anix_llm_decoder_finish");
-            ptr::null_mut()
-        }
-    }
+        // SAFETY: Caller guarantees exclusive access to live `decoder`.
+        unsafe { &mut *decoder }.inner.finish(&mut events);
+        Ok(events)
+    })
 }
 
 /// Return `1` if the decoder has emitted a terminal `done` or `error` event, else `0`.
@@ -899,8 +712,7 @@ pub unsafe extern "C" fn anix_llm_decoder_is_terminated(decoder: *const AnixLlmD
     }
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees live pointer.
-        let d = unsafe { &*decoder };
-        c_int::from(d.inner.is_terminated())
+        c_int::from(unsafe { &*decoder }.inner.is_terminated())
     }))
     .unwrap_or(0)
 }
@@ -916,8 +728,7 @@ pub unsafe extern "C" fn anix_llm_decoder_had_error(decoder: *const AnixLlmDecod
     }
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees live pointer.
-        let d = unsafe { &*decoder };
-        c_int::from(d.inner.had_error())
+        c_int::from(unsafe { &*decoder }.inner.had_error())
     }))
     .unwrap_or(0)
 }

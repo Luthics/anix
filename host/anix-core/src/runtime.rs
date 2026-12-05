@@ -23,7 +23,6 @@ use anix_proto::ir::{
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::ContextWatermark;
 use anix_proto::wal::WalConfigSnapshot;
-use anix_transport::JournalTransport;
 use serde_json::{Map, Value};
 
 use crate::compact::{self, CompactError};
@@ -479,7 +478,7 @@ impl SessionState {
                 &ts,
             );
             for ev in &init_events {
-                if let Err(err) = JournalTransport::append(wal, ev) {
+                if let Err(err) = wal.append(ev) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return Err(err.exit_code());
                 }
@@ -574,7 +573,7 @@ impl SessionState {
                 let ts = anix_os::timestamp_rfc3339_utc();
                 let wal_event =
                     kernel.push_runtime_update(diffs.join("; "), wal_config_snapshot(cfg), &ts);
-                if let Err(err) = JournalTransport::append(wal, &wal_event) {
+                if let Err(err) = wal.append(&wal_event) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return Err(err.exit_code());
                 }
@@ -615,7 +614,7 @@ impl SessionState {
     ) -> Result<(), ExitCode> {
         let ts = anix_os::timestamp_rfc3339_utc();
         let wal_event = self.kernel.push_message(msg, usage, message_ids, &ts);
-        if let Err(err) = JournalTransport::append(wal, &wal_event) {
+        if let Err(err) = wal.append(&wal_event) {
             stderr_tracker.writeln_line(&format!("anix: {err}"));
             return Err(err.exit_code());
         }
@@ -644,7 +643,7 @@ impl SessionState {
         let wal_event = self
             .kernel
             .push_user_message(text.to_owned(), media, message_ids, &ts);
-        if let Err(err) = JournalTransport::append(wal, &wal_event) {
+        if let Err(err) = wal.append(&wal_event) {
             stderr_tracker.writeln_line(&format!("anix: {err}"));
             return Err(err.exit_code());
         }
@@ -662,7 +661,7 @@ impl SessionState {
         let wal_event = self
             .kernel
             .push_runtime_update(content, wal_config_snapshot(cfg), &ts);
-        if let Err(err) = JournalTransport::append(wal, &wal_event) {
+        if let Err(err) = wal.append(&wal_event) {
             stderr_tracker.writeln_line(&format!("anix: {err}"));
             return Err(err.exit_code());
         }
@@ -2063,7 +2062,7 @@ fn run_inference_cycle(
                 let ts = anix_os::timestamp_rfc3339_utc();
                 let commit =
                     state.commit_fold(aligned_from, to_turn, summary.clone(), fold_usage, &ts);
-                if let Err(err) = JournalTransport::append(wal, &commit.wal_event) {
+                if let Err(err) = wal.append(&commit.wal_event) {
                     stderr_tracker.writeln_line(&format!("anix: {err}"));
                     return CycleOutcome {
                         exit_code: err.exit_code(),

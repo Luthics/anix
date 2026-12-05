@@ -15,7 +15,6 @@ dependencies = [
  "anix-kernel",
  "anix-os",
  "anix-proto",
- "anix-transport",
  "clap",
  "libc",
  "serde",
