@@ -5,8 +5,11 @@ use anix_proto::IR_VERSION;
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::{IrError, IrStream};
 use anix_proto::provider::{ProviderEvent, ProviderMode, ProviderRequestEnvelope};
-use anix_providers::common::{ProviderEnv, TranslateError, build_http_agent, emit_event};
-use anix_providers::{Dialect, Invocation, parse_invocation};
+use anix_providers::common::{ProviderEnv, build_http_agent, emit_event};
+use anix_providers::{
+    Dialect, Invocation, execute_streaming, execute_streaming_with_agent, list_models,
+    parse_invocation,
+};
 
 #[cfg(all(windows, target_arch = "x86"))]
 anix_os::install_legacy_win9x_allocator!();
@@ -72,7 +75,7 @@ fn main() -> StdExitCode {
                     return exit.into();
                 }
             };
-            return match d.list_models(&env) {
+            return match list_models(d, &env) {
                 Ok(models) => {
                     let payload = serde_json::json!({ "models": models });
                     println!("{payload}");
@@ -131,7 +134,6 @@ fn run_auto_detect(dialect: Dialect, tag: &str) -> ExitCode {
         first_line.clear();
         match reader.read_line(&mut first_line) {
             Ok(0) => {
-                // Empty EOF on stdin: match v1.0 oneshot error behavior.
                 drop(reader);
                 return run_oneshot(dialect, tag, Some(String::new()));
             }
@@ -245,26 +247,19 @@ fn run_oneshot(dialect: Dialect, tag: &str, pre_read: Option<String>) -> ExitCod
         return ExitCode::UsageError;
     }
 
-    let body =
-        match dialect.build_request_with_session(&stream, &env.model, env.session_id.as_deref()) {
-            Ok(body) => body,
-            Err(err) => {
-                let code = match &err {
-                    TranslateError::MediaNotFound { .. } => "media_not_found",
-                    TranslateError::UnsupportedMime(_) => "unsupported_media_mime",
-                };
-                let message = err.to_string();
-                emit_event(&ProviderEvent::Error {
-                    code: code.into(),
-                    message: message.clone(),
-                    retryable: false,
-                });
-                eprintln!("{tag}: {message}");
-                return ExitCode::RuntimeError;
-            }
-        };
-
-    dialect.execute_streaming(&env, &stream, &body)
+    match execute_streaming(dialect, &env, &stream) {
+        Ok(code) => code,
+        Err(err) => {
+            let message = err.to_string();
+            emit_event(&ProviderEvent::Error {
+                code: err.error_code().into(),
+                message: message.clone(),
+                retryable: false,
+            });
+            eprintln!("{tag}: {message}");
+            ExitCode::RuntimeError
+        }
+    }
 }
 
 fn run_coprocess(dialect: Dialect, tag: &str, first_line: Option<String>) -> ExitCode {
@@ -292,8 +287,6 @@ fn run_coprocess_reader<R: BufRead>(
         }
     };
 
-    // Single reusable `ureq::Agent` shared across all requests in this coprocess lifetime
-    // to pool TCP/TLS connections (v1.1 §9.2).
     let http_agent = build_http_agent(base_env.timeout_sec);
     let mut line_buf = String::new();
 
@@ -303,10 +296,7 @@ fn run_coprocess_reader<R: BufRead>(
         } else {
             line_buf.clear();
             match reader.read_line(&mut line_buf) {
-                Ok(0) => {
-                    // Clean EOF on stdin: graceful shutdown with exit 0 (v1.1 §9.2).
-                    return ExitCode::Success;
-                }
+                Ok(0) => return ExitCode::Success,
                 Ok(_) => line_buf.clone(),
                 Err(err) => {
                     let message = format!("failed to read coprocess request from stdin: {err}");
@@ -382,30 +372,14 @@ fn run_coprocess_reader<R: BufRead>(
             continue;
         }
 
-        let body = match dialect.build_request_with_session(
-            &stream,
-            &req_env.model,
-            req_env.session_id.as_deref(),
-        ) {
-            Ok(body) => body,
-            Err(err) => {
-                let code = match &err {
-                    TranslateError::MediaNotFound { .. } => "media_not_found",
-                    TranslateError::UnsupportedMime(_) => "unsupported_media_mime",
-                };
-                let message = err.to_string();
-                emit_event(&ProviderEvent::Error {
-                    code: code.into(),
-                    message: message.clone(),
-                    retryable: false,
-                });
-                eprintln!("{tag}: {message}");
-                continue;
-            }
-        };
-
-        // Always keep coprocess alive after each request (whether `done` or `error`);
-        // `execute_streaming_with_agent` guarantees a terminal `done` or `error` frame.
-        let _ = dialect.execute_streaming_with_agent(&http_agent, &req_env, &stream, &body);
+        if let Err(err) = execute_streaming_with_agent(dialect, &http_agent, &req_env, &stream) {
+            let message = err.to_string();
+            emit_event(&ProviderEvent::Error {
+                code: err.error_code().into(),
+                message: message.clone(),
+                retryable: false,
+            });
+            eprintln!("{tag}: {message}");
+        }
     }
 }

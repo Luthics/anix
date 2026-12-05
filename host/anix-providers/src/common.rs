@@ -1,25 +1,25 @@
-//! Shared HTTP/SSE transport, environment loading, lazy media Base64 encoding,
-//! and JSONL event emission used across all built-in Provider dialects (Sections 9.1 & 9.2).
+//! Thin HTTP/SSE transport, environment loading, local media loader, and JSONL emitter
+//! driving the `#![no_std]` [`anix_llm_codec`] for `anix-provider` (Sections 9.1 & 9.2).
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use anix_llm_codec::{
+    Auth, CodecError, Dialect, EncodeOptions, EncodedHttpRequest, ListedModel, ResolvedMedia,
+    ResponseKind, StreamDecoder, classify_http_error, decode_models_response, encode_ir_stream,
+    encode_models_request, required_media, sanitize_error_text,
+};
 use anix_proto::exit_code::ExitCode;
-use anix_proto::ir::{ALLOWED_MEDIA_MIMES, MediaAttachment};
-use anix_proto::provider::{ERROR_CODE_UNSUPPORTED_MEDIA, ProviderEvent, ProviderMode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use anix_proto::ir::{ALLOWED_MEDIA_MIMES, IrStream};
+use anix_proto::provider::{ProviderEvent, ProviderMode};
 use thiserror::Error;
 
-use crate::Dialect;
-
-/// Errors raised while translating Canonical IR v1 into an upstream provider payload.
+/// Errors raised while preparing a Canonical IR v1 stream for upstream HTTP delivery.
 #[derive(Debug, Error)]
 pub enum TranslateError {
+    #[error("model is missing in both request and environment")]
+    MissingModel,
     #[error("media file not found or unreadable at `{path}`: {source}")]
     MediaNotFound {
         path: String,
@@ -28,6 +28,19 @@ pub enum TranslateError {
     },
     #[error("unsupported media MIME type `{0}`")]
     UnsupportedMime(String),
+    #[error("failed to encode upstream request: {0}")]
+    Encode(String),
+}
+
+impl TranslateError {
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::MissingModel => "model_missing",
+            Self::MediaNotFound { .. } => "media_not_found",
+            Self::UnsupportedMime(_) => "unsupported_media_mime",
+            Self::Encode(_) => "serialize_error",
+        }
+    }
 }
 
 /// Provider runtime parameters read from injected environment variables (Section 9.2).
@@ -106,67 +119,6 @@ impl ProviderEnv {
     }
 }
 
-/// Default HTTP header name used to propagate session routing affinity (v1.1.1 §9.2).
-pub const DEFAULT_SESSION_HEADER: &str = "x-session-id";
-
-/// Resolve the optional `(header_name, session_id)` pair from `params.session_header` and
-/// the effective `session_id` (v1.1.1 §9.2).
-///
-/// - Absent or `true` -> `("x-session-id", sid)`
-/// - `false` or `null` -> disabled (`None`)
-/// - Non-empty valid HTTP token string -> `(custom_name, sid)`
-pub fn resolve_session_header(
-    params: &BTreeMap<String, Value>,
-    session_id: Option<&str>,
-    tag: &str,
-) -> Option<(String, String)> {
-    let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
-    match params.get("session_header") {
-        None | Some(Value::Bool(true)) => Some((DEFAULT_SESSION_HEADER.to_owned(), sid.to_owned())),
-        Some(Value::Bool(false)) | Some(Value::Null) => None,
-        Some(Value::String(name)) => {
-            let trimmed = name.trim();
-            if is_valid_http_header_name(trimmed) {
-                Some((trimmed.to_owned(), sid.to_owned()))
-            } else {
-                eprintln!("{tag}: warning: ignoring invalid `session_header` name `{name}`");
-                None
-            }
-        }
-        Some(_) => {
-            eprintln!("{tag}: warning: ignoring invalid `session_header` param");
-            None
-        }
-    }
-}
-
-fn is_valid_http_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-/// Default heartbeat interval emitted by [`drive_sse_reader`] while streaming silent SSE frames.
-pub const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-
 /// Compute a throttled heartbeat interval proportional to `timeout_sec` (clamped to `[250ms, 5s]`)
 /// so long tool-call argument streams refresh `anix-core`'s sliding idle deadline without noise.
 pub fn heartbeat_interval_for_timeout(timeout_sec: u64) -> Duration {
@@ -201,39 +153,6 @@ pub fn build_http_agent(default_timeout_sec: u64) -> ureq::Agent {
     config.into()
 }
 
-/// Detect upstream HTTP rejection of image/media inputs so `anix` fails fast without retry (v1.1 §5.5).
-pub fn is_unsupported_media_error(status: u16, err_body: &str, request_has_media: bool) -> bool {
-    if !request_has_media {
-        return false;
-    }
-    if status == 415 {
-        return true;
-    }
-    if !matches!(status, 400 | 422) {
-        return false;
-    }
-    let lower = err_body.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "does not support image",
-        "does not support vision",
-        "not support image",
-        "not support vision",
-        "image is not supported",
-        "images are not supported",
-        "unsupported media",
-        "unsupported_media",
-        "image_url",
-        "input_image",
-        "invalid_image",
-        "image input",
-        "multimodal",
-        "vision",
-        "cannot process image",
-        "cannot read image",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
-}
-
 /// Emit a single JSONL [`ProviderEvent`] to `stdout` and flush immediately.
 pub fn emit_event(event: &ProviderEvent) {
     if let Ok(line) = serde_json::to_string(event) {
@@ -243,88 +162,72 @@ pub fn emit_event(event: &ProviderEvent) {
     }
 }
 
-/// Lazily validate MIME type and read a local media file from disk into standard Base64 (Section 9.1).
-pub fn read_media_base64(media: &MediaAttachment) -> Result<String, TranslateError> {
-    if !ALLOWED_MEDIA_MIMES.contains(&media.mime.as_str()) {
-        return Err(TranslateError::UnsupportedMime(media.mime.clone()));
-    }
-    let bytes = fs::read(&media.path).map_err(|source| TranslateError::MediaNotFound {
-        path: media.path.clone(),
-        source,
-    })?;
-    Ok(BASE64_STD.encode(bytes))
-}
-
-/// Parse tool call JSON arguments, tolerating empty strings and invalid JSON safely.
-pub fn parse_tool_arguments(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return json!({});
-    }
-    serde_json::from_str(trimmed).unwrap_or_else(|_| json!({ "raw": trimmed }))
-}
-
-/// Send ONE single-shot HTTP POST request (zero implicit retries; Section 9.2).
-///
-/// On non-2xx HTTP status or transport/serialization error, emits the corresponding
-/// `ProviderEvent::Error`, prints to `stderr`, and returns the mapped `ExitCode`.
-pub fn send_single_shot_post<F>(
-    tag: &str,
-    url: &str,
-    timeout_sec: u64,
-    extra_headers: &[(String, String)],
-    body: &Value,
-    sink: &mut F,
-) -> Result<ureq::http::Response<ureq::Body>, ExitCode>
-where
-    F: FnMut(&ProviderEvent),
-{
-    let agent = build_http_agent(timeout_sec);
-    send_post_with_agent(
-        &agent,
-        tag,
-        url,
-        timeout_sec,
-        extra_headers,
-        body,
-        false,
-        sink,
-    )
-}
-
-/// Send ONE HTTP POST request using a shared pooled `ureq::Agent` (supports coprocess keep-alive
-/// and v1.1 `unsupported_media` non-retryable classification).
-#[allow(clippy::too_many_arguments)]
-pub fn send_post_with_agent<F>(
-    agent: &ureq::Agent,
-    tag: &str,
-    url: &str,
-    timeout_sec: u64,
-    extra_headers: &[(String, String)],
-    body: &Value,
-    request_has_media: bool,
-    sink: &mut F,
-) -> Result<ureq::http::Response<ureq::Body>, ExitCode>
-where
-    F: FnMut(&ProviderEvent),
-{
-    let json_body = match serde_json::to_string(body) {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format!("failed to serialize request body: {err}");
-            sink(&ProviderEvent::Error {
-                code: "serialize_error".into(),
-                message: msg.clone(),
-                retryable: false,
-            });
-            eprintln!("{tag}: {msg}");
-            return Err(ExitCode::RuntimeError);
+/// Load all filesystem-backed media attachments referenced by `stream` ahead of Sans-I/O encoding.
+pub fn resolve_stream_media(stream: &IrStream) -> Result<ResolvedMedia, TranslateError> {
+    let mut resolved = ResolvedMedia::new();
+    for media in required_media(&stream.messages) {
+        if !ALLOWED_MEDIA_MIMES.contains(&media.mime.as_str()) {
+            return Err(TranslateError::UnsupportedMime(media.mime.clone()));
         }
+        if media.path.starts_with("data:") {
+            continue;
+        }
+        let bytes = fs::read(&media.path).map_err(|source| TranslateError::MediaNotFound {
+            path: media.path.clone(),
+            source,
+        })?;
+        resolved.insert_bytes(&media.path, bytes);
+    }
+    Ok(resolved)
+}
+
+/// Encode a validated [`IrStream`] into an [`EncodedHttpRequest`] using local filesystem media.
+pub fn prepare_http_request(
+    dialect: Dialect,
+    env: &ProviderEnv,
+    stream: &IrStream,
+) -> Result<EncodedHttpRequest, TranslateError> {
+    let media = resolve_stream_media(stream)?;
+    let opts = EncodeOptions {
+        base_url: Some(&env.base_url),
+        api_key: Some(&env.api_key),
+        auth: None,
+        model: Some(&env.model),
+        session_id: env.session_id.as_deref(),
+        browser_direct: false,
+        extra_headers: Vec::new(),
     };
+    encode_ir_stream(dialect, stream, &opts, &media).map_err(|err| match err {
+        CodecError::MissingModel => TranslateError::MissingModel,
+        CodecError::UnsupportedMime(m) => TranslateError::UnsupportedMime(m),
+        CodecError::MediaNotFound { path } => TranslateError::MediaNotFound {
+            path,
+            source: io::Error::new(io::ErrorKind::NotFound, "media not resolved"),
+        },
+        CodecError::InvalidJson(msg) => TranslateError::Encode(msg),
+    })
+}
+
+/// Execute one prepared [`EncodedHttpRequest`] using a pooled `ureq::Agent` and stream decoded
+/// [`ProviderEvent`]s into `sink`.
+pub fn execute_encoded_with_agent<F>(
+    agent: &ureq::Agent,
+    dialect: Dialect,
+    timeout_sec: u64,
+    encoded: &EncodedHttpRequest,
+    mut sink: F,
+) -> ExitCode
+where
+    F: FnMut(&ProviderEvent),
+{
+    let tag = dialect.bin_name();
+    for warning in &encoded.warnings {
+        eprintln!("{tag}: warning: {warning}");
+    }
 
     let (connect, idle) = streaming_phase_timeouts(timeout_sec);
     let mut req = agent
-        .post(url)
+        .post(&encoded.url)
         .config()
         .timeout_global(None)
         .timeout_resolve(Some(connect))
@@ -335,20 +238,16 @@ where
         .timeout_per_read(Some(idle))
         .timeout_per_write(Some(idle))
         .http_status_as_error(false)
-        .build()
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
-    for (k, v) in extra_headers {
+        .build();
+    for (k, v) in &encoded.headers {
         req = req.header(k.as_str(), v.as_str());
     }
 
-    let response = match req.send(json_body.as_bytes()) {
+    let response = match req.send(encoded.body.as_bytes()) {
         Ok(resp) => resp,
         Err(err) => {
             let (code, retryable, exit) = match &err {
                 ureq::Error::Timeout(phase) => {
-                    // Only transient pre-request DNS/connect timeouts (capped at <=30s) retry;
-                    // full-budget send/TTFB/read timeouts fail fast with exit 124.
                     let can_retry =
                         matches!(phase, ureq::Timeout::Resolve | ureq::Timeout::Connect);
                     ("timeout", can_retry, ExitCode::TimeoutOrBudget)
@@ -362,7 +261,7 @@ where
                 retryable,
             });
             eprintln!("{tag}: {msg}");
-            return Err(exit);
+            return exit;
         }
     };
 
@@ -372,27 +271,118 @@ where
             .into_body()
             .read_to_string()
             .unwrap_or_else(|_| "<unreadable error body>".into());
-        let (code, retryable) = if status == 429 {
-            ("rate_limit", true)
-        } else if status == 408 || status == 529 || status >= 500 {
-            ("server_error", true)
-        } else if is_unsupported_media_error(status, &err_body, request_has_media) {
-            (ERROR_CODE_UNSUPPORTED_MEDIA, false)
-        } else {
-            ("client_error", false)
-        };
-        let snippet: String = err_body.chars().take(512).collect();
-        let msg = format!("HTTP {status}: {snippet}");
-        sink(&ProviderEvent::Error {
-            code: code.into(),
-            message: msg.clone(),
-            retryable,
-        });
-        eprintln!("{tag}: {msg}");
-        return Err(ExitCode::RuntimeError);
+        let ev = classify_http_error(status, &err_body, encoded.has_media);
+        if let ProviderEvent::Error { ref message, .. } = ev {
+            eprintln!("{tag}: {message}");
+        }
+        sink(&ev);
+        return ExitCode::RuntimeError;
     }
 
-    Ok(response)
+    let owned_headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+        })
+        .collect();
+    let header_refs: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let mut decoder = StreamDecoder::new(dialect);
+    let kind = decoder.on_response_headers(&header_refs);
+
+    if kind == ResponseKind::Json {
+        let raw = match response.into_body().read_to_string() {
+            Ok(s) => s,
+            Err(err) => return emit_body_read_error(tag, &err, &mut sink),
+        };
+        let mut events = Vec::new();
+        decoder.feed(raw.as_bytes(), &mut events);
+        decoder.finish(&mut events);
+        emit_decoded_events(tag, &events, &mut sink);
+        return if decoder.had_error() {
+            ExitCode::RuntimeError
+        } else {
+            ExitCode::Success
+        };
+    }
+
+    let heartbeat_interval = heartbeat_interval_for_timeout(timeout_sec);
+    let mut last_heartbeat = Instant::now();
+    let mut reader = response.into_body().into_reader();
+    let mut buf = [0u8; 4096];
+    let mut events = Vec::new();
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                events.clear();
+                decoder.finish(&mut events);
+                emit_decoded_events(tag, &events, &mut sink);
+                return if decoder.had_error() {
+                    ExitCode::RuntimeError
+                } else {
+                    ExitCode::Success
+                };
+            }
+            Ok(n) => {
+                events.clear();
+                let report = decoder.feed(&buf[..n], &mut events);
+                emit_decoded_events(tag, &events, &mut sink);
+                if report.terminated {
+                    return if report.had_error {
+                        ExitCode::RuntimeError
+                    } else {
+                        ExitCode::Success
+                    };
+                }
+                if report.frames_processed > 0
+                    && !heartbeat_interval.is_zero()
+                    && last_heartbeat.elapsed() >= heartbeat_interval
+                {
+                    sink(&ProviderEvent::Heartbeat);
+                    last_heartbeat = Instant::now();
+                }
+            }
+            Err(err) => {
+                if is_io_timeout(&err) {
+                    let msg = format!("SSE stream idle timeout: {err}");
+                    sink(&ProviderEvent::Error {
+                        code: "timeout".into(),
+                        message: msg.clone(),
+                        retryable: false,
+                    });
+                    eprintln!("{tag}: {msg}");
+                    return ExitCode::TimeoutOrBudget;
+                }
+                let msg = format!("SSE stream read error: {err}");
+                sink(&ProviderEvent::Error {
+                    code: "stream_interrupted".into(),
+                    message: msg.clone(),
+                    retryable: true,
+                });
+                eprintln!("{tag}: {msg}");
+                return ExitCode::RuntimeError;
+            }
+        }
+    }
+}
+
+fn emit_decoded_events<F>(tag: &str, events: &[ProviderEvent], sink: &mut F)
+where
+    F: FnMut(&ProviderEvent),
+{
+    for ev in events {
+        if let ProviderEvent::Error { message, .. } = ev {
+            eprintln!("{tag}: {message}");
+        }
+        sink(ev);
+    }
 }
 
 fn is_io_timeout(err: &io::Error) -> bool {
@@ -403,9 +393,7 @@ fn is_io_timeout(err: &io::Error) -> bool {
             .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
 }
 
-/// Emit a structured error when reading a non-streaming JSON body fails (distinguishing
-/// per-read idle timeouts from broken connections).
-pub fn emit_body_read_error<S>(tag: &str, err: &ureq::Error, sink: &mut S) -> ExitCode
+fn emit_body_read_error<S>(tag: &str, err: &ureq::Error, sink: &mut S) -> ExitCode
 where
     S: FnMut(&ProviderEvent),
 {
@@ -430,237 +418,26 @@ where
     }
 }
 
-/// Drive a standard Server-Sent Events (`text/event-stream`) line reader, invoking `on_frame`
-/// with `(event_name, joined_data)` for each complete SSE frame.
-///
-/// Returns `Ok(Some(code))` if `on_frame` terminated early, `Ok(None)` on clean EOF,
-/// `Err(ExitCode::TimeoutOrBudget)` on per-read idle timeout (emitting `timeout`),
-/// or `Err(ExitCode::RuntimeError)` on stream I/O error (emitting `stream_interrupted`).
-pub fn drive_sse_reader<R, F, S>(
-    tag: &str,
-    reader: R,
-    sink: &mut S,
-    on_frame: F,
-) -> Result<Option<ExitCode>, ExitCode>
-where
-    R: BufRead,
-    F: FnMut(&str, &str, &mut S) -> Option<ExitCode>,
-    S: FnMut(&ProviderEvent),
-{
-    drive_sse_reader_with_heartbeat(tag, reader, DEFAULT_SSE_HEARTBEAT_INTERVAL, sink, on_frame)
-}
-
-/// Variant of [`drive_sse_reader`] with a configurable throttled heartbeat interval emitted
-/// after complete SSE `data:` frames so long tool-call argument streams keep `anix-core` alive.
-pub fn drive_sse_reader_with_heartbeat<R, F, S>(
-    tag: &str,
-    mut reader: R,
-    heartbeat_interval: Duration,
-    sink: &mut S,
-    mut on_frame: F,
-) -> Result<Option<ExitCode>, ExitCode>
-where
-    R: BufRead,
-    F: FnMut(&str, &str, &mut S) -> Option<ExitCode>,
-    S: FnMut(&ProviderEvent),
-{
-    let mut line = String::new();
-    let mut event_name = String::new();
-    let mut data_lines: Vec<String> = Vec::new();
-    let mut last_heartbeat = Instant::now();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                if !data_lines.is_empty()
-                    && let Some(exit) = on_frame(&event_name, &data_lines.join("\n"), sink)
-                {
-                    return Ok(Some(exit));
-                }
-                return Ok(None);
-            }
-            Ok(_) => {
-                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed.is_empty() {
-                    if !data_lines.is_empty() {
-                        let data = data_lines.join("\n");
-                        let ev = std::mem::take(&mut event_name);
-                        data_lines.clear();
-                        if let Some(exit) = on_frame(&ev, &data, sink) {
-                            return Ok(Some(exit));
-                        }
-                        if !heartbeat_interval.is_zero()
-                            && last_heartbeat.elapsed() >= heartbeat_interval
-                        {
-                            sink(&ProviderEvent::Heartbeat);
-                            last_heartbeat = Instant::now();
-                        }
-                    } else {
-                        event_name.clear();
-                    }
-                    continue;
-                }
-
-                if trimmed.starts_with(':') {
-                    continue;
-                }
-                if let Some(rest) = trimmed.strip_prefix("event:") {
-                    event_name = rest.trim().to_owned();
-                } else if let Some(rest) = trimmed.strip_prefix("data:") {
-                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
-                }
-            }
-            Err(err) => {
-                if is_io_timeout(&err) {
-                    let msg = format!("SSE stream idle timeout: {err}");
-                    sink(&ProviderEvent::Error {
-                        code: "timeout".into(),
-                        message: msg.clone(),
-                        retryable: false,
-                    });
-                    eprintln!("{tag}: {msg}");
-                    return Err(ExitCode::TimeoutOrBudget);
-                }
-                let msg = format!("SSE stream read error: {err}");
-                sink(&ProviderEvent::Error {
-                    code: "stream_interrupted".into(),
-                    message: msg.clone(),
-                    retryable: true,
-                });
-                eprintln!("{tag}: {msg}");
-                return Err(ExitCode::RuntimeError);
-            }
-        }
-    }
-}
-
-/// Extract optional provider-reported USD cost from a raw upstream `usage` object.
-///
-/// Supports OpenRouter (`usage.cost`, plus BYOK `usage.cost_details.upstream_inference_cost`)
-/// and generic `usage.total_cost`. Returns `None` if absent or invalid; never computes cost.
-pub fn parse_optional_cost(usage: &Value) -> Option<f64> {
-    let valid = |v: &Value| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
-    let direct = usage.get("cost").and_then(valid);
-    let upstream = usage
-        .get("cost_details")
-        .and_then(|d| d.get("upstream_inference_cost"))
-        .and_then(valid);
-    match (direct, upstream) {
-        (Some(c), _) if c > 0.0 => Some(c),
-        (Some(0.0), Some(u)) if u > 0.0 => Some(u),
-        (Some(c), _) => Some(c),
-        (None, Some(u)) => Some(u),
-        (None, None) => usage.get("total_cost").and_then(valid),
-    }
-}
-
-/// Standardized per-1M-token USD pricing discovered from upstream `/models` responses.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelPricing {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write: Option<f64>,
-}
-
-impl ModelPricing {
-    pub fn is_empty(&self) -> bool {
-        self.input.is_none()
-            && self.output.is_none()
-            && self.cache_read.is_none()
-            && self.cache_write.is_none()
-    }
-}
-
-/// Standardized model descriptor emitted by `anix-provider --list-models`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ListedModel {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_length: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ModelPricing>,
-}
-
-/// Resolve the upstream `/models` discovery URL for a dialect and configured `base_url`.
-pub fn models_endpoint_url(dialect: Dialect, base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    match dialect {
-        Dialect::Anthropic => {
-            let root = trimmed
-                .strip_suffix("/messages")
-                .or_else(|| trimmed.strip_suffix("/models"))
-                .unwrap_or(trimmed);
-            if root.ends_with("/v1") {
-                format!("{root}/models")
-            } else {
-                format!("{root}/v1/models")
-            }
-        }
-        Dialect::OpenAiCompat | Dialect::OpenAiResponses => {
-            if trimmed.ends_with("/models") {
-                trimmed.to_owned()
-            } else {
-                let root = trimmed
-                    .strip_suffix("/chat/completions")
-                    .or_else(|| trimmed.strip_suffix("/responses"))
-                    .or_else(|| trimmed.strip_suffix("/messages"))
-                    .unwrap_or(trimmed);
-                format!("{root}/models")
-            }
-        }
-    }
-}
-
-/// Strip URL query parameters and redact any API key occurrence before reporting errors.
-pub fn sanitize_error_text(raw: &str, api_key: &str) -> String {
-    let mut out = raw.to_owned();
-    if !api_key.trim().is_empty() {
-        out = out.replace(api_key.trim(), "[REDACTED]");
-    }
-    // Strip any `?key=...` / `&key=...` / `token=...` query fragments.
-    if let Some(q) = out.find("?key=") {
-        let end = out[q..]
-            .find(char::is_whitespace)
-            .map(|off| q + off)
-            .unwrap_or(out.len());
-        out.replace_range(q..end, "?key=[REDACTED]");
-    }
-    out
-}
-
 /// Fetch and standardize available models from the upstream `/models` endpoint.
 pub fn fetch_models_http(dialect: Dialect, env: &ProviderEnv) -> Result<Vec<ListedModel>, String> {
-    let url = models_endpoint_url(dialect, &env.base_url);
-    let safe_url = url.split('?').next().unwrap_or(&url);
+    let encoded = encode_models_request(
+        dialect,
+        Some(&env.base_url),
+        Auth::for_dialect(dialect, &env.api_key),
+        false,
+    );
+    let safe_url = encoded.url.split('?').next().unwrap_or(&encoded.url);
     let timeout = env.timeout_sec.clamp(1, 30);
     let agent = build_http_agent(timeout);
 
     let mut req = agent
-        .get(&url)
+        .get(&encoded.url)
         .config()
         .timeout_global(Some(Duration::from_secs(timeout)))
         .http_status_as_error(false)
-        .build()
-        .header("Accept", "application/json");
-
-    match dialect {
-        Dialect::Anthropic => {
-            req = req.header("anthropic-version", "2023-06-01");
-            if !env.api_key.trim().is_empty() {
-                req = req.header("x-api-key", env.api_key.trim());
-            }
-        }
-        Dialect::OpenAiCompat | Dialect::OpenAiResponses => {
-            if !env.api_key.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", env.api_key.trim()));
-            }
-        }
+        .build();
+    for (k, v) in &encoded.headers {
+        req = req.header(k.as_str(), v.as_str());
     }
 
     let response = req.call().map_err(|err| {
@@ -679,187 +456,10 @@ pub fn fetch_models_http(dialect: Dialect, env: &ProviderEnv) -> Result<Vec<List
         return Err(sanitize_error_text(&msg, &env.api_key));
     }
 
-    let parsed: Value = serde_json::from_str(&body_text).map_err(|err| {
+    decode_models_response(&body_text).map_err(|err| {
         sanitize_error_text(
             &format!("invalid JSON from {safe_url}: {err}"),
             &env.api_key,
         )
-    })?;
-    Ok(parse_models_response(&parsed))
-}
-
-/// Parse standardized [`ListedModel`] entries from OpenAI / Anthropic / OpenRouter / LiteLLM `/models` JSON.
-pub fn parse_models_response(raw: &Value) -> Vec<ListedModel> {
-    let items = raw
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| raw.get("models").and_then(Value::as_array))
-        .or_else(|| raw.as_array());
-    let Some(arr) = items else {
-        return Vec::new();
-    };
-
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("name").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if !seen.insert(id.to_owned()) {
-            continue;
-        }
-        let context_length = item
-            .get("context_length")
-            .and_then(Value::as_u64)
-            .or_else(|| item.get("context_window").and_then(Value::as_u64))
-            .or_else(|| {
-                item.get("top_provider")
-                    .and_then(|tp| tp.get("context_length"))
-                    .and_then(Value::as_u64)
-            });
-        let pricing = parse_model_pricing(item);
-        out.push(ListedModel {
-            id: id.to_owned(),
-            context_length,
-            pricing,
-        });
-    }
-    out
-}
-
-fn parse_per_token_to_per_mtok(val: &Value) -> Option<f64> {
-    let per_tok = match val {
-        Value::Number(n) => n.as_f64()?,
-        Value::String(s) => s.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    if !per_tok.is_finite() || per_tok < 0.0 {
-        return None;
-    }
-    // Round to 6 decimal places in USD/1M to avoid IEEE float noise like 3.0000000000000004.
-    let per_mtok = (per_tok * 1_000_000.0 * 1_000_000.0).round() / 1_000_000.0;
-    Some(per_mtok)
-}
-
-fn parse_model_pricing(item: &Value) -> Option<ModelPricing> {
-    let mut p = ModelPricing::default();
-    if let Some(obj) = item.get("pricing").and_then(Value::as_object) {
-        p.input = obj
-            .get("prompt")
-            .or_else(|| obj.get("input"))
-            .and_then(parse_per_token_to_per_mtok);
-        p.output = obj
-            .get("completion")
-            .or_else(|| obj.get("output"))
-            .and_then(parse_per_token_to_per_mtok);
-        p.cache_read = obj
-            .get("input_cache_read")
-            .or_else(|| obj.get("cache_read"))
-            .and_then(parse_per_token_to_per_mtok);
-        p.cache_write = obj
-            .get("input_cache_write")
-            .or_else(|| obj.get("cache_write"))
-            .and_then(parse_per_token_to_per_mtok);
-    }
-    if p.input.is_none() {
-        p.input = item
-            .get("input_cost_per_token")
-            .and_then(parse_per_token_to_per_mtok);
-    }
-    if p.output.is_none() {
-        p.output = item
-            .get("output_cost_per_token")
-            .and_then(parse_per_token_to_per_mtok);
-    }
-    if p.cache_read.is_none() {
-        p.cache_read = item
-            .get("cache_read_input_token_cost")
-            .and_then(parse_per_token_to_per_mtok);
-    }
-    if p.cache_write.is_none() {
-        p.cache_write = item
-            .get("cache_creation_input_token_cost")
-            .and_then(parse_per_token_to_per_mtok);
-    }
-    if p.is_empty() { None } else { Some(p) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_openrouter_models_pricing_and_context_length() {
-        let raw = json!({
-            "data": [
-                {
-                    "id": "anthropic/claude-sonnet-4.5",
-                    "context_length": 200000,
-                    "pricing": {
-                        "prompt": "0.000003",
-                        "completion": "0.000015",
-                        "input_cache_read": "0.0000003",
-                        "input_cache_write": "0.00000375"
-                    }
-                },
-                {
-                    "id": "openrouter/auto",
-                    "pricing": { "prompt": "-1", "completion": "-1" }
-                }
-            ]
-        });
-        let models = parse_models_response(&raw);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "anthropic/claude-sonnet-4.5");
-        assert_eq!(models[0].context_length, Some(200_000));
-        let pr = models[0].pricing.as_ref().expect("pricing");
-        assert_eq!(pr.input, Some(3.0));
-        assert_eq!(pr.output, Some(15.0));
-        assert_eq!(pr.cache_read, Some(0.3));
-        assert_eq!(pr.cache_write, Some(3.75));
-        assert!(models[1].pricing.is_none());
-    }
-
-    #[test]
-    fn resolves_models_endpoint_urls_and_redacts_keys() {
-        assert_eq!(
-            models_endpoint_url(Dialect::OpenAiCompat, "https://api.openai.com/v1"),
-            "https://api.openai.com/v1/models"
-        );
-        assert_eq!(
-            models_endpoint_url(Dialect::OpenAiResponses, "https://x.io/v1/responses"),
-            "https://x.io/v1/models"
-        );
-        assert_eq!(
-            models_endpoint_url(Dialect::Anthropic, "https://api.anthropic.com"),
-            "https://api.anthropic.com/v1/models"
-        );
-        assert_eq!(
-            models_endpoint_url(Dialect::Anthropic, "https://api.anthropic.com/v1"),
-            "https://api.anthropic.com/v1/models"
-        );
-        assert_eq!(
-            sanitize_error_text("failed sk-secret-123 ?key=abc foo", "sk-secret-123"),
-            "failed [REDACTED] ?key=[REDACTED] foo"
-        );
-    }
-
-    #[test]
-    fn parses_optional_usage_cost_including_byok_upstream() {
-        assert_eq!(parse_optional_cost(&json!({"cost": 0.042})), Some(0.042));
-        assert_eq!(
-            parse_optional_cost(&json!({
-                "cost": 0.0,
-                "cost_details": { "upstream_inference_cost": 0.015 }
-            })),
-            Some(0.015)
-        );
-        assert_eq!(parse_optional_cost(&json!({"cost": -1.0})), None);
-    }
+    })
 }

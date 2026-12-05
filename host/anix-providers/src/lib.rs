@@ -1,155 +1,54 @@
 //! Unified stateless Canonical IR v1 Provider adapter (`anix-provider`, Section 9.2).
 //!
-//! Dispatches to built-in HTTP/SSE protocol dialects using POSIX BusyBox `argv[0]`
-//! symlink names (with optional CLI subcommand / `--dialect` / `ANIX_PROVIDER_DIALECT`
-//! fallback):
+//! Thin `ureq` + filesystem CLI driver around [`anix_llm_codec`]. Dispatches to built-in
+//! HTTP/SSE protocol dialects using POSIX BusyBox `argv[0]` symlink names (with optional CLI
+//! subcommand / `--dialect` / `ANIX_PROVIDER_DIALECT` fallback):
 //! - `anix-provider-openai-responses` → OpenAI Responses API (`/v1/responses`)
 //! - `anix-provider-openai-compat` → OpenAI-compatible Chat Completions API (`/v1/chat/completions`)
 //! - `anix-provider-anthropic` → Anthropic Messages API (`/v1/messages`)
 
-pub mod anthropic;
 pub mod common;
-pub mod openai_compat;
-pub mod openai_responses;
 
-use std::path::Path;
+pub use anix_llm_codec::{Dialect, ListedModel, ModelPricing};
 
 use anix_proto::exit_code::ExitCode;
 use anix_proto::ir::IrStream;
 
-use crate::common::{ProviderEnv, TranslateError};
+use crate::common::{
+    ProviderEnv, TranslateError, build_http_agent, emit_event, execute_encoded_with_agent,
+    fetch_models_http, prepare_http_request,
+};
 
-/// Built-in HTTP/SSE wire protocol dialects supported by `anix-provider`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    OpenAiResponses,
-    OpenAiCompat,
-    Anthropic,
+/// Execute one stateless streaming HTTP request and emit `ProviderEvent` JSONL to `stdout`.
+pub fn execute_streaming(
+    dialect: Dialect,
+    env: &ProviderEnv,
+    stream: &IrStream,
+) -> Result<ExitCode, TranslateError> {
+    let agent = build_http_agent(env.timeout_sec);
+    execute_streaming_with_agent(dialect, &agent, env, stream)
 }
 
-impl Dialect {
-    /// All built-in dialects in canonical order.
-    pub const ALL: &'static [Self] = &[Self::OpenAiResponses, Self::OpenAiCompat, Self::Anthropic];
+/// Execute one streaming HTTP request reusing a pooled `ureq::Agent` (coprocess mode).
+pub fn execute_streaming_with_agent(
+    dialect: Dialect,
+    agent: &ureq::Agent,
+    env: &ProviderEnv,
+    stream: &IrStream,
+) -> Result<ExitCode, TranslateError> {
+    let encoded = prepare_http_request(dialect, env, stream)?;
+    Ok(execute_encoded_with_agent(
+        agent,
+        dialect,
+        env.timeout_sec,
+        &encoded,
+        emit_event,
+    ))
+}
 
-    /// Short canonical dialect identifier (matches `[providers.<name>]`).
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::OpenAiResponses => "openai-responses",
-            Self::OpenAiCompat => "openai-compat",
-            Self::Anthropic => "anthropic",
-        }
-    }
-
-    /// BusyBox symlink binary name (`anix-provider-<dialect>`).
-    pub const fn bin_name(self) -> &'static str {
-        match self {
-            Self::OpenAiResponses => "anix-provider-openai-responses",
-            Self::OpenAiCompat => "anix-provider-openai-compat",
-            Self::Anthropic => "anix-provider-anthropic",
-        }
-    }
-
-    /// Default upstream API base URL when `ANIX_PROVIDER_BASE_URL` is unset/empty.
-    pub const fn default_base_url(self) -> &'static str {
-        match self {
-            Self::OpenAiResponses | Self::OpenAiCompat => "https://api.openai.com/v1",
-            Self::Anthropic => "https://api.anthropic.com",
-        }
-    }
-
-    /// Parse a dialect name or BusyBox symlink basename (`anix-provider-<dialect>`).
-    pub fn from_name(raw: &str) -> Option<Self> {
-        let base = Path::new(raw)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(raw);
-        let stripped = base
-            .strip_suffix(".exe")
-            .unwrap_or(base)
-            .strip_prefix("anix-provider-")
-            .unwrap_or(base);
-        match stripped {
-            "openai-responses" => Some(Self::OpenAiResponses),
-            "openai-compat" => Some(Self::OpenAiCompat),
-            "anthropic" => Some(Self::Anthropic),
-            _ => None,
-        }
-    }
-
-    /// Build the upstream HTTP request body from a validated Canonical IR v1 stream.
-    pub fn build_request(
-        self,
-        stream: &IrStream,
-        model: &str,
-    ) -> Result<serde_json::Value, TranslateError> {
-        self.build_request_with_session(stream, model, None)
-    }
-
-    /// Build the upstream HTTP request body with optional session routing affinity ID (v1.1.1 §9.2).
-    pub fn build_request_with_session(
-        self,
-        stream: &IrStream,
-        model: &str,
-        session_id: Option<&str>,
-    ) -> Result<serde_json::Value, TranslateError> {
-        match self {
-            Self::OpenAiResponses => {
-                openai_responses::build_request_with_session(stream, model, session_id)
-            }
-            Self::OpenAiCompat => {
-                openai_compat::build_request_with_session(stream, model, session_id)
-            }
-            Self::Anthropic => anthropic::build_request(stream, model),
-        }
-    }
-
-    /// Execute one stateless streaming HTTP request and emit `ProviderEvent` JSONL to `stdout`.
-    pub fn execute_streaming(
-        self,
-        env: &ProviderEnv,
-        stream: &IrStream,
-        body: &serde_json::Value,
-    ) -> ExitCode {
-        let agent = common::build_http_agent(env.timeout_sec);
-        self.execute_streaming_with_agent(&agent, env, stream, body)
-    }
-
-    /// Execute one streaming HTTP request reusing a pooled `ureq::Agent` (coprocess mode).
-    pub fn execute_streaming_with_agent(
-        self,
-        agent: &ureq::Agent,
-        env: &ProviderEnv,
-        stream: &IrStream,
-        body: &serde_json::Value,
-    ) -> ExitCode {
-        match self {
-            Self::OpenAiResponses => openai_responses::execute_streaming_with_agent(
-                agent,
-                env,
-                stream,
-                body,
-                common::emit_event,
-            ),
-            Self::OpenAiCompat => openai_compat::execute_streaming_with_agent(
-                agent,
-                env,
-                stream,
-                body,
-                common::emit_event,
-            ),
-            Self::Anthropic => anthropic::execute_streaming_with_agent(
-                agent,
-                env,
-                stream,
-                body,
-                common::emit_event,
-            ),
-        }
-    }
-    /// Fetch and standardize available models from the upstream `/models` endpoint.
-    pub fn list_models(self, env: &ProviderEnv) -> Result<Vec<common::ListedModel>, String> {
-        common::fetch_models_http(self, env)
-    }
+/// Fetch and standardize available models from the upstream `/models` endpoint.
+pub fn list_models(dialect: Dialect, env: &ProviderEnv) -> Result<Vec<ListedModel>, String> {
+    fetch_models_http(dialect, env)
 }
 
 /// Parsed CLI invocation outcome for `anix-provider`.

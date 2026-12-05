@@ -20,9 +20,8 @@ default = ["tls"]
 tls = ["ureq/rustls"]
 
 [dependencies]
-base64.workspace = true
+anix-llm-codec.workspace = true
 anix-proto.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq.workspace = true

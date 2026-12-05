@@ -1,0 +1,23 @@
+[package]
+name = "anix-llm-codec"
+description = "Pure no_std Sans-I/O HTTP/SSE wire protocol codec for OpenAI Responses, OpenAI Compat, and Anthropic Messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["anix-proto/std", "serde/std", "serde_json/std", "thiserror/std"]
+
+[dependencies]
+anix-proto = { workspace = true, default-features = false }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

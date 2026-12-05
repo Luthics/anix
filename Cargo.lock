@@ -39,6 +39,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anix-llm-codec"
+version = "0.0.13"
+dependencies = [
+ "anix-proto",
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "anix-os"
 version = "0.0.13"
 dependencies = [
@@ -61,10 +72,9 @@ dependencies = [
 name = "anix-providers"
 version = "0.0.13"
 dependencies = [
+ "anix-llm-codec",
  "anix-os",
  "anix-proto",
- "base64 0.22.1",
- "serde",
  "serde_json",
  "thiserror",
  "ureq",

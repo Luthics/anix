@@ -4,6 +4,7 @@ members = [
     "core/anix-proto",
     "core/anix-kernel",
     "core/anix-transport",
+    "codecs/anix-llm-codec",
     "host/anix-os",
     "host/anix-core",
     "host/msh",
@@ -24,8 +25,9 @@ authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 anix-proto = { path = "core/anix-proto" }
 anix-kernel = { path = "core/anix-kernel" }
 anix-transport = { path = "core/anix-transport" }
+anix-llm-codec = { path = "codecs/anix-llm-codec" }
 anix-os = { path = "host/anix-os" }
-base64 = "0.22"
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc = "0.2"
