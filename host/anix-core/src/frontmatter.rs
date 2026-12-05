@@ -74,7 +74,6 @@ impl CompactThreshold {
 #[derive(Debug, Clone, Default)]
 pub struct AgentFrontmatter {
     pub name: Option<String>,
-    pub provider: Option<String>,
     pub model: Option<String>,
     pub shell: Option<String>,
     pub tool_name: Option<String>,
@@ -195,16 +194,6 @@ fn parse_yaml_frontmatter(yaml_block: &str) -> Result<AgentFrontmatter, Frontmat
                 let s = expect_string("name", v)?;
                 validate_agent_name(&s)?;
                 fm.name = Some(s);
-            }
-            "provider" => {
-                let s = expect_string("provider", v)?;
-                if s.trim().is_empty() {
-                    return Err(FrontmatterError::InvalidValue {
-                        field: "provider",
-                        reason: "must not be empty".into(),
-                    });
-                }
-                fm.provider = Some(s);
             }
             "model" => {
                 let s = expect_string("model", v)?;

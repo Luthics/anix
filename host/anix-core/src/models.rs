@@ -61,9 +61,9 @@ pub struct ProviderModelsReport {
 pub struct ModelsCatalogOutput {
     pub schema: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, Vec<String>>,
     pub providers: Vec<ProviderModelsReport>,
 }
 
@@ -118,11 +118,13 @@ pub fn run(
         return ExitCode::UsageError;
     }
 
-    let (default_provider, default_model) = resolve_default_provider_and_model(
-        file_cfg.defaults.provider.as_deref(),
-        file_cfg.defaults.model.as_deref(),
-        &providers,
-    );
+    let default_model = file_cfg
+        .defaults
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let target_names: Vec<String> = if let Some(filter) = provider_filter {
         let name = filter.trim();
@@ -163,8 +165,8 @@ pub fn run(
 
     let catalog = ModelsCatalogOutput {
         schema: MODELS_SCHEMA_VERSION,
-        default_provider,
         default_model,
+        routes: file_cfg.routes,
         providers: reports,
     };
 
@@ -177,6 +179,11 @@ pub fn run(
             }
         }
     } else {
+        if provider_filter.is_none() && !catalog.routes.is_empty() {
+            for (alias, targets) in &catalog.routes {
+                println!("{alias}  (route -> {})", targets.join(" | "));
+            }
+        }
         for report in &catalog.providers {
             if !report.ok
                 && let Some(ref err) = report.error
@@ -207,36 +214,6 @@ pub fn run(
 
     // Per contract: partial provider errors are reported per-provider inside the payload and exit 0.
     ExitCode::Success
-}
-
-fn resolve_default_provider_and_model(
-    cfg_provider: Option<&str>,
-    cfg_model: Option<&str>,
-    providers: &BTreeMap<String, ProviderConfig>,
-) -> (Option<String>, Option<String>) {
-    let mut prov = cfg_provider
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let mut model = cfg_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    if let Some(ref raw_m) = model
-        && let Some((prefix, rest)) = raw_m.split_once('/')
-        && providers.contains_key(prefix)
-        && !rest.trim().is_empty()
-    {
-        if prov.is_none() {
-            prov = Some(prefix.to_owned());
-        }
-        model = Some(rest.trim().to_owned());
-    }
-    if prov.is_none() {
-        prov = Some("openai-responses".to_owned());
-    }
-    (prov, model)
 }
 
 fn discover_for_provider(

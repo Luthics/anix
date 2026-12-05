@@ -226,8 +226,7 @@ try {
     if (-not (Test-Path $configPath)) {
         $starterConfig = @"
 [defaults]
-provider = "openai-responses"
-model = "deepseek-v4.1-flash"
+model = "openai-responses/deepseek-v4.1-flash"
 shell = "msh"
 max_turns = 100
 max_tokens = 256000

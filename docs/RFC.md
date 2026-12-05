@@ -84,7 +84,7 @@ anix --version
 * `-c, --context <FILE>`：指定持久化 Tree WAL JSONL 文件路径；传空串 `""` 强制无状态纯内存运行。
 * `--leaf <ID>`：仅配合 `-c <FILE>` 使用；从指定历史 WAL 节点 `id`（`uint64 >= 1`）原地分叉续跑，缺省沿用文件末尾有效叶节点。
 * `--lock-wait[=<SEC>]`：打开 WAL 获取 `flock(LOCK_EX)` 冲突时阻塞等待而非立即退出 `1`；省略秒数时无限等待（可被 `SIGINT`/`SIGTERM` 中断），指定秒数超时未获锁以退出码 `124` 退出。
-* `--provider <NAME>` / `--model <ID>` / `--shell <CMD|none>`（支持带参包装链，如 `"anix-approve -- msh"`；`none` 禁用工具进入纯文本模式）。
+* `--model <REF>` / `--shell <CMD|none>`（`<REF>` 为具体目标 `<provider>/<model>` 或 `[routes]` 中定义的路由别名；`--shell` 支持带参包装链，如 `"anix-approve -- msh"`，`none` 禁用工具进入纯文本模式）。
 * `-o, --output <reply|explicit|none>`：声明 `fd 1`（`stdout`）唯一静态输出契约（默认 `reply`，见 §4.1）。
 * `--max-turns <N>` / `--max-tokens <N>` / `--max-output-tokens <N>` / `--compact-threshold <VAL>` / `--no-compact`
 * `--param <KEY=VALUE>`：透传给 Provider 的额外模型参数（可重复指定；值优先按 JSON 字面量解析，否则作为字符串）。
@@ -109,8 +109,7 @@ anix --version
 #!/usr/bin/env anix
 ---
 name: security-auditor
-provider: openai-responses
-model: deepseek-v4.1-flash
+model: openai-responses/deepseek-v4.1-flash
 shell: anix-approve -- msh
 output: reply
 max_turns: 15
@@ -126,8 +125,7 @@ stderr: auto
 | 字段 | 类型 | 默认值 | 确定性约束 |
 | :--- | :--- | :--- | :--- |
 | `name` | string | 文件名（去后缀） | 仅允许 `[a-zA-Z0-9._-]`；用于 Trace 与日志标识。 |
-| `provider` | string | 全局 `defaults.provider` | 必须匹配配置文件中已定义的 `[providers.<name>]`。 |
-| `model` | string | 全局 `defaults.model` | 非空字符串，传给 Provider 驱动。 |
+| `model` | string | 全局 `defaults.model` | 非空 `ModelRef`：含 `/` 表示钉死的 `<provider>/<model>` 目标（按首个 `/` 切分）；不含 `/` 表示 `[routes]` 中定义的有序回退路由别名。 |
 | `shell` | string | `"msh"` | 能力轴：可执行命令（可含包装器参数链，如 `"anix-approve -- msh"`），或字面量 `"none"`（禁用工具，`tools: []`）。 |
 | `tool_name` | string | `"shell"` | 暴露给模型的 Shell 工具名称（仅允许 `[a-zA-Z0-9_-]`；不得在内核硬编码具体发行版外壳名）。 |
 | `output` | enum | `"reply"` | 契约轴：仅允许 `reply` \| `explicit` \| `none`，静态声明 `fd 1`（`stdout`）唯一写者（见 §4.1）。 |
@@ -146,7 +144,7 @@ stderr: auto
 
 标准环境变量映射：
 
-* `ANIX_CONFIG`、`ANIX_HOOKS_DIR`、`ANIX_PROVIDER`、`ANIX_MODEL`、`ANIX_SHELL`、`ANIX_OUTPUT`、`ANIX_MAX_TURNS`、`ANIX_MAX_TOKENS`、`ANIX_MAX_OUTPUT_TOKENS`、`ANIX_COMPACT_THRESHOLD`、`ANIX_STDERR`、`ANIX_LOG`、`ANIX_TRACE_FD`、`ANIX_TRACE_LEVEL`、`ANIX_CONTEXT`、`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`。
+* `ANIX_CONFIG`、`ANIX_HOOKS_DIR`、`ANIX_MODEL`、`ANIX_SHELL`、`ANIX_OUTPUT`、`ANIX_MAX_TURNS`、`ANIX_MAX_TOKENS`、`ANIX_MAX_OUTPUT_TOKENS`、`ANIX_COMPACT_THRESHOLD`、`ANIX_STDERR`、`ANIX_LOG`、`ANIX_TRACE_FD`、`ANIX_TRACE_LEVEL`、`ANIX_CONTEXT`、`ANIX_LEAF`、`ANIX_IDLE_TIMEOUT`。
 * **`ANIX_INBOX` 永不作为自身配置读取（硬铁律）**：`ANIX_INBOX` 仅由运行在 `--inbox` 模式的父 `anix` 主动注入给 Shell 子进程作为回流投递地址；任何 `anix` 进程启动时 **严禁（MUST NOT）** 将 `ANIX_INBOX` 解析为自身的 `--inbox` 目录。
 * **空串覆盖规则**：`ANIX_CONTEXT=""` 或 `-c ""` 必须覆盖 Frontmatter 中的 `context`，强制本次运行无状态。
 * **启动期静态校验（Fail-Fast）**：在配置合并完成后、打开/写入 WAL 之前执行确定性校验，违规立即向 `fd 2` 报错并以退出码 **`2`** 退出：
@@ -337,8 +335,7 @@ Maildir 是 `anix-core` 唯一的进程间通信与唤醒原语。
 
 ```toml
 [defaults]
-provider = "openai-responses"
-model = "deepseek-v4.1-flash"
+model = "openai-responses/deepseek-v4.1-flash" # `<provider>/<model>` 或 `[routes]` 路由别名
 shell = "msh"
 tool_name = "shell"
 max_turns = 20
@@ -347,6 +344,10 @@ max_output_tokens = 0
 compact_threshold = 0.8
 output = "reply"
 stderr = "auto"
+
+# 可选：命名有序回退路由表（每项必须为含 `/` 的具体 `<provider>/<model>`，禁止嵌套别名）
+[routes]
+# fast = ["openai-responses/deepseek-v4.1-flash", "openrouter/deepseek/deepseek-v4.1-flash"]
 
 [providers.openai-responses]
 bin = "anix-provider"
@@ -358,8 +359,7 @@ timeout_sec = 120
 params = {}
 
 [compact]
-# provider = "openai-responses"
-# model = "deepseek-v4.1-flash"
+# model = "fast" # `<provider>/<model>` 或 `[routes]` 路由别名；缺省沿用当前会话目标
 # prompt = "..."
 # prompt_file = "~/.config/anix/compact.prompt.md"
 # bin = ""

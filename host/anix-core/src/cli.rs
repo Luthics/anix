@@ -59,10 +59,8 @@ pub struct Cli {
     )]
     pub lock_wait: Option<String>,
 
-    #[arg(long = "provider")]
-    pub provider: Option<String>,
-
-    #[arg(long = "model")]
+    /// Model target (`<provider>/<model>`) or route alias defined in `[routes]`.
+    #[arg(long = "model", value_name = "REF")]
     pub model: Option<String>,
 
     /// Shell executable or wrapper chain (e.g. `msh`, `anix-approve -- msh`, or `none`).

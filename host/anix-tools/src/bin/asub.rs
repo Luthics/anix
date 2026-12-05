@@ -27,8 +27,7 @@ Options:
   --fork                    Fork active parent WAL (`$ANIX_WAL` @ `$ANIX_LEAF`) into an isolated child branch
   --async                   Run detached in background, register a hold lease, and notify `$ANIX_INBOX` on exit
   -a, --agent <NAME|PATH>   Agent script path or name under `~/.config/anix/agents/` (defaults to `$ANIX_AGENT`)
-  -m, --model <PROV/MODEL>  Override model (`provider/model` or bare model; defaults to `$ANIX_SELF_MODEL`)
-  -p, --provider <NAME>     Override provider name explicitly
+  -m, --model <REF>         Override model (`<provider>/<model>` or route alias; defaults to `$ANIX_SELF_MODEL`)
   --config <FILE>           Explicit `config.toml` (defaults to `$ANIX_SELF_CONFIG`)
   --shell <SPEC>            Override shell (`none` for pure-text; cannot bypass parent `approve-wrap`)
   --cwd <DIR>               Working directory for the sub-agent
@@ -44,7 +43,6 @@ struct CliOpts {
     is_async: bool,
     agent: Option<String>,
     model: Option<String>,
-    provider: Option<String>,
     config: Option<PathBuf>,
     shell: Option<String>,
     cwd: Option<PathBuf>,
@@ -99,12 +97,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliOpts>, String> {
                 "-m" | "--model" => {
                     let val = args.get(i + 1).ok_or("missing value for --model")?;
                     opts.model = Some(val.clone());
-                    i += 2;
-                    continue;
-                }
-                "-p" | "--provider" => {
-                    let val = args.get(i + 1).ok_or("missing value for --provider")?;
-                    opts.provider = Some(val.clone());
                     i += 2;
                     continue;
                 }
@@ -310,14 +302,9 @@ fn main() -> StdExitCode {
     if let Some(ref cfg) = effective_config {
         cmd.args(["--config", &cfg.display().to_string()]);
     }
-    if let Some(ref prov) = opts.provider {
-        cmd.args(["--provider", prov]);
-    }
     if let Some(ref model) = opts.model {
         cmd.args(["--model", model]);
-    } else if opts.provider.is_none()
-        && let Some(ref inh) = inherited_model
-    {
+    } else if let Some(ref inh) = inherited_model {
         cmd.args(["--model", inh]);
     }
     if let Some(ref sh) = effective_shell {

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::config::{
     AgentPaths, ApiKeySource, ProviderConfig, default_providers, load_config_file, merge_providers,
-    split_shell_words,
+    parse_routes, resolve_model_ref, split_shell_words,
 };
 use crate::platform;
 use crate::strict_modes;
@@ -174,16 +174,32 @@ fn check_config(config_file: &Path, must_exist: bool) -> (Option<ProviderConfig>
     };
 
     let default_shell = file_cfg.defaults.shell.clone();
-    let default_prov_name = file_cfg
-        .defaults
-        .provider
-        .unwrap_or_else(|| "openai-responses".into());
 
     let mut provs = default_providers();
     if let Err(err) = merge_providers(&mut provs, &file_cfg.providers) {
         eprintln!("[FAIL] 2. provider config invalid: {err}");
         return (None, default_shell);
     }
+
+    let routes = match parse_routes(&file_cfg.routes, &provs) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[FAIL] 2. route config invalid: {err}");
+            return (None, default_shell);
+        }
+    };
+
+    let default_prov_name = if let Some(ref model_ref) = file_cfg.defaults.model {
+        match resolve_model_ref(model_ref, &routes, &provs) {
+            Ok(targets) => targets[0].provider.clone(),
+            Err(err) => {
+                eprintln!("[FAIL] 2. [defaults].model invalid: {err}");
+                return (None, default_shell);
+            }
+        }
+    } else {
+        "openai-responses".into()
+    };
 
     let Some(prov) = provs.get(&default_prov_name) else {
         eprintln!("[FAIL] 2. default provider `{default_prov_name}` not found in [providers.*]");

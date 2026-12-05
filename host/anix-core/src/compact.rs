@@ -440,25 +440,6 @@ fn run_builtin_compactor(
     stderr_tracker: &StderrTracker,
     tracer: &mut Tracer,
 ) -> Result<(String, Option<TokenUsage>), CompactError> {
-    let provider_name = cfg.compact.provider.as_deref().unwrap_or(&cfg.provider);
-    let provider_cfg = cfg.providers.get(provider_name).ok_or_else(|| {
-        CompactError::Failed(format!(
-            "[compact].provider `{provider_name}` is not defined in [providers.{provider_name}]"
-        ))
-    })?;
-    let model = cfg.compact.model.as_deref().unwrap_or(&cfg.model);
-
-    if provider_name != cfg.provider {
-        for msg in &mut compact_ir.messages {
-            if let IrMessage::Assistant {
-                provider_opaque, ..
-            } = msg
-            {
-                *provider_opaque = None;
-            }
-        }
-    }
-
     let prompt = if let Some(ref inline) = cfg.compact.prompt {
         inline.clone()
     } else if let Some(ref file) = cfg.compact.prompt_file {
@@ -481,13 +462,12 @@ fn run_builtin_compactor(
         .unwrap_or(1);
     compact_ir.messages.push(IrMessage::user(next_tid, prompt));
 
-    let res = provider::invoke_provider(
-        provider_cfg,
-        model,
+    let (res, _serving_target) = provider::invoke_route(
+        cfg.compact_model_ref(),
+        cfg.compact_targets(),
+        cfg,
         session_id,
         &compact_ir,
-        &cfg.paths,
-        cfg.stderr,
         false,
         provider::TextStreamMode::Silent,
         signals,

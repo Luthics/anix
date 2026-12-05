@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 use anix_kernel::ProviderTurn;
 pub use anix_kernel::ProviderTurnResult;
 use anix_proto::exit_code::ExitCode;
-use anix_proto::ir::{IrStream, StderrMode};
+use anix_proto::ir::{IrMessage, IrStream, StderrMode};
 use anix_proto::provider::{ProviderEvent, ProviderMode, ProviderRequestEnvelope, TokenUsage};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::config::{AgentPaths, ProviderConfig};
+use crate::config::{AgentPaths, ModelTarget, ProviderConfig, ResolvedConfig};
 use crate::fd::StderrTracker;
 use crate::platform::{
     self, ChildWaitOutcome, InterruptibleLineReader, IsolatedChild, ReadLineOutcome,
@@ -39,7 +39,11 @@ pub enum ProviderError {
     #[error(transparent)]
     StrictMode(#[from] StrictModeError),
     #[error("provider `{provider}` timed out after {timeout_sec}s")]
-    Timeout { provider: String, timeout_sec: u64 },
+    Timeout {
+        provider: String,
+        timeout_sec: u64,
+        had_output: bool,
+    },
     #[error("provider `{provider}` truncated before producing output: {message}")]
     OutputTruncatedEmpty {
         provider: String,
@@ -51,7 +55,10 @@ pub enum ProviderError {
     #[error("provider `{provider}` failed: {message}")]
     Failed {
         provider: String,
+        code: String,
         message: String,
+        retryable: bool,
+        had_output: bool,
         usage: Option<Box<TokenUsage>>,
     },
 }
@@ -72,6 +79,57 @@ impl ProviderError {
                 usage.as_deref().copied()
             }
             Self::StrictMode(_) | Self::Timeout { .. } | Self::Interrupted(_) => None,
+        }
+    }
+
+    /// Short machine-readable error code for fallback traces and diagnostics.
+    pub fn error_code(&self) -> &str {
+        match self {
+            Self::StrictMode(_) => "strict_mode",
+            Self::Timeout { .. } => "timeout",
+            Self::OutputTruncatedEmpty { .. } => "output_truncated_empty",
+            Self::Interrupted(_) => "interrupted",
+            Self::Failed { code, .. } => code.as_str(),
+        }
+    }
+
+    /// Returns `true` iff it is strictly safe and semantically valid to fall back to the next
+    /// target in a `[routes]` chain:
+    /// 1. ZERO output deltas / tool calls were emitted on the failed attempt (never stitch two models);
+    /// 2. The failure is an endpoint availability / quota / auth / transport failure (never signal
+    ///    interruption, StrictModes violation, or malformed-request 400).
+    pub fn can_fallback(&self) -> bool {
+        match self {
+            Self::Timeout { had_output, .. } => !had_output,
+            Self::Failed {
+                had_output: false,
+                retryable,
+                code,
+                ..
+            } => {
+                *retryable
+                    || matches!(
+                        code.as_str(),
+                        "http_401"
+                            | "http_402"
+                            | "http_403"
+                            | "http_404"
+                            | "http_408"
+                            | "http_429"
+                            | "missing_api_key"
+                            | "spawn_error"
+                            | "io_error"
+                            | "protocol_error"
+                            | "transport_error"
+                            | "timeout"
+                    )
+            }
+            Self::Failed {
+                had_output: true, ..
+            }
+            | Self::StrictMode(_)
+            | Self::OutputTruncatedEmpty { .. }
+            | Self::Interrupted(_) => false,
         }
     }
 }
@@ -262,6 +320,104 @@ pub enum TextStreamMode {
     Silent,
 }
 
+/// Invoke an ordered `[routes]` target list (or single pinned `<provider>/<model>` target) for
+/// one turn, deterministically falling back ONLY when `err.can_fallback()` holds (zero output
+/// emitted and upstream endpoint unavailable / rate-limited / unauthorized).
+///
+/// Returns `(result, actual_serving_target)`.
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_route(
+    route_label: &str,
+    targets: &[ModelTarget],
+    cfg: &ResolvedConfig,
+    session_id: &str,
+    stream: &IrStream,
+    stream_to_stderr: bool,
+    text_stream_mode: TextStreamMode,
+    signals: &SignalState,
+    pool: &mut ProviderPool,
+    stderr_tracker: &StderrTracker,
+    tracer: &mut Tracer,
+) -> Result<(ProviderTurnResult, ModelTarget), ProviderError> {
+    debug_assert!(!targets.is_empty(), "route targets must be non-empty");
+    let primary_provider = &cfg.provider;
+
+    for (idx, target) in targets.iter().enumerate() {
+        let Some(provider_cfg) = cfg.providers.get(&target.provider) else {
+            return Err(ProviderError::Failed {
+                provider: target.provider.clone(),
+                code: "unknown_provider".into(),
+                message: format!("provider `{}` is not defined", target.provider),
+                retryable: false,
+                had_output: false,
+                usage: None,
+            });
+        };
+
+        let adjusted_stream;
+        let effective_stream = if idx > 0 || target.provider != *primary_provider {
+            let mut s = stream.clone();
+            s.header.params = cfg.effective_params_for(&target.provider);
+            if target.provider != *primary_provider {
+                for msg in &mut s.messages {
+                    if let IrMessage::Assistant {
+                        provider_opaque, ..
+                    } = msg
+                    {
+                        *provider_opaque = None;
+                    }
+                }
+            }
+            adjusted_stream = s;
+            &adjusted_stream
+        } else {
+            stream
+        };
+
+        match invoke_provider(
+            provider_cfg,
+            &target.model,
+            session_id,
+            effective_stream,
+            &cfg.paths,
+            cfg.stderr,
+            stream_to_stderr,
+            text_stream_mode,
+            signals,
+            pool,
+            stderr_tracker,
+            tracer,
+        ) {
+            Ok(result) => return Ok((result, target.clone())),
+            Err(err) if idx + 1 < targets.len() && err.can_fallback() => {
+                let next = &targets[idx + 1];
+                let code = err.error_code().to_owned();
+                let mut fields = Map::new();
+                fields.insert("route".into(), Value::String(route_label.to_owned()));
+                fields.insert(
+                    "from_provider".into(),
+                    Value::String(target.provider.clone()),
+                );
+                fields.insert("from_model".into(), Value::String(target.model.clone()));
+                fields.insert("to_provider".into(), Value::String(next.provider.clone()));
+                fields.insert("to_model".into(), Value::String(next.model.clone()));
+                fields.insert("code".into(), Value::String(code.clone()));
+                fields.insert("message".into(), Value::String(err.to_string()));
+                tracer.emit_event("provider_fallback", fields);
+
+                if stream_to_stderr && cfg.stderr == StderrMode::Auto {
+                    stderr_tracker.writeln_dim_if_tty(&format!(
+                        "[anix] route `{route_label}`: `{target}` failed ({code}) — falling back to `{next}`"
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    unreachable!("non-empty targets loop always returns")
+}
+
 /// Invoke the configured Provider adapter (in `coprocess` or `oneshot` mode) with
 /// deterministic exponential backoff retries (`1s / 2s / 4s`) on retryable errors.
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +441,10 @@ pub fn invoke_provider(
     let ir_jsonl = if provider_cfg.mode == ProviderMode::Oneshot || tracer.is_enabled() {
         stream.to_jsonl().map_err(|e| ProviderError::Failed {
             provider: provider_cfg.name.clone(),
+            code: "serialization_error".into(),
             message: format!("failed to serialize Canonical IR: {e}"),
+            retryable: false,
+            had_output: false,
             usage: None,
         })?
     } else {
@@ -427,8 +586,8 @@ pub fn invoke_provider(
                         Value::String(fail.partial_reasoning.clone()),
                     );
                 }
-                if let Some(ts) = fail.last_delta_ts {
-                    err_fields.insert("last_delta_ts".into(), Value::String(ts));
+                if let Some(ref ts) = fail.last_delta_ts {
+                    err_fields.insert("last_delta_ts".into(), Value::String(ts.clone()));
                 }
                 if let Some(u) = fail.usage
                     && let Ok(val) = serde_json::to_value(u.normalized_5())
@@ -437,10 +596,15 @@ pub fn invoke_provider(
                 }
                 tracer.emit_event("provider_error", err_fields);
 
+                let had_output = !fail.partial_text.is_empty()
+                    || !fail.partial_reasoning.is_empty()
+                    || fail.last_delta_ts.is_some();
+
                 if fail.timed_out {
                     return Err(ProviderError::Timeout {
                         provider: provider_cfg.name.clone(),
                         timeout_sec: provider_cfg.timeout_sec,
+                        had_output,
                     });
                 }
 
@@ -452,7 +616,7 @@ pub fn invoke_provider(
                     });
                 }
 
-                if fail.retryable && attempt < max_attempts {
+                if fail.retryable && !had_output && attempt < max_attempts {
                     let delay = RETRY_DELAYS_SEC[attempt - 1];
                     if stream_to_stderr && stderr_mode == StderrMode::Auto {
                         stderr_tracker.writeln_line(&format!(
@@ -480,6 +644,7 @@ pub fn invoke_provider(
                     return Err(ProviderError::Timeout {
                         provider: provider_cfg.name.clone(),
                         timeout_sec: provider_cfg.timeout_sec,
+                        had_output,
                     });
                 }
 
@@ -490,7 +655,10 @@ pub fn invoke_provider(
                 };
                 return Err(ProviderError::Failed {
                     provider: provider_cfg.name.clone(),
+                    code: fail.code,
                     message: detail,
+                    retryable: fail.retryable,
+                    had_output,
                     usage: saw_failed_usage.then(|| Box::new(accumulated_failed_usage)),
                 });
             }
@@ -499,7 +667,10 @@ pub fn invoke_provider(
 
     Err(ProviderError::Failed {
         provider: provider_cfg.name.clone(),
+        code: "retries_exhausted".into(),
         message: "provider retry attempts exhausted".into(),
+        retryable: true,
+        had_output: false,
         usage: saw_failed_usage.then(|| Box::new(accumulated_failed_usage)),
     })
 }

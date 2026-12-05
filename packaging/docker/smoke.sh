@@ -36,8 +36,7 @@ Reply to the request.
 EOF
 cat >/data/config.toml <<'EOF'
 [defaults]
-provider = "mock"
-model = "smoke"
+model = "mock/smoke"
 shell = "msh"
 
 [providers.mock]

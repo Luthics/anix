@@ -264,8 +264,7 @@ if [ ! -f "${CONFIG_DIR}/config.toml" ]; then
   umask 077
   cat > "${CONFIG_DIR}/config.toml" <<'EOF'
 [defaults]
-provider = "openai-responses"
-model = "deepseek-v4.1-flash"
+model = "openai-responses/deepseek-v4.1-flash"
 shell = "msh"
 max_turns = 100
 max_tokens = 256000
@@ -298,8 +297,7 @@ if [ ! -f "${AGENTS_DIR}/bash.agent" ]; then
 #!/usr/bin/env anix
 ---
 name: bash-agent
-provider: openai-responses
-model: deepseek-v4.1-flash
+model: openai-responses/deepseek-v4.1-flash
 shell: msh
 max_turns: 100
 max_tokens: 256000

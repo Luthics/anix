@@ -49,7 +49,7 @@ fn doctor_passes_on_native_windows() {
         &cfg,
         r#"
 [defaults]
-provider = "openai-responses"
+model = "openai-responses/gpt-4.1"
 shell = "msh"
 
 [providers.openai-responses]
@@ -329,7 +329,7 @@ fn full_anix_windows_loop_with_msh_anix_out_ctl_and_wal() {
         format!(
             r#"
 [defaults]
-provider = "openai-responses"
+model = "openai-responses/gpt-4.1"
 shell = "msh"
 
 [providers.openai-responses]
@@ -344,7 +344,7 @@ mode = "oneshot"
     let agent = tmp.join("win.agent");
     fs::write(
         &agent,
-        "---\nname: win-agent\nprovider: openai-responses\nmodel: mock-model\nshell: msh\noutput: explicit\n---\nRun requested Windows commands.\n",
+        "---\nname: win-agent\nmodel: openai-responses/mock-model\nshell: msh\noutput: explicit\n---\nRun requested Windows commands.\n",
     )
     .expect("write agent");
 

@@ -196,6 +196,8 @@ pub struct RawConfigFile {
     #[serde(default)]
     pub defaults: RawDefaults,
     #[serde(default)]
+    pub routes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub providers: BTreeMap<String, RawProviderConfig>,
     #[serde(default)]
     pub compact: RawCompactConfig,
@@ -206,7 +208,6 @@ pub struct RawConfigFile {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawDefaults {
-    pub provider: Option<String>,
     pub model: Option<String>,
     pub shell: Option<String>,
     pub tool_name: Option<String>,
@@ -236,11 +237,52 @@ pub struct RawProviderConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawCompactConfig {
-    pub provider: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<String>,
     pub bin: Option<String>,
+}
+
+/// Concrete executable target pairing a configured provider endpoint with a provider-scoped model ID
+/// (`<provider>/<model>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTarget {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelTarget {
+    /// Parse a canonical `<provider>/<model>` target string (splits on the first `/`, preserving
+    /// embedded slashes such as `openrouter/anthropic/claude-sonnet-4.6` and colons such as
+    /// `ollama/qwen3:8b`).
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        let Some((provider, model)) = trimmed.split_once('/') else {
+            return Err(ConfigError::Invalid(format!(
+                "invalid target `{raw}` (expected `<provider>/<model>`)"
+            )));
+        };
+        if provider.is_empty() || provider.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid provider name `{provider}` in target `{raw}`"
+            )));
+        }
+        if model.is_empty() || model.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid model ID `{model}` in target `{raw}`"
+            )));
+        }
+        Ok(Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for ModelTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.provider, self.model)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -344,8 +386,8 @@ impl ProviderConfig {
 /// Merged `[compact]` configuration.
 #[derive(Debug, Clone, Default)]
 pub struct CompactConfig {
-    pub provider: Option<String>,
-    pub model: Option<String>,
+    pub model_ref: Option<String>,
+    pub targets: Vec<ModelTarget>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
     pub bin: Option<String>,
@@ -360,7 +402,13 @@ pub struct ResolvedConfig {
     /// Canonical path to the active `*.agent` script (exposed to shell children as `$ANIX_AGENT`).
     pub script_path: Option<PathBuf>,
     pub name: String,
+    /// Raw configured ModelRef (`<provider>/<model>` or route alias in `[routes]`).
+    pub model_ref: String,
+    /// Ordered concrete execution targets resolved from `model_ref` (length >= 1).
+    pub targets: Vec<ModelTarget>,
+    /// Primary target provider name (`targets[0].provider`).
     pub provider: String,
+    /// Primary target model ID (`targets[0].model`).
     pub model: String,
     /// Raw shell specification (e.g. `"msh"`, `"anix-approve -- msh"`, or `"none"`).
     pub shell: String,
@@ -387,8 +435,12 @@ pub struct ResolvedConfig {
     pub inbox_debounce_ms: u64,
     pub notify: Option<PathBuf>,
     pub notify_id: Option<String>,
+    /// Merged params for the primary target (`CLI --param` > frontmatter `params` > primary provider `params`).
     pub params: BTreeMap<String, serde_json::Value>,
+    /// User-supplied param overrides (`CLI --param` > frontmatter `params`) used when switching to fallback providers.
+    pub user_params: BTreeMap<String, serde_json::Value>,
     pub sandbox: SandboxPolicy,
+    pub routes: BTreeMap<String, Vec<ModelTarget>>,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub compact: CompactConfig,
 }
@@ -405,14 +457,15 @@ impl ResolvedConfig {
         let hooks_dir = paths.resolve_hooks_dir(&config_file);
         let file_cfg = load_config_file(&config_file, must_exist)?.unwrap_or_default();
 
-        // 1. Merge providers map (built-in default -> explicit config)
+        // 1. Merge providers map (built-in default -> explicit config) and validate routes.
         let mut providers = default_providers();
         merge_providers(&mut providers, &file_cfg.providers)?;
+        let routes = parse_routes(&file_cfg.routes, &providers)?;
 
-        // 2. Compact config (supports `provider/model` in `[compact].model`)
-        let compact = parse_compact(&file_cfg.compact, &providers, &paths.home_dir)?;
+        // 2. Compact config (resolves `[compact].model` as `<provider>/<model>` or route alias).
+        let compact = parse_compact(&file_cfg.compact, &routes, &providers, &paths.home_dir)?;
 
-        // 3. Scalar fields following exact 4-layer precedence (CLI=4 > Env=3 > Frontmatter=2 > Config=1).
+        // 3. Scalar fields following exact 4-layer precedence (CLI > Env > Frontmatter > Config).
         let fm = &script.frontmatter;
         let name = fm
             .name
@@ -420,24 +473,22 @@ impl ResolvedConfig {
             .unwrap_or_else(|| script.default_name.clone());
         validate_agent_name(&name).map_err(|e| ConfigError::Invalid(e.to_string()))?;
 
-        let explicit_provider: Option<(u8, String)> = cli
-            .provider
-            .clone()
-            .map(|p| (4, p))
-            .or_else(|| env_non_empty("ANIX_PROVIDER").map(|p| (3, p)))
-            .or_else(|| fm.provider.clone().map(|p| (2, p)))
-            .or_else(|| file_cfg.defaults.provider.clone().map(|p| (1, p)));
-
-        let raw_model: Option<(u8, String)> = cli
+        let raw_model = cli
             .model
             .clone()
-            .map(|m| (4, m))
-            .or_else(|| env_non_empty("ANIX_MODEL").map(|m| (3, m)))
-            .or_else(|| fm.model.clone().map(|m| (2, m)))
-            .or_else(|| file_cfg.defaults.model.clone().map(|m| (1, m)));
+            .or_else(|| env_non_empty("ANIX_MODEL"))
+            .or_else(|| fm.model.clone())
+            .or_else(|| file_cfg.defaults.model.clone())
+            .ok_or_else(|| {
+                ConfigError::Invalid(
+                    "model must be configured via --model, ANIX_MODEL, frontmatter, or [defaults].model (`<provider>/<model>` or a route in [routes])".into(),
+                )
+            })?;
 
-        let (provider, model) =
-            resolve_provider_and_model(explicit_provider, raw_model, &providers)?;
+        let model_ref = raw_model.trim().to_owned();
+        let targets = resolve_model_ref(&model_ref, &routes, &providers)?;
+        let provider = targets[0].provider.clone();
+        let model = targets[0].model.clone();
 
         let shell = cli
             .shell
@@ -510,16 +561,20 @@ impl ResolvedConfig {
         };
 
         // Shallow merge `params`: CLI `--param` > frontmatter `params` > `[providers.<name>.params]`.
+        let mut user_params = BTreeMap::new();
+        for (k, v) in &fm.params {
+            user_params.insert(k.clone(), v.clone());
+        }
+        for raw_param in &cli.params {
+            let (k, v) = parse_cli_param(raw_param)?;
+            user_params.insert(k, v);
+        }
         let mut params = providers
             .get(&provider)
             .map(|p| p.params.clone())
             .unwrap_or_default();
-        for (k, v) in &fm.params {
+        for (k, v) in &user_params {
             params.insert(k.clone(), v.clone());
-        }
-        for raw_param in &cli.params {
-            let (k, v) = parse_cli_param(raw_param)?;
-            params.insert(k, v);
         }
 
         // HARD RULE (RFC §3.4): `ANIX_INBOX` is a write-only child address injected by a parent
@@ -652,6 +707,8 @@ impl ResolvedConfig {
             hooks_dir,
             script_path,
             name,
+            model_ref,
+            targets,
             provider,
             model,
             shell,
@@ -675,7 +732,9 @@ impl ResolvedConfig {
             notify,
             notify_id,
             params,
+            user_params,
             sandbox,
+            routes,
             providers,
             compact,
         })
@@ -683,6 +742,34 @@ impl ResolvedConfig {
 
     pub fn active_provider(&self) -> Option<&ProviderConfig> {
         self.providers.get(&self.provider)
+    }
+
+    /// Compute effective pass-through `params` for a specific provider endpoint
+    /// (`CLI --param` > frontmatter `params` > `[providers.<name>.params]`).
+    pub fn effective_params_for(&self, provider_name: &str) -> BTreeMap<String, serde_json::Value> {
+        let mut merged = self
+            .providers
+            .get(provider_name)
+            .map(|p| p.params.clone())
+            .unwrap_or_default();
+        for (k, v) in &self.user_params {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    }
+
+    /// Ordered execution targets for `[compact]` (falls back to the session's own targets when unset).
+    pub fn compact_targets(&self) -> &[ModelTarget] {
+        if self.compact.targets.is_empty() {
+            &self.targets
+        } else {
+            &self.compact.targets
+        }
+    }
+
+    /// Human-readable route/target label for `[compact]` logging and traces.
+    pub fn compact_model_ref(&self) -> &str {
+        self.compact.model_ref.as_deref().unwrap_or(&self.model_ref)
     }
 
     pub fn shell_enabled(&self) -> bool {
@@ -740,6 +827,11 @@ pub(crate) fn merge_providers(
     layer: &BTreeMap<String, RawProviderConfig>,
 ) -> Result<(), ConfigError> {
     for (name, raw) in layer {
+        if name.is_empty() || name.contains('/') || name.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid provider name `{name}` (must be non-empty and must not contain `/` or whitespace)"
+            )));
+        }
         let entry = target
             .entry(name.clone())
             .or_insert_with(|| ProviderConfig {
@@ -872,55 +964,81 @@ fn parse_cli_param(raw: &str) -> Result<(String, serde_json::Value), ConfigError
     Ok((key.to_owned(), value))
 }
 
-/// Resolve effective `(provider, model)` with full support for canonical `provider/model` syntax
-/// across CLI `--model`, `ANIX_MODEL`, `*.agent` frontmatter, and `config.toml` `[defaults]`,
-/// while preserving embedded slashes in provider-native model IDs (e.g. `openrouter` +
-/// `anthropic/claude-opus-4-6`).
-fn resolve_provider_and_model(
-    explicit_provider: Option<(u8, String)>,
-    raw_model: Option<(u8, String)>,
+/// Validate and parse `[routes]` (`route_alias -> [ "<provider>/<model>", ... ]`).
+///
+/// Route aliases must not contain `/` and every entry must be a concrete `<provider>/<model>`
+/// target whose provider exists in `[providers.*]` (no nested aliases, structurally acyclic).
+pub(crate) fn parse_routes(
+    raw_routes: &BTreeMap<String, Vec<String>>,
     providers: &BTreeMap<String, ProviderConfig>,
-) -> Result<(String, String), ConfigError> {
-    let Some((model_rank, raw_m)) = raw_model else {
-        return Err(ConfigError::Invalid(
-            "model must be configured via CLI, ANIX_MODEL, frontmatter, or config.toml".into(),
-        ));
-    };
-    let trimmed_m = raw_m.trim();
-    if trimmed_m.is_empty() {
-        return Err(ConfigError::Invalid(
-            "model must be configured via CLI, ANIX_MODEL, frontmatter, or config.toml".into(),
-        ));
-    }
-
-    let (provider, model) = if let Some((head, tail)) = trimmed_m.split_once('/')
-        && !head.is_empty()
-        && !tail.is_empty()
-        && providers.contains_key(head)
-    {
-        match explicit_provider {
-            None => (head.to_owned(), tail.to_owned()),
-            Some((_, ref ep)) if ep == head => (ep.clone(), tail.to_owned()),
-            Some((prov_rank, _)) if model_rank > prov_rank => (head.to_owned(), tail.to_owned()),
-            Some((_, ep)) => (ep, trimmed_m.to_owned()),
+) -> Result<BTreeMap<String, Vec<ModelTarget>>, ConfigError> {
+    let mut parsed = BTreeMap::new();
+    for (alias, entries) in raw_routes {
+        if alias.is_empty() || alias.contains('/') || alias.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid route alias `{alias}` in [routes] (must be non-empty and must not contain `/` or whitespace)"
+            )));
         }
-    } else {
-        let prov = explicit_provider
-            .map(|(_, p)| p)
-            .unwrap_or_else(|| DEFAULT_PROVIDER.to_owned());
-        (prov, trimmed_m.to_owned())
-    };
-
-    if !providers.contains_key(&provider) {
-        return Err(ConfigError::Invalid(format!(
-            "provider `{provider}` is not defined in [providers.{provider}]"
-        )));
+        if entries.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "[routes].{alias} must contain at least one `<provider>/<model>` target"
+            )));
+        }
+        let mut targets = Vec::with_capacity(entries.len());
+        for raw_target in entries {
+            let target = ModelTarget::parse(raw_target).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "invalid entry `{raw_target}` in [routes].{alias} (must be a concrete `<provider>/<model>` target; nested route aliases are forbidden)"
+                ))
+            })?;
+            if !providers.contains_key(&target.provider) {
+                return Err(ConfigError::Invalid(format!(
+                    "[routes].{alias} references undefined provider `{}` in target `{target}`",
+                    target.provider
+                )));
+            }
+            targets.push(target);
+        }
+        parsed.insert(alias.clone(), targets);
     }
-    Ok((provider, model))
+    Ok(parsed)
+}
+
+/// Resolve a `ModelRef` into an ordered non-empty list of concrete [`ModelTarget`]s:
+/// - Contains `/` -> single pinned `<provider>/<model>` target (no fallback);
+/// - No `/`       -> lookup named alias in `[routes]`.
+pub(crate) fn resolve_model_ref(
+    raw: &str,
+    routes: &BTreeMap<String, Vec<ModelTarget>>,
+    providers: &BTreeMap<String, ProviderConfig>,
+) -> Result<Vec<ModelTarget>, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Invalid(
+            "model must be configured as `<provider>/<model>` or a route alias in [routes]".into(),
+        ));
+    }
+    if trimmed.contains('/') {
+        let target = ModelTarget::parse(trimmed)?;
+        if !providers.contains_key(&target.provider) {
+            return Err(ConfigError::Invalid(format!(
+                "provider `{}` is not defined in [providers.{}]",
+                target.provider, target.provider
+            )));
+        }
+        Ok(vec![target])
+    } else if let Some(targets) = routes.get(trimmed) {
+        Ok(targets.clone())
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "model `{trimmed}` is neither a `<provider>/<model>` target nor a defined route in [routes]"
+        )))
+    }
 }
 
 fn parse_compact(
     raw: &RawCompactConfig,
+    routes: &BTreeMap<String, Vec<ModelTarget>>,
     providers: &BTreeMap<String, ProviderConfig>,
     home_dir: &Path,
 ) -> Result<CompactConfig, ConfigError> {
@@ -929,24 +1047,22 @@ fn parse_compact(
             "[compact].prompt and [compact].prompt_file are mutually exclusive".into(),
         ));
     }
-    let mut provider = raw.provider.clone();
-    let mut model = raw.model.clone();
-    if let Some(ref m) = raw.model
-        && let Some((head, tail)) = m.trim().split_once('/')
-        && !head.is_empty()
-        && !tail.is_empty()
-        && providers.contains_key(head)
-    {
-        if provider.is_none() {
-            provider = Some(head.to_owned());
-            model = Some(tail.to_owned());
-        } else if provider.as_deref() == Some(head) {
-            model = Some(tail.to_owned());
+    let (model_ref, targets) = if let Some(ref m) = raw.model {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Invalid(
+                "[compact].model must not be empty".into(),
+            ));
         }
-    }
+        let resolved = resolve_model_ref(trimmed, routes, providers)
+            .map_err(|e| ConfigError::Invalid(format!("invalid [compact].model: {e}")))?;
+        (Some(trimmed.to_owned()), resolved)
+    } else {
+        (None, Vec::new())
+    };
     Ok(CompactConfig {
-        provider,
-        model,
+        model_ref,
+        targets,
         prompt: raw.prompt.clone(),
         prompt_file: raw
             .prompt_file
@@ -1111,8 +1227,7 @@ mod tests {
         let raw: RawConfigFile = toml::from_str(
             r#"
 [defaults]
-provider = "deepseek"
-model = "deepseek-v4.1"
+model = "deepseek/deepseek-v4.1"
 
 [providers.deepseek]
 bin = "anix-provider"
@@ -1176,57 +1291,74 @@ bin = "/custom/mock-provider"
             },
         );
 
-        // 1. Canonical `provider/model` without explicit `provider`
+        let routes_raw: RawConfigFile = toml::from_str(
+            r#"
+[routes]
+sonnet = [
+  "claude/claude-sonnet-4-6",
+  "openrouter/anthropic/claude-sonnet-4.6",
+]
+"#,
+        )
+        .unwrap();
+        let routes = parse_routes(&routes_raw.routes, &providers).unwrap();
+
+        // 1. Canonical `<provider>/<model>` target resolves to single pinned target
         assert_eq!(
-            resolve_provider_and_model(
-                None,
-                Some((1, "deepseek/deepseek-v4.1".into())),
-                &providers
-            )
-            .unwrap(),
-            ("deepseek".into(), "deepseek-v4.1".into())
+            resolve_model_ref("deepseek/deepseek-v4.1", &routes, &providers).unwrap(),
+            vec![ModelTarget {
+                provider: "deepseek".into(),
+                model: "deepseek-v4.1".into()
+            }]
         );
 
-        // 2. Higher-layer CLI `--model claude/claude-opus-4-6` overrides lower-layer default provider
+        // 2. Embedded slashes in provider-native model IDs split strictly on the first `/`
         assert_eq!(
-            resolve_provider_and_model(
-                Some((1, "deepseek".into())),
-                Some((4, "claude/claude-opus-4-6".into())),
-                &providers
-            )
-            .unwrap(),
-            ("claude".into(), "claude-opus-4-6".into())
+            resolve_model_ref("openrouter/anthropic/claude-opus-4-6", &routes, &providers).unwrap(),
+            vec![ModelTarget {
+                provider: "openrouter".into(),
+                model: "anthropic/claude-opus-4-6".into()
+            }]
         );
 
-        // 3. Same-layer `--provider openrouter --model anthropic/claude-opus-4-6` preserves embedded slash
+        // 3. Route alias resolves to ordered fallback chain
         assert_eq!(
-            resolve_provider_and_model(
-                Some((4, "openrouter".into())),
-                Some((4, "anthropic/claude-opus-4-6".into())),
-                &providers
-            )
-            .unwrap(),
-            ("openrouter".into(), "anthropic/claude-opus-4-6".into())
+            resolve_model_ref("sonnet", &routes, &providers).unwrap(),
+            vec![
+                ModelTarget {
+                    provider: "claude".into(),
+                    model: "claude-sonnet-4-6".into()
+                },
+                ModelTarget {
+                    provider: "openrouter".into(),
+                    model: "anthropic/claude-sonnet-4.6".into()
+                },
+            ]
         );
 
-        // 4. `openrouter/anthropic/claude-opus-4-6` cleanly splits only the first `/`
-        assert_eq!(
-            resolve_provider_and_model(
-                Some((1, "deepseek".into())),
-                Some((4, "openrouter/anthropic/claude-opus-4-6".into())),
-                &providers
-            )
-            .unwrap(),
-            ("openrouter".into(), "anthropic/claude-opus-4-6".into())
-        );
+        // 4. Nested route alias is rejected at config load time (acyclic by construction)
+        let nested_raw: RawConfigFile = toml::from_str(
+            r#"
+[routes]
+a = ["claude/claude-sonnet-4-6"]
+b = ["a"]
+"#,
+        )
+        .unwrap();
+        assert!(parse_routes(&nested_raw.routes, &providers).is_err());
 
-        // 5. `[compact] model = "deepseek/deepseek-chat"` auto-sets compact provider & model
+        // 5. Bare unknown model without `/` or route fails loudly
+        assert!(resolve_model_ref("unknown-alias", &routes, &providers).is_err());
+
+        // 6. `[compact].model` accepts either `<provider>/<model>` or route alias
         let compact_raw = RawCompactConfig {
-            model: Some("deepseek/deepseek-chat".into()),
+            model: Some("sonnet".into()),
             ..Default::default()
         };
-        let compact = parse_compact(&compact_raw, &providers, Path::new("/tmp")).unwrap();
-        assert_eq!(compact.provider.as_deref(), Some("deepseek"));
-        assert_eq!(compact.model.as_deref(), Some("deepseek-chat"));
+        let compact = parse_compact(&compact_raw, &routes, &providers, Path::new("/tmp")).unwrap();
+        assert_eq!(compact.model_ref.as_deref(), Some("sonnet"));
+        assert_eq!(compact.targets.len(), 2);
+        assert_eq!(compact.targets[0].provider, "claude");
+        assert_eq!(compact.targets[1].provider, "openrouter");
     }
 }

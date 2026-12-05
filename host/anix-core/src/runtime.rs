@@ -153,6 +153,7 @@ pub fn execute(cfg: &ResolvedConfig, script: &AgentScript, script_args: &[String
 
     let mut run_fields = Map::new();
     run_fields.insert("session_id".into(), Value::String(session_id.clone()));
+    run_fields.insert("model_ref".into(), Value::String(cfg.model_ref.clone()));
     run_fields.insert("provider".into(), Value::String(cfg.provider.clone()));
     run_fields.insert("model".into(), Value::String(cfg.model.clone()));
     run_fields.insert("shell".into(), Value::String(cfg.shell.clone()));
@@ -1277,16 +1278,6 @@ fn run_inference_cycle(
     inbox_queue: Option<&InboxQueue>,
     steered_out: &mut Vec<InboxMessage>,
 ) -> CycleOutcome {
-    let Some(provider_cfg) = cfg.active_provider().cloned() else {
-        stderr_tracker.writeln_line(&format!("anix: provider `{}` not found", cfg.provider));
-        return CycleOutcome {
-            exit_code: ExitCode::UsageError,
-            reason: CycleEndReason::Error,
-            turns: 0,
-            delivered_output: String::new(),
-        };
-    };
-
     let shell_bin = if cfg.shell_enabled() {
         cfg.paths.resolve_component_bin(&cfg.shell_program)
     } else {
@@ -1432,13 +1423,12 @@ fn run_inference_cycle(
             (OutputMode::Explicit | OutputMode::None, _) => TextStreamMode::StderrIfAuto,
         };
 
-        let response = match provider::invoke_provider(
-            &provider_cfg,
-            &cfg.model,
+        let (response, active_target) = match provider::invoke_route(
+            &cfg.model_ref,
+            &cfg.targets,
+            cfg,
             &state.session_id,
             &ir_stream,
-            &cfg.paths,
-            cfg.stderr,
             true,
             text_stream_mode,
             signals,
@@ -1650,8 +1640,8 @@ fn run_inference_cycle(
                     cmd: &cmd_str,
                     cwd: &cfg.paths.cwd,
                     turn_id: assistant_turn_id,
-                    model: &cfg.model,
-                    provider: &cfg.provider,
+                    model: &active_target.model,
+                    provider: &active_target.provider,
                     session_id: &state.session_id,
                     wal_path: wal_abs_path.as_deref(),
                 },
@@ -1706,7 +1696,7 @@ fn run_inference_cycle(
                 }
             };
 
-            let self_model_canonical = format!("{}/{}", cfg.provider, cfg.model);
+            let self_model_canonical = cfg.model_ref.clone();
             let self_config_opt = cfg
                 .config_file
                 .is_file()
@@ -1931,8 +1921,8 @@ fn run_inference_cycle(
                     output: &output_body,
                     cwd: &cfg.paths.cwd,
                     turn_id: tool_turn_id,
-                    model: &cfg.model,
-                    provider: &cfg.provider,
+                    model: &active_target.model,
+                    provider: &active_target.provider,
                     session_id: &state.session_id,
                     wal_path: wal_abs_path.as_deref(),
                 },

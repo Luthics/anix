@@ -228,7 +228,7 @@ done
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -378,7 +378,7 @@ esac
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -548,7 +548,7 @@ done
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -693,7 +693,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"mock-model\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/mock-model\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_provider.display()
         ),
     )
@@ -822,7 +822,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -1098,7 +1098,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mocka\"\nmodel = \"m1\"\n\n[providers.mocka]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mocka/m1\"\n\n[providers.mocka]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_a.display()
         ),
     )
@@ -1199,7 +1199,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mockb\"\nmodel = \"m1\"\n\n[providers.mockb]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mockb/m1\"\n\n[providers.mockb]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_b.display()
         ),
     )
@@ -1260,7 +1260,7 @@ fn v0_4_0_orthogonal_output_contracts_shell_none_and_explicit_single_config() {
     mkdir_0755(&decoy_dir);
     fs::write(
         decoy_dir.join("config.toml"),
-        "[defaults]\nprovider = \"nonexistent_decoy\"\nmodel = \"bad\"\n",
+        "[defaults]\nmodel = \"nonexistent_decoy/bad\"\n",
     )
     .unwrap();
 
@@ -1290,7 +1290,7 @@ for raw in sys.stdin:
     fs::write(
         &explicit_cfg,
         format!(
-            "[defaults]\nprovider = \"pure\"\nmodel = \"m1\"\n\n[providers.pure]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"pure/m1\"\n\n[providers.pure]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_pure.display()
         ),
     )
@@ -1439,7 +1439,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -1679,7 +1679,7 @@ exec /bin/sh "$@"
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -1849,7 +1849,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -1949,7 +1949,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -2113,7 +2113,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -2251,7 +2251,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -2370,7 +2370,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
             mock_prov.display()
         ),
     )
@@ -2430,7 +2430,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\ntimeout_sec = 1\n",
             mock_prov.display()
         ),
     )
@@ -2552,7 +2552,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -2714,7 +2714,7 @@ for raw in sys.stdin:
     fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/m1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )
@@ -2817,6 +2817,199 @@ for raw in sys.stdin:
         .expect("compact event must emit post-compact context watermark");
     assert!(ctx.get("tokens").and_then(Value::as_u64).is_some());
     assert!(ctx.get("max_tokens").and_then(Value::as_u64).is_some());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn routes_multi_provider_fallback_and_no_partial_stitching() {
+    let root = make_temp_env("routes_fallback");
+    let home = root.join("home");
+    let work = root.join("work");
+    mkdir_0755(&home);
+    mkdir_0755(&work);
+
+    let trace_path = root.join("trace.jsonl");
+    let backup_marker = root.join("backup_called.txt");
+
+    // Primary provider:
+    // - On "trigger-401": immediately returns http_401 (0 output -> MUST fall back to backup!)
+    // - On "trigger-partial": emits "half-" text_delta, then http_503 (partial output -> MUST NOT fall back!)
+    let primary_prov = root.join("mock-primary");
+    write_exec(
+        &primary_prov,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    text = json.dumps(req.get("messages", []))
+    if "trigger-partial" in text:
+        print(json.dumps({"type": "text_delta", "text": "half-"}), flush=True)
+        print(json.dumps({"type": "error", "code": "http_503", "message": "upstream dropped mid-stream", "retryable": True}), flush=True)
+    else:
+        print(json.dumps({"type": "error", "code": "http_401", "message": "primary key revoked", "retryable": False}), flush=True)
+"#,
+    );
+
+    // Backup provider: records that it was invoked and returns the requested model ID in the reply.
+    let backup_prov = root.join("mock-backup");
+    write_exec(
+        &backup_prov,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+marker = Path({marker:?})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    marker.write_text("called\n")
+    model = req.get("model", "")
+    print(json.dumps({{"type": "text_delta", "text": f"served-by-backup:{{model}}"}}), flush=True)
+    print(json.dumps({{"type": "done", "finish_reason": "stop"}}), flush=True)
+"#,
+            marker = backup_marker.display().to_string()
+        ),
+    );
+
+    let cfg_dir = home.join(".config/anix");
+    mkdir_0755(&cfg_dir);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"[defaults]
+model = "smart"
+
+[routes]
+smart = [
+  "primary/claude-sonnet-4-6",
+  "backup/anthropic/claude-sonnet-4.6",
+]
+
+[providers.primary]
+bin = "{primary}"
+mode = "coprocess"
+api_key_env = ""
+
+[providers.backup]
+bin = "{backup}"
+mode = "coprocess"
+api_key_env = ""
+"#,
+            primary = primary_prov.display(),
+            backup = backup_prov.display()
+        ),
+    )
+    .unwrap();
+
+    let script = work.join("route.agent");
+    write_exec(
+        &script,
+        "#!/usr/bin/env anix\n---\nname: route-test\nshell: none\n---\nTest routes.\n",
+    );
+
+    // 1. Primary 401 with 0 output -> falls back to backup/anthropic/claude-sonnet-4.6 + emits trace event.
+    let trace_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&trace_path)
+        .unwrap();
+    let mut cmd = base_cmd(&home, &work);
+    cmd.args([
+        "--trace-fd",
+        "9",
+        &script.display().to_string(),
+        "trigger-401",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_fds(&mut cmd, Some((&trace_file, 9)));
+    let out = cmd.output().expect("run fallback 401");
+    drop(trace_file);
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fallback should succeed, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "served-by-backup:anthropic/claude-sonnet-4.6"
+    );
+    assert!(backup_marker.exists());
+
+    let trace_raw = fs::read_to_string(&trace_path).unwrap();
+    let events: Vec<anix_proto::trace::TraceEnvelope> = trace_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let fb = events
+        .iter()
+        .find(|e| e.event_type == "provider_fallback")
+        .expect("expected provider_fallback trace event");
+    assert_eq!(
+        fb.fields.get("route").and_then(Value::as_str),
+        Some("smart")
+    );
+    assert_eq!(
+        fb.fields.get("from_provider").and_then(Value::as_str),
+        Some("primary")
+    );
+    assert_eq!(
+        fb.fields.get("to_provider").and_then(Value::as_str),
+        Some("backup")
+    );
+    assert_eq!(
+        fb.fields.get("to_model").and_then(Value::as_str),
+        Some("anthropic/claude-sonnet-4.6")
+    );
+    assert_eq!(
+        fb.fields.get("code").and_then(Value::as_str),
+        Some("http_401")
+    );
+
+    // 2. Primary emits partial text delta then fails -> MUST NOT stitch or invoke backup!
+    let _ = fs::remove_file(&backup_marker);
+    let mut cmd2 = base_cmd(&home, &work);
+    cmd2.args([&script.display().to_string(), "trigger-partial"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out2 = cmd2.output().expect("run partial failure");
+    assert_ne!(
+        out2.status.code(),
+        Some(0),
+        "partial stream failure must fail without stitching"
+    );
+    assert!(
+        !backup_marker.exists(),
+        "backup provider must NEVER be called after partial output was emitted"
+    );
+
+    // 3. Unknown bare route alias via CLI --model fails closed with exit 2.
+    let mut cmd3 = base_cmd(&home, &work);
+    cmd3.args([
+        "--model",
+        "nonexistent-route",
+        &script.display().to_string(),
+        "hi",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let out3 = cmd3.output().expect("run unknown route");
+    assert_eq!(out3.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&root);
 }
