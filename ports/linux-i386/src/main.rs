@@ -18,6 +18,7 @@ use core::panic::PanicInfo;
 use anix_kernel::DeltaKind;
 use anix_proto::IR_VERSION;
 use anix_proto::ir::{OutputMode, StderrMode, ToolCall, ToolDef};
+use anix_proto::provider::TokenUsage;
 use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use anix_transport::ToolInvocationResult;
 use anix_transport::codec::jsonl;
@@ -56,12 +57,12 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
     let result = match invocation {
         Invocation::Help => abi::write(
             1,
-            b"Usage: anix [-c WAL] [--model MODEL] [--max-turns N] AGENT [PROMPT...]\n       anix --version\n",
+            b"Usage: anix [-q] [--stderr auto|explicit] [-c WAL] [--model MODEL] [--max-turns N] AGENT [PROMPT...]\n       anix --version\n",
         )
         .map_err(io_error),
         Invocation::Version => abi::write(
             1,
-            format!("anix {} (IR {IR_VERSION})\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+            format!("anix {} (ir_version={IR_VERSION})\n", env!("CARGO_PKG_VERSION")).as_bytes(),
         )
         .map_err(io_error),
         Invocation::Run {
@@ -69,6 +70,7 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
             context,
             model,
             max_turns,
+            quiet,
             prompt,
         } => (|| {
             let agent_text = read_text(agent)?;
@@ -76,7 +78,20 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
                 Some(text) => text,
                 None => read_stdin_all(4096)?,
             };
-            run(agent_text.trim(), &input, context, model, max_turns, false)
+            let stderr_mode = if quiet {
+                StderrMode::Explicit
+            } else {
+                StderrMode::Auto
+            };
+            run(
+                agent_text.trim(),
+                &input,
+                context,
+                model,
+                max_turns,
+                stderr_mode,
+                false,
+            )
         })(),
         Invocation::Boot => (|| {
             let agent = read_text(c"/etc/anix.agent")?;
@@ -87,6 +102,7 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
                 Some(BOOT_WAL_PATH),
                 None,
                 None,
+                StderrMode::Auto,
                 true,
             )?;
             abi::wait_forever()
@@ -255,7 +271,59 @@ struct LinuxHost<'a> {
     /// Present when `-c <WAL>` (or Boot mode) persists locally; `None` streams WAL over COM1.
     wal_file: Option<File>,
     shell: &'a CStr,
+    stderr_mode: StderrMode,
+    stderr_needs_newline: bool,
+    has_context: bool,
     buf: Vec<u8>,
+}
+
+impl<'a> LinuxHost<'a> {
+    fn write_stderr(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = abi::write(2, bytes);
+        self.stderr_needs_newline = !bytes.ends_with(b"\n");
+    }
+
+    fn ensure_stderr_newline(&mut self) {
+        if self.stderr_needs_newline {
+            let _ = abi::write(2, b"\n");
+            self.stderr_needs_newline = false;
+        }
+    }
+
+    fn writeln_stderr(&mut self, line: &str) {
+        self.ensure_stderr_newline();
+        let _ = abi::write(2, line.as_bytes());
+        let _ = abi::write(2, b"\n");
+    }
+}
+
+fn format_tool_preview(call: &ToolCall) -> String {
+    if let Some(cmd) = call
+        .arguments
+        .get("cmd")
+        .and_then(serde_json::Value::as_str)
+    {
+        return format!("[{}] $ {cmd}", call.name);
+    }
+    if let Some(values) = call
+        .arguments
+        .get("argv")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut parts = Vec::with_capacity(values.len());
+        for v in values {
+            if let Some(s) = v.as_str() {
+                parts.push(s);
+            }
+        }
+        if !parts.is_empty() {
+            return format!("[{}] $ {}", call.name, parts.join(" "));
+        }
+    }
+    format!("[{}]", call.name)
 }
 
 impl<'a> SerialPortHost for LinuxHost<'a> {
@@ -294,20 +362,46 @@ impl<'a> SerialPortHost for LinuxHost<'a> {
     }
 
     fn invoke_tool(&mut self, _assistant_turn: u64, call: &ToolCall) -> ToolInvocationResult {
+        if self.stderr_mode == StderrMode::Auto {
+            let preview = format_tool_preview(call);
+            self.writeln_stderr(&preview);
+        }
         invoke_guest_tool(self.shell, self.serial, call)
     }
 
     fn on_delta(&mut self, kind: DeltaKind, text: &str) {
-        if kind == DeltaKind::Text && !text.is_empty() {
-            let _ = abi::write(1, text.as_bytes());
+        if kind == DeltaKind::Reasoning && self.stderr_mode == StderrMode::Auto && !text.is_empty()
+        {
+            self.write_stderr(text.as_bytes());
         }
     }
 
-    fn on_reply(&mut self, reply: &str, streamed_text: bool) -> Result<()> {
-        if !streamed_text {
+    fn on_reply(&mut self, reply: &str, _streamed_text: bool) -> Result<()> {
+        self.ensure_stderr_newline();
+        if !reply.is_empty() {
             abi::write(1, reply.as_bytes()).map_err(io_error)?;
         }
-        abi::write(1, b"\n").map_err(io_error)
+        if !reply.ends_with('\n') {
+            abi::write(1, b"\n").map_err(io_error)?;
+        }
+        Ok(())
+    }
+
+    fn on_usage(&mut self, ctx_tokens: u64, run_usage: &TokenUsage, session_usage: &TokenUsage) {
+        if self.stderr_mode != StderrMode::Auto || run_usage.is_zero() {
+            return;
+        }
+        let mut line = format!(
+            "[usage] ctx {ctx_tokens} | run {}",
+            runner::format_usage_summary(run_usage)
+        );
+        if self.has_context {
+            line.push_str(&format!(
+                " | total {}",
+                runner::format_usage_summary(session_usage)
+            ));
+        }
+        self.writeln_stderr(&line);
     }
 }
 
@@ -317,6 +411,7 @@ fn run(
     context: Option<&CStr>,
     model: Option<&str>,
     max_turns: Option<u32>,
+    stderr_mode: StderrMode,
     force_fresh_wal: bool,
 ) -> Result<()> {
     let tools: Vec<ToolDef> = serde_json::from_str(&read_text(c"/etc/anix.tools")?)
@@ -325,13 +420,18 @@ fn run(
     let shell = CString::new(shell_path.trim()).map_err(|_| "invalid guest shell path")?;
     let serial = File::open(c"/dev/anixser", O_RDWR).map_err(io_error)?;
     serial.raw_serial().map_err(io_error)?;
-    abi::write(1, b"Anix Rust: waiting for Provider on COM1\n").map_err(io_error)?;
+    if stderr_mode == StderrMode::Auto {
+        abi::write(2, b"Anix Rust: waiting for Provider on COM1\n").map_err(io_error)?;
+    }
 
     let mut host = LinuxHost {
         serial: &serial,
         serial_in: Lines::new(&serial),
         wal_file: None,
         shell: &shell,
+        stderr_mode,
+        stderr_needs_newline: false,
+        has_context: context.is_some(),
         buf: Vec::new(),
     };
     let guest = read_text(c"/etc/anix-id").unwrap_or_else(|_| "0.01".into());
@@ -368,7 +468,7 @@ fn run(
         max_turns: turns,
         max_output_tokens: Some(768),
         wal_config: WalConfigSnapshot {
-            stderr: Some(StderrMode::Auto),
+            stderr: Some(stderr_mode),
             output: Some(OutputMode::Reply),
             shell: Some(shell.to_string_lossy().into_owned()),
             tool_name,

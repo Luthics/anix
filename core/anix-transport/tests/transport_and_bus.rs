@@ -214,6 +214,18 @@ impl anix_transport::SerialPortHost for MockSerialHost {
         self.replies.push((reply.to_string(), streamed_text));
         Ok(())
     }
+
+    fn on_usage(
+        &mut self,
+        ctx_tokens: u64,
+        run_usage: &anix_proto::provider::TokenUsage,
+        _session_usage: &anix_proto::provider::TokenUsage,
+    ) {
+        self.outbound.push(format!(
+            "USAGE ctx={ctx_tokens} {}",
+            anix_transport::runner::format_usage_summary(run_usage)
+        ));
+    }
 }
 
 #[test]
@@ -270,6 +282,7 @@ fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
     assert_eq!(host.streamed, "Running Linux 0.01");
     assert_eq!(host.replies, vec![("Running Linux 0.01".into(), true)]);
     assert!(host.outbound[1].contains("\"model\":\"gpt-5.4-mini\""));
+    assert!(host.outbound.iter().any(|l| l.starts_with("USAGE ctx=")));
     assert!(host.wal_lines.len() >= 5);
 
     // Simulate crash with an unclosed trailing tool call, then resume from WAL.

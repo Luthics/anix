@@ -22,7 +22,9 @@ use anix_proto::ir::{
     HeaderTag, IrHeader, IrMessage, IrMeta, OutputMode, StderrMode, ToolCall, ToolDef,
 };
 use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
-use anix_proto::provider::{ProviderEvent, ProviderRequestRef, RequestHeaderRef, RequestTag};
+use anix_proto::provider::{
+    ProviderEvent, ProviderRequestRef, RequestHeaderRef, RequestTag, TokenUsage,
+};
 use anix_proto::wal::{WalConfigSnapshot, WalEvent, ir_message_to_wal_event};
 
 use crate::codec::jsonl;
@@ -67,8 +69,8 @@ impl SessionSpec {
             max_output_tokens: self.max_output_tokens,
             params: BTreeMap::new(),
             meta: IrMeta {
-                stderr_mode: StderrMode::Auto,
-                output_mode: Some(OutputMode::Reply),
+                stderr_mode: self.wal_config.stderr.unwrap_or(StderrMode::Auto),
+                output_mode: Some(self.wal_config.output.unwrap_or(OutputMode::Reply)),
                 cwd: "/".into(),
                 turn_budget: Some(self.max_turns),
                 extra: BTreeMap::new(),
@@ -124,6 +126,34 @@ pub trait SerialPortHost {
     /// via [`Self::on_delta`].
     fn on_reply(&mut self, _reply: &str, _streamed_text: bool) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Optional: receive cycle completion token usage summary (`ctx_tokens`, `run_usage`, `session_usage`).
+    fn on_usage(&mut self, _ctx_tokens: u64, _run_usage: &TokenUsage, _session_usage: &TokenUsage) {
+    }
+}
+
+/// Format a [`TokenUsage`] summary matching `host/anix-core`'s `[usage]` line.
+pub fn format_usage_summary(u: &TokenUsage) -> String {
+    let mut extras = Vec::new();
+    if u.cached() > 0 {
+        extras.push(format!("cached={}", u.cached()));
+    }
+    if u.cache_write() > 0 {
+        extras.push(format!("write={}", u.cache_write()));
+    }
+    if u.reasoning() > 0 {
+        extras.push(format!("reasoning={}", u.reasoning()));
+    }
+    if extras.is_empty() {
+        format!("in={} out={}", u.input_tokens, u.output_tokens)
+    } else {
+        format!(
+            "in={} out={} ({})",
+            u.input_tokens,
+            u.output_tokens,
+            extras.join(" ")
+        )
     }
 }
 
@@ -361,6 +391,11 @@ impl KernelRunner {
                     }
                     KernelEffect::CycleCompleted { reply, .. } => {
                         host.on_reply(&reply, streamed_text)?;
+                        host.on_usage(
+                            self.kernel.session.current_context_tokens(),
+                            &self.kernel.session.run_usage,
+                            &self.kernel.session.session_usage,
+                        );
                         streamed_text = false;
                     }
                     KernelEffect::CycleFailed { reason, .. } => {

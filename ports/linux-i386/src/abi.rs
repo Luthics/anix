@@ -19,6 +19,7 @@ pub enum Invocation {
         context: Option<&'static CStr>,
         model: Option<&'static str>,
         max_turns: Option<u32>,
+        quiet: bool,
         prompt: Option<String>,
     },
 }
@@ -66,6 +67,7 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
     let mut context: Option<&'static CStr> = None;
     let mut model: Option<&'static str> = None;
     let mut max_turns: Option<u32> = None;
+    let mut quiet = false;
     let mut agent: Option<&'static CStr> = None;
     let mut prompt_words: Vec<&'static str> = Vec::new();
     let mut after_dashdash = false;
@@ -86,6 +88,25 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
             match bytes {
                 b"--version" | b"-V" => return Ok(Invocation::Version),
                 b"--help" | b"-h" => return Ok(Invocation::Help),
+                b"-q" | b"--quiet" => {
+                    quiet = true;
+                    idx += 1;
+                    continue;
+                }
+                b"--stderr" => {
+                    idx += 1;
+                    if idx >= count {
+                        return Err("missing value after --stderr");
+                    }
+                    let val = arg_at(idx).to_str().map_err(|_| "--stderr must be UTF-8")?;
+                    quiet = match val {
+                        "auto" => false,
+                        "explicit" => true,
+                        _ => return Err("expected `auto` or `explicit` for --stderr"),
+                    };
+                    idx += 1;
+                    continue;
+                }
                 b"--" => {
                     after_dashdash = true;
                     idx += 1;
@@ -150,6 +171,20 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
                     idx += 1;
                     continue;
                 }
+                _ if bytes.starts_with(b"--stderr=") => {
+                    let val = arg
+                        .to_str()
+                        .map_err(|_| "--stderr must be UTF-8")?
+                        .strip_prefix("--stderr=")
+                        .unwrap_or("");
+                    quiet = match val {
+                        "auto" => false,
+                        "explicit" => true,
+                        _ => return Err("expected `auto` or `explicit` for --stderr"),
+                    };
+                    idx += 1;
+                    continue;
+                }
                 _ if bytes.starts_with(b"-") && bytes.len() > 1 => {
                     return Err("unknown option (see --help)");
                 }
@@ -174,6 +209,7 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
         context,
         model,
         max_turns,
+        quiet,
         prompt,
     })
 }
