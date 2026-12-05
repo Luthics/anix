@@ -1,125 +1,187 @@
-# Anix (POSIX-Native Agent Core & Runtime)
+<div align="center">
 
-POSIX-native Agent kernel and reference runtime (`ir_version = 1`, Core spec `v0.4.0-rfc` in [docs/RFC.md](docs/RFC.md), Architecture in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), Reference Runtime guide in [docs/RUNTIME.md](docs/RUNTIME.md)) built in Rust as independent static binaries with zero external runtime dependencies.
+# Anix
 
-> **Core philosophy**: The kernel owns only three primitives — an **Agent file (`*.agent`)**, a **Tree WAL**, and a **Maildir**. Every wakeup is a message arriving in Maildir; every callback is `anix send`.
+**An AI agent kernel dissolved into POSIX.**
 
-## Layered Architecture
+[![Release](https://img.shields.io/github/v/release/Luthics/anix?style=flat-square)](https://github.com/Luthics/anix/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
+[![no_std Core](https://img.shields.io/badge/core-no__std%20Rust-orange?style=flat-square)](docs/ARCHITECTURE.md)
 
-Anix follows a strict, unidirectional 4-tier progression enforced at the **POSIX process & wire-protocol boundary**:
+</div>
 
-| Tier | Name | Scope & Repository | Role |
-| :--- | :--- | :--- | :--- |
-| **Layer 1** | **`anix-core`** | This repo ([docs/RFC.md](docs/RFC.md), Normative) | Minimal POSIX Agent kernel (`anix` + `anix-proto`): two-axis contract (`shell` + `output`), FD 0/1/2/4..9, Tree WAL (`--leaf`, `fork`, `fsck`, `log`), unified Maildir event loop (`--inbox`, `send [--wait]`, `--notify`, `hold` leases), POSIX `StrictModes`, and language-agnostic wire protocols. Zero dependencies on any shell, approval UI, LLM SDK, or TUI. |
-| **Layer 2** | **`anix-runtime`** | This repo ([docs/RUNTIME.md](docs/RUNTIME.md), Informative) | Batteries-included reference distribution: `anix` + `msh` (with background reaper) + `anix-approve` (shell approval wrapper) + `a*` tools (`aview`, `aclr`, `aplan`, `asub`, `aedit`) + `anix-provider` + standalone `pre-context.d/` hooks (`10-agents-md`, `15-memory`, `20-skills`, `30-tips`) + `install.sh` / `install.ps1`. Every non-core component is replaceable. |
-| **Layer 3** | **`anix-agent`** | Separate repo (out of Core RFC) | High-level interactive shell / coding harness (Claude Code / Pi style: TUI, session tree browser, approval UI, diff viewer) driving `anix-runtime` strictly over RFC protocols. |
-| **Layer 4** | **`anix-*`** | Separate repos (out of Core RFC) | Independent ecosystem packages: custom providers, policy engines, socket bridges, trace dashboards, domain agent/skill packs in any language. |
+Anix strips the AI agent harness down to **three POSIX primitives**: an executable **`*.agent`** file, a forkable **Tree WAL**, and a **Maildir**.
 
-## Quick Install
+Looking for an interactive coding terminal? Install **[anix-tui](https://github.com/Luthics/anix-tui)** (the official Layer 3 terminal workbench).  
+Embedding Anix in Python, Go, C, or browsers? See **[`bindings/`](bindings/README.md)** (`libanix` C ABI & WebAssembly).  
+Want the wire specification? Read **[`docs/RFC.md`](docs/RFC.md)**.
 
-Install the latest prebuilt release (`macOS` Apple Silicon / Intel, `Linux` x86_64 / arm64 static musl, `Windows 10 1809+ / 11` x86_64) into `~/.local`, along with a starter `~/.config/anix/config.toml`, `hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}`, and `~/.config/anix/agents/bash.agent`:
+---
 
-**Linux / macOS:**
+## Why Anix
+
+Most agent harnesses are monolithic apps that bundle a TUI, an LLM SDK, an approval UI, a database, and a plugin framework into one Node/Python runtime.
+
+Anix takes the opposite stance: **agents are POSIX processes, not apps.**
+
+- **Zero runtime dependencies.** Ships as standalone static Rust binaries — no Node.js, no Python, no daemon required to get started.
+- **Composable like Unix tools.** Every `*.agent` script runs via shebang, speaks `stdin`/`stdout`/`stderr`, composes over pipes, wakes up via Maildir (`anix send`), and branches conversations with zero-copy `anix fork`.
+- **Mechanism separated from policy.** Shells (`msh`, `/bin/sh`), approval wrappers (`anix-approve`), LLM providers (`anix-provider`), context hooks (`pre-context.d/`), and UIs (`anix-tui`) all plug in across language-agnostic process and wire boundaries. Replace any layer without touching the kernel.
+- **One `#![no_std]` Sans-I/O kernel everywhere.** The same deterministic state machine and `fsck`-verifiable Tree WAL runs from **1991 Linux 0.01 (4 MiB RAM 386)** and **Windows 95** through **ESP32-C3 microcontrollers** and **browser WebAssembly** to modern **Linux, macOS, Windows, and Docker**.
+
+---
+
+## Quickstart
+
+### Install
+
+**macOS / Linux:**
 
 ```sh
-# Public repo (direct curl)
 curl -fsSL https://raw.githubusercontent.com/Luthics/anix/main/install.sh | sh
-
-# Private repo (via authenticated GitHub CLI)
-gh api repos/Luthics/anix/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-**Windows (PowerShell 5.1 / PowerShell 7):**
+**Windows (PowerShell 5.1 / 7):**
 
 ```powershell
 irm https://raw.githubusercontent.com/Luthics/anix/main/install.ps1 | iex
 ```
 
-> **Windows shell note**: `msh.exe` defaults to PowerShell 7 (`pwsh.exe`) when installed and automatically falls back to built-in Windows PowerShell 5.1 (`powershell.exe`). Commands are executed via UTF-16LE `-EncodedCommand` with UTF-8 no-BOM encoding. Installing [PowerShell 7](https://aka.ms/powershell) is recommended for best performance and cross-platform syntax compatibility.
-
-Then configure your provider endpoint and API key in `~/.config/anix/config.toml` (using `<provider>/<model>` targets or named `[routes]` fallback chains), verify with `anix --doctor` and `anix models`, and run:
+Export an API key (or edit `~/.config/anix/config.toml`), verify your setup, and run:
 
 ```sh
+export OPENAI_API_KEY="sk-..."
 anix --doctor
-anix models
 ~/.config/anix/agents/bash.agent "show disk usage"
 ```
 
-## Run with Docker
+---
 
-The Layer 2 runtime image uses the Linux release binaries for `linux/amd64` and `linux/arm64`. Replace `vX.Y.Z` with the published release tag. Set `OPENAI_API_KEY` and `ANIX_MODEL` (as `<provider>/<model>`, e.g. `openai-responses/gpt-5.4`) in your environment to use the bundled OpenAI Responses example.
+## What It Looks Like
 
-```sh
-image=ghcr.io/luthics/anix-runtime:vX.Y.Z
-config=/usr/share/anix/examples/config.toml
-agent=/usr/share/anix/examples/bash.agent
+### 1. Executable Agents & Unix Pipes
 
-printf '%s\n' 'Reply with a short greeting.' | docker run --rm -i \
-  -e OPENAI_API_KEY -e ANIX_MODEL "$image" --config "$config" --shell none "$agent"
+Write a plain Markdown file with YAML frontmatter and `chmod +x` it:
+
+```markdown
+#!/usr/bin/env anix
+---
+name: reviewer
+model: openai-responses/gpt-5.4
+shell: none
+output: reply
+---
+Review the diff on stdin and return only high-risk bugs as concise bullet points.
 ```
 
-For a resident agent, use a local named volume and mount it at `/data` on every run so the WAL, branch references, and Maildir persist across container replacement.
+Compose agents with ordinary shell pipelines:
 
 ```sh
-docker run --rm -d --name anix-worker --mount type=volume,src=anix-data,dst=/data \
-  -e OPENAI_API_KEY -e ANIX_MODEL "$image" --config "$config" --shell none \
-  -c /data/session.ctx.jsonl --inbox /data/inbox --idle-timeout 0 "$agent"
-docker exec anix-worker anix send /data/inbox --wait --timeout 60 'Reply with a short greeting.'
-docker stop anix-worker
+git diff main | ./reviewer.agent -q | ./translator.agent -q > review.md
 ```
 
-Pass a different `.agent` or `--config` path to use your own agent or Provider. The image runs as UID/GID `10001`, so mounted input files must be readable by that user. For synchronous Maildir calls, run `anix send --wait` inside the worker container so both processes can access the temporary reply directory.
+### 2. Tree WAL Persistence & Zero-Copy Parallel Forking
 
-To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build -f packaging/docker/Dockerfile --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash packaging/docker/smoke.sh anix-runtime:local` to test the result with an offline Mock Provider.
+Every session is an append-only Tree WAL JSONL file — inspectable, verifiable, and forkable across concurrent processes without copying history:
 
-The Release workflow publishes the multi-platform image to GitHub Container Registry on `v*` tag pushes using its `GITHUB_TOKEN`. A manually dispatched Release workflow builds and tests the images. GHCR packages are private on first publication by default. For a private package, sign in to `ghcr.io` with a personal access token (classic) that has `read:packages` access before pulling.
+```sh
+# Persist a session
+./coder.agent -c session.wal.jsonl "Audit the auth module"
 
-## Workspace Architecture
+# Fork from node #4 into an independent branch (read-only parent link, separate lock)
+anix fork session.wal.jsonl --leaf 4 -o branch-b.wal.jsonl
+./coder.agent -c branch-b.wal.jsonl "Try a lock-free redesign instead"
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the concentric-ring dependency invariants.
+# Verify integrity & inspect lineage
+anix fsck branch-b.wal.jsonl
+anix log branch-b.wal.jsonl
+```
 
-### Root Workspace (`core/`, `codecs/`, `host/`)
+### 3. Resident Agents & Maildir IPC
 
-| Crate | Binary | Default FHS Install Path | Role |
-| :--- | :--- | :--- | :--- |
-| [`core/anix-proto`](core/anix-proto) | _(lib, `no_std`)_ | — | Single source of truth for Canonical IR v1 JSONL, Tree WAL events, Maildir envelope headers (including `Anix-X-*` Layer 4+ extensions), Provider events, `$ANIX_CTL` frames, Trace envelope, and standard exit codes. |
-| [`core/anix-kernel`](core/anix-kernel) | _(lib, `no_std`)_ | — | Pure Sans-I/O Agent Loop, Tree WAL lineage/recovery, and Mailbox/Hold/Steering state machine (`step(KernelEvent, now_ms) -> Vec<KernelEffect>`). |
-| [`core/anix-transport`](core/anix-transport) | _(lib, `no_std`)_ | — | Transport-decoupled ports (`MailboxTransport`, `InferenceTransport`, `ToolTransport`, `JournalTransport`), opaque `Endpoint` URIs, wire codecs, `InMemoryBus`, and shared `SerialKernelRunner`. |
-| [`codecs/anix-llm-codec`](codecs/anix-llm-codec) | _(lib, `no_std`)_ | — | Pure Sans-I/O HTTP/SSE encoder, incremental stream decoder, `/models` discovery codec, and HTTP error classifier for OpenAI Responses, OpenAI Compat, and Anthropic Messages. |
-| [`host/anix-os`](host/anix-os) | _(lib)_ | — | Layer 0 OS primitives (POSIX & Win32, with optional `legacy-win9x` confinement). |
-| [`host/anix-core`](host/anix-core) | `anix` | `~/.local/bin/anix` | Modern OS host interpreter: CLI (`run`, `send [--x-header]`, `fork`, `fsck`, `log`, `models`, `--doctor`), 4-layer config with `<provider>/<model>` & `[routes]` fallback, FD 0/1/2/4..9 & `--trace-fd`, Tree WAL + cross-file `fork`, unified Maildir loop (`--inbox`/`hold`/`--notify`/`--lock-wait`), POSIX `StrictModes`, signals, Landlock. |
-| [`host/msh`](host/msh) | `msh` | `~/.local/libexec/anix/msh` | Model-oriented non-interactive shell wrapper: anti-hang env, binary circuit breaker, ANSI stripping, output folding, Windows console OEM/UTF-8 decoding, and background reaper notifying `$ANIX_INBOX` via Maildir + `$ANIX_CTL` `hold` leases. |
-| [`host/anix-providers`](host/anix-providers) | `anix-provider` | `~/.local/libexec/anix/anix-provider` | Thin `ureq` HTTP/SSE driver over `anix-llm-codec` supporting persistent `coprocess` and `oneshot` modes; dialect selected via `[providers.<name>].args` (`openai-responses`, `openai-compat`, `anthropic`). |
-| [`host/anix-tools`](host/anix-tools) | `aview`, `aclr`, `aplan`, `asub`, `aedit`, `anix-hook`, `anix-approve` | `~/.local/libexec/anix/{tools/,anix-hook,anix-approve}` | Layer 2 model tools, standalone `pre-context.d` hook runner, and composable shell approval wrapper (`anix-approve -- msh`). |
+Turn any agent into a persistent, event-driven daemon (`inotify`/`kqueue`/Win32) with crash deduplication, synchronous RPC, and `Anix-X-*` routing headers:
 
-### Bindings, Ports & Packaging (Independent Workspaces)
+```sh
+# Start a resident worker
+./coder.agent -c worker.wal.jsonl --inbox /tmp/worker-inbox --idle-timeout 0 &
 
-Kept strictly outside the root `Cargo.toml` workspace so exotic toolchains never pollute native OS builds:
+# Synchronous request/reply over Maildir
+anix send /tmp/worker-inbox --wait --timeout 60 "Run the test suite and summarize failures"
 
-| Path | Target / Deliverable | Role |
+# Async delivery with Layer 4 routing metadata
+anix send /tmp/outbox --x-header To=cap://reviewer --x-header Hop-Limit=4 "Audit PR #152"
+```
+
+### 4. Multi-Provider Routing & Cycle-Sticky Fallback
+
+Select models uniformly as `<provider>/<model>` or declare deterministic fallback chains in `~/.config/anix/config.toml`:
+
+```toml
+[defaults]
+model = "fast"
+
+[routes]
+fast = ["openai-responses/gpt-5.4", "anthropic/claude-sonnet-4-5"]
+
+[providers.openai-responses]
+bin = "anix-provider"
+args = ["openai-responses"]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.anthropic]
+bin = "anix-provider"
+args = ["anthropic"]
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+```
+
+Fallback triggers strictly on zero-delta failures (`401`/`402`/`403`/`404`/`429`/`5xx`/network/timeout), strips incompatible provider state across providers, and sticks to the healthy candidate for the rest of the cycle. Discover available models across providers with `anix models`.
+
+---
+
+## One Kernel, 1991 → 2026
+
+Every target below runs the **same `#![no_std]` `anix-kernel` state machine** and produces **`anix fsck`-compatible Tree WALs**:
+
+| Platform | Target / Artifact | Notes |
 | :--- | :--- | :--- |
-| [`bindings/c`](bindings/c) | `libanix.so` / `libanix.dylib` / `anix.dll` + `anix.h` | Stable C ABI embedding `anix-kernel` + `anix-llm-codec` for Python, Go, Swift, Bun, Node, and C/C++ hosts. |
-| [`bindings/wasm`](bindings/wasm) | `anix-wasm` (`wasm32-unknown-unknown`) | WebAssembly binding (`wasm-bindgen`) driving `anix-kernel` + `anix-llm-codec` directly in browsers, Web Workers, Cloudflare Workers, Deno, and Node. |
-| [`ports/esp32c3`](ports/esp32c3) | `riscv32imc-unknown-none-elf` | Bare-metal `#![no_std]` RISC-V microcontroller runtime streaming WAL and envelopes over UART0. |
-| [`ports/linux-i386`](ports/linux-i386) | i386 `a.out` / `ELF32` (`int 0x80`) | Freestanding `#![no_std]` legacy Linux port covering Linux 0.01 (1991) through Linux 2.4+ over COM1 serial. |
-| [`packaging/docker`](packaging/docker) | `ghcr.io/luthics/anix-runtime` | Multi-arch (`linux/amd64`, `linux/arm64`) OCI container image + offline smoke harness. |
-| [`packaging/legacy-windows`](packaging/legacy-windows) | Win95 / Win98 / NT 4.0 / WinXP / Win7 SP1 | Cross-compilation driver (`build.ps1`) and Win9x IAT shim (`win9x-compat.c`) targeting historical Windows releases with zero UCRT DLL imports on Win7. |
+| **Linux / macOS / Windows 10–11** | `anix-<tag>-{linux-musl,apple-darwin,windows-msvc}.tar.gz` | Pure static musl on Linux (incl. Landlock `--sandbox`); native Win32/PowerShell on Windows |
+| **Docker (OCI)** | `ghcr.io/luthics/anix-runtime:<tag>` | Multi-arch (`linux/amd64`, `linux/arm64`), non-root UID `10001` ([guide](packaging/docker/README.md)) |
+| **Browser / Workers (WASM)** | `anix-wasm-<tag>.tar.gz` | Direct `fetch()` + `ReadableStream` via `anix-llm-codec`, zero backend process ([guide](bindings/wasm/README.md)) |
+| **C ABI (`libanix`)** | `libanix-<tag>-*.tar.gz` | `.so` / `.dylib` / `.dll` + `anix.h` for Python, Go, Swift, Bun, Node, C/C++ ([guide](bindings/c/README.md)) |
+| **ESP32-C3 (RISC-V MCU)** | `anix-esp32c3-<tag>.tar.gz` | Bare-metal `#![no_std]` firmware streaming WAL & envelopes over UART0 ([guide](ports/esp32c3/README.md)) |
+| **Windows 95 / XP / Win7 SP1** | `anix-<tag>-windows-{win9x,xp,win7}.tar.gz` | Native Win32 builds with Win9x IAT shim & zero-UCRT static CRT on clean Win7 ([guide](packaging/legacy-windows/README.md)) |
+| **Linux 0.01 (1991) – 2.4+ i386** | `anix-linux-i386-<tag>.tar.gz` | Freestanding `int 0x80` `a.out` & `ELF32` binaries running on 4 MiB RAM 386 ([guide](ports/linux-i386/README.md)) |
 
-## Development Commands
+---
+
+## Repository & Docs
+
+| Path | Description |
+| :--- | :--- |
+| **[`core/`](core/)** | `#![no_std]` + `alloc` protocol (`anix-proto`), Sans-I/O kernel (`anix-kernel`), and transport ports (`anix-transport`) |
+| **[`codecs/`](codecs/README.md)** | `#![no_std]` Sans-I/O HTTP/SSE wire codec (`anix-llm-codec`) for OpenAI Responses, OpenAI Compat, and Anthropic |
+| **[`host/`](host/)** | Native OS runtime: `anix` (`anix-core`), `msh`, `anix-provider`, `anix-os`, and Layer 2 tools (`aedit`, `aview`, `aclr`, `aplan`, `asub`, `anix-hook`, `anix-approve`) |
+| **[`bindings/`](bindings/README.md)** | Standalone C ABI (`bindings/c`) and WebAssembly (`bindings/wasm`) workspaces |
+| **[`ports/`](ports/README.md)** | Standalone `#![no_std]` ports for ESP32-C3 (`ports/esp32c3`) and legacy Linux i386 (`ports/linux-i386`) |
+| **[`packaging/`](packaging/README.md)** | Multi-arch [Docker image](packaging/docker/README.md) and [legacy Windows](packaging/legacy-windows/README.md) cross-build scripts |
+| **[`docs/RFC.md`](docs/RFC.md)** | Normative Core specification (CLI, Tree WAL, Maildir IPC, FD contracts, StrictModes, wire protocols) |
+| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Two-layer decoupling architecture and concentric-ring dependency invariants |
+| **[`docs/RUNTIME.md`](docs/RUNTIME.md)** | Layer 2 reference runtime guide (`msh`, `anix-approve`, `anix-provider`, tools, hooks, Windows notes) |
+
+### Ecosystem
+
+- **[anix-tui](https://github.com/Luthics/anix-tui)** — Interactive inline terminal coding workbench (Layer 3) driving `anix` strictly over external wire protocols.
+
+## Build from Source
 
 ```sh
-# Format, lint, and test
 cargo fmt --all -- --check
-cargo xcheck
 cargo xclippy
 cargo xtest
-
-# Static Linux x86_64 release build (requires x86_64-unknown-linux-musl target)
-cargo build --release --workspace --target x86_64-unknown-linux-musl
-
-# Install locally built binaries & Layer 2 hooks into ~/.local and ~/.config/anix
-./scripts/install-local.sh          # Linux / macOS
-.\scripts\install-local.ps1         # Windows (PowerShell)
+./scripts/install-local.sh    # Linux / macOS (Windows: .\scripts\install-local.ps1)
 ```
 
 ## License
