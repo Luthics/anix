@@ -346,7 +346,7 @@ pub fn invoke_route(
     pool: &mut ProviderPool,
     stderr_tracker: &StderrTracker,
     tracer: &mut Tracer,
-) -> Result<(ProviderTurnResult, ModelTarget), ProviderError> {
+) -> Result<(ProviderTurnResult, ModelTarget, usize), ProviderError> {
     debug_assert!(!targets.is_empty(), "route targets must be non-empty");
     let primary_provider = &cfg.provider;
 
@@ -366,7 +366,7 @@ pub fn invoke_route(
         let effective_stream = if idx > 0 || target.provider != *primary_provider {
             let mut s = stream.clone();
             s.header.params = cfg.effective_params_for(&target.provider);
-            if target.provider != *primary_provider {
+            if idx > 0 && target.provider != targets[0].provider {
                 for msg in &mut s.messages {
                     if let IrMessage::Assistant {
                         provider_opaque, ..
@@ -396,7 +396,7 @@ pub fn invoke_route(
             stderr_tracker,
             tracer,
         ) {
-            Ok(result) => return Ok((result, target.clone())),
+            Ok(result) => return Ok((result, target.clone(), idx)),
             Err(err) if idx + 1 < targets.len() && err.can_fallback() => {
                 let next = &targets[idx + 1];
                 let code = err.error_code().to_owned();

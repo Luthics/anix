@@ -146,7 +146,7 @@ fn main() -> StdExitCode {
 
 fn format_completed_output(raw_output: &[u8], exit_code: i32) -> Option<String> {
     #[cfg(windows)]
-    let decoded = if std::env::var("MSH_WINDOWS_CONSOLE_TEXT").as_deref() == Ok("1")
+    let decoded = if std::env::var("MSH_WINDOWS_CONSOLE_TEXT").as_deref() != Ok("0")
         && std::str::from_utf8(raw_output).is_err()
         && raw_output
             .iter()

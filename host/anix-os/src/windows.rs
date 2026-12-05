@@ -41,8 +41,18 @@ pub fn decode_oem_console_text(bytes: &[u8]) -> Option<String> {
     let mut units = vec![0u16; bytes.len()];
     // SAFETY: Both buffers are valid for the supplied lengths. Conversion of an
     // OEM code page uses at most one UTF-16 code unit per input byte.
-    let written =
-        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, units.as_mut_ptr(), len) };
+    // MB_ERR_INVALID_CHARS (0x8) rejects malformed byte sequences so binary noise returns None.
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            units.as_mut_ptr(),
+            len,
+        )
+    };
     if written <= 0 {
         return None;
     }
@@ -63,7 +73,12 @@ pub fn discover_home_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(s));
         }
     }
-    None
+    // Windows 95/98/ME have neither HOME nor USERPROFILE set by default; fall back to
+    // WINDIR or current working directory so explicit `--config` / `ANIX_CONFIG` works out of the box.
+    if let Some(v) = env::var_os("WINDIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    env::current_dir().ok()
 }
 
 pub fn current_uid() -> u32 {

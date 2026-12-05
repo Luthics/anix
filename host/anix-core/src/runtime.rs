@@ -1286,6 +1286,7 @@ fn run_inference_cycle(
     let tools_dir = cfg.paths.effective_tools_dir();
 
     let mut cycle_turns: u32 = 0;
+    let mut route_start_idx: usize = 0;
     let mut captured_explicit_out = Vec::<u8>::new();
 
     loop {
@@ -1423,9 +1424,9 @@ fn run_inference_cycle(
             (OutputMode::Explicit | OutputMode::None, _) => TextStreamMode::StderrIfAuto,
         };
 
-        let (response, active_target) = match provider::invoke_route(
+        let (response, active_target, route_offset) = match provider::invoke_route(
             &cfg.model_ref,
-            &cfg.targets,
+            &cfg.targets[route_start_idx..],
             cfg,
             &state.session_id,
             &ir_stream,
@@ -1460,6 +1461,7 @@ fn run_inference_cycle(
             }
         };
 
+        route_start_idx += route_offset;
         let assistant_turn_id = state.alloc_turn_id();
         let assistant_msg = response.assistant_message(assistant_turn_id);
 

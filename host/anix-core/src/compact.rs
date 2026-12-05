@@ -462,7 +462,7 @@ fn run_builtin_compactor(
         .unwrap_or(1);
     compact_ir.messages.push(IrMessage::user(next_tid, prompt));
 
-    let (res, _serving_target) = provider::invoke_route(
+    let (res, _serving_target, _offset) = provider::invoke_route(
         cfg.compact_model_ref(),
         cfg.compact_targets(),
         cfg,

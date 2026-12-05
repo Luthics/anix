@@ -6,7 +6,7 @@ Build glue and Win32 IAT compatibility shim for running real native Rust `anix`,
 | --- | --- | --- | --- | --- |
 | `-Target Win9x` | Windows 95 OSR2, Windows 98 SE, Windows NT 4.0 | `i586-rust9x-windows-msvc` | `4.0` | Links `win9x-compat.c`, enables `legacy-win9x` (16-byte heap alignment + x87 FPU mask + `LockFile` fallback), disables TLS (`--no-default-features`) |
 | `-Target XP` | Windows XP SP3 | `i686-rust9x-windows-msvc` | `5.01` | Uses `rust9x` without `unicows` or `win9x-compat.c`, disables TLS (`--no-default-features`) |
-| `-Target Win7` | Windows 7 SP1 x64 | `x86_64-win7-windows-gnu` | `6.1` | Builds `std` via `rust-src` + MinGW-w64 GCC, full TLS enabled |
+| `-Target Win7` | Windows 7 SP1 x64 | `x86_64-win7-windows-msvc` | `6.1` | Builds `std` via `rust-src` with `+crt-static` (zero `api-ms-win-crt-*` DLLs), full TLS enabled |
 
 ## Files
 
@@ -29,10 +29,6 @@ Build glue and Win32 IAT compatibility shim for running real native Rust `anix`,
 ## Runtime Tips for Win95 / Win98
 
 - Point `HOME` to a writable directory (e.g. `SET HOME=C:\ANIXLAB\HOME`) and place `config.toml` at `%HOME%\.config\anix\config.toml`.
-- For native `COMMAND.COM` execution via `MSH.EXE`, set:
-  ```bat
-  SET MSH_WIN_SHELL=C:\COMMAND.COM
-  SET MSH_WINDOWS_CONSOLE_TEXT=1
-  ```
+- For native `COMMAND.COM` execution via `MSH.EXE`, set `SET MSH_WIN_SHELL=C:\COMMAND.COM` (OEM console text decoding is enabled automatically on Windows; set `MSH_WINDOWS_CONSOLE_TEXT=0` to disable).
 - Without TLS (`Win9x` / `XP`), point the provider `base_url` at a local/LAN HTTP OpenAI-compatible proxy.
 - On consoles without VT/ANSI support, `anix` automatically falls back to native `SetConsoleTextAttribute` dim styling instead of emitting ANSI escapes, and `$ANIX_CTL` falls back to a temporary file relay when Win32 Named Pipe Server creation is unavailable.

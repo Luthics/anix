@@ -69,16 +69,15 @@ if ($Release) {
 }
 
 if ($Target -eq 'Win7') {
-    # The Tier 3 target builds its standard library from the stable rust-src component.
-    $gcc = (Get-Command gcc.exe -ErrorAction Stop).Source
-    if ((& $gcc -dumpmachine) -ne 'x86_64-w64-mingw32') {
-        throw 'Win7 requires an x86-64 MinGW-w64 GCC toolchain.'
-    }
+    # Build with the Tier 3 MSVC target + static CRT so clean Windows 7 SP1 machines
+    # (without KB2999226 UCRT update) run out of the box with zero api-ms-win-crt-* DLLs.
     $toolchain = 'stable'
-    $rustTarget = 'x86_64-win7-windows-gnu'
+    $rustTarget = 'x86_64-win7-windows-msvc'
     $buildEnvironment['RUSTC_BOOTSTRAP'] = '1'
-    $buildEnvironment['CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER'] = $gcc
-    $buildEnvironment['CC_x86_64_win7_windows_gnu'] = $gcc
+    $buildEnvironment['CARGO_ENCODED_RUSTFLAGS'] = @(
+        '-Ctarget-feature=+crt-static',
+        '-Clink-arg=/DEBUG:NONE'
+    ) -join [char]31
     $cargoArgs += @('-Z', 'build-std=std,panic_abort')
 } else {
     if (-not $SdkRoot) {
