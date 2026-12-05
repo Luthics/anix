@@ -15,9 +15,9 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-anix-kernel = { path = "../../crates/anix-kernel" }
-anix-proto = { path = "../../crates/anix-proto", default-features = false }
-anix-transport = { path = "../../crates/anix-transport", default-features = false }
+anix-kernel = { path = "../../core/anix-kernel" }
+anix-proto = { path = "../../core/anix-proto", default-features = false }
+anix-transport = { path = "../../core/anix-transport", default-features = false }
 js-sys = "0.3"
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 wasm-bindgen = "0.2"

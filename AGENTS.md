@@ -7,10 +7,10 @@
 - 如发现协议缺口或需调整协议/行为，**必须先与用户明确沟通确认，严禁擅自修改 RFC 或偏离规范实现**。
 
 ## 2. Workspace 边界
-- `crates/anix-proto`（Layer 1）：唯一线协议事实源，**禁止引入网络 / 异步 / OS 运行时依赖**。
-- `crates/anix-core`（Layer 1，`anix`）：纯内核解释器，**严禁依赖** `msh` / `anix-providers` / `anix-tools`，**严禁**内置审批策略、技能/指南 Prompt 注入、硬编码 `"msh"` 工具名或项目目录隐式发现。
-- `crates/msh`（`msh`）、`crates/anix-providers`（`anix-provider` 及 BusyBox 软链）、`crates/anix-tools`（`aview`、`aclr`、`anix-approve`）与 `runtime/hooks/`（`20-skills`、`30-tips`）：属于 Layer 2（`anix-runtime`）可替换参考实现。
-- Linux 专属系统调用（`pidfd`、`PR_SET_PDEATHSIG`、Landlock）严格隔离在 `#[cfg(target_os = "linux")]` 模块（`crates/anix-core/src/platform/linux.rs`）。
+- `core/anix-proto` / `core/anix-kernel` / `core/anix-transport`（`#![no_std]` + `alloc`）：唯一线协议、Sans-I/O 状态机与传输端口事实源，**禁止引入网络 / 异步 / OS 运行时依赖**。
+- `host/anix-core`（Layer 1，`anix`）：现代 OS 宿主解释器，**严禁依赖** `msh` / `anix-providers` / `anix-tools`，**严禁**内置审批策略、技能/指南 Prompt 注入、硬编码 `"msh"` 工具名或项目目录隐式发现。
+- `host/msh`（`msh`）、`host/anix-providers`（`anix-provider` 及 BusyBox 软链）、`host/anix-tools`（`aview`、`aclr`、`anix-approve`）与 `runtime/tips/`：属于 Layer 2（`anix-runtime`）可替换参考实现。
+- Linux 专属系统调用（`pidfd`、`PR_SET_PDEATHSIG`、Landlock）严格隔离在 `#[cfg(target_os = "linux")]` 模块（`host/anix-core/src/platform/linux.rs`）。
 
 ## 3. Rust 编码规范
 - **零警告**：提交前必须通过 `cargo fmt --all -- --check` 与 `cargo xclippy`（`-D warnings`），保持 0 未使用依赖警告。

@@ -8,7 +8,7 @@ use core::ffi::CStr;
 use core::ptr::NonNull;
 use linked_list_allocator::Heap;
 
-global_asm!(include_str!("../linux001/start.S"));
+global_asm!(include_str!("../boot/start.S"));
 
 pub enum Invocation {
     Boot,

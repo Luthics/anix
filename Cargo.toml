@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/anix-os",
-    "crates/anix-proto",
-    "crates/anix-kernel",
-    "crates/anix-transport",
-    "crates/anix-core",
-    "crates/msh",
-    "crates/anix-providers",
-    "crates/anix-tools",
+    "core/anix-proto",
+    "core/anix-kernel",
+    "core/anix-transport",
+    "host/anix-os",
+    "host/anix-core",
+    "host/msh",
+    "host/anix-providers",
+    "host/anix-tools",
 ]
 
 [workspace.package]
@@ -20,10 +20,10 @@ repository = "https://github.com/Luthics/anix"
 authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 
 [workspace.dependencies]
-anix-os = { path = "crates/anix-os" }
-anix-proto = { path = "crates/anix-proto" }
-anix-kernel = { path = "crates/anix-kernel" }
-anix-transport = { path = "crates/anix-transport" }
+anix-proto = { path = "core/anix-proto" }
+anix-kernel = { path = "core/anix-kernel" }
+anix-transport = { path = "core/anix-transport" }
+anix-os = { path = "host/anix-os" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

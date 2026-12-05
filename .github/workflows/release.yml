@@ -152,10 +152,10 @@ jobs:
         env:
           ANIX_VERSION: ${{ steps.package.outputs.version }}
         run: |
-          docker buildx build --load --tag anix-runtime:smoke \
+          docker buildx build -f docker/Dockerfile --load --tag anix-runtime:smoke \
             --build-arg "ANIX_SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --build-arg "ANIX_VERSION=$ANIX_VERSION" .
-          bash scripts/smoke-runtime-image.sh anix-runtime:smoke
+          bash docker/smoke.sh anix-runtime:smoke
 
       - uses: actions/upload-artifact@v4
         with:
@@ -177,7 +177,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/anix-runtime"
-          docker buildx build --build-arg "ANIX_VERSION=$ANIX_VERSION" \
+          docker buildx build -f docker/Dockerfile --build-arg "ANIX_VERSION=$ANIX_VERSION" \
             --build-arg "ANIX_SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file "$RUNNER_TEMP/anix-image.json" .

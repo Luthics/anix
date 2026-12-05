@@ -14,8 +14,8 @@ Use the built-in `asub` CLI (already on `$PATH`) for clean, single-command sub-a
   ```
 - **Parallel sub-agents (standard POSIX `&` + `wait`)**:
   ```sh
-  asub "Audit crates/anix-core/" > /tmp/a.out & p1=$!
-  asub "Audit crates/anix-providers/" > /tmp/b.out & p2=$!
+  asub "Audit host/anix-core/" > /tmp/a.out & p1=$!
+  asub "Audit host/anix-providers/" > /tmp/b.out & p2=$!
   wait "$p1" "$p2"
   cat /tmp/a.out /tmp/b.out
   ```

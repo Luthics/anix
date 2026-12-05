@@ -12,9 +12,9 @@ publish = false
 [workspace]
 
 [dependencies]
-anix-kernel = { path = "../../crates/anix-kernel" }
-anix-proto = { path = "../../crates/anix-proto", default-features = false }
-anix-transport = { path = "../../crates/anix-transport", default-features = false }
+anix-kernel = { path = "../../core/anix-kernel" }
+anix-proto = { path = "../../core/anix-proto", default-features = false }
+anix-transport = { path = "../../core/anix-transport", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 esp-hal = { version = "=1.0.0", features = ["esp32c3"] }

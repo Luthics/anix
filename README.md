@@ -69,7 +69,7 @@ docker stop anix-worker
 
 Pass a different `.agent` or `--config` path to use your own agent or Provider. The image runs as UID/GID `10001`, so mounted input files must be readable by that user. For synchronous Maildir calls, run `anix send --wait` inside the worker container so both processes can access the temporary reply directory.
 
-To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash scripts/smoke-runtime-image.sh anix-runtime:local` to test the result with an offline Mock Provider.
+To build locally, place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`. Set `version` to the archive's release tag, then run `docker buildx build -f docker/Dockerfile --load --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .`. Run `bash docker/smoke.sh anix-runtime:local` to test the result with an offline Mock Provider.
 
 The Release workflow publishes the multi-platform image to GitHub Container Registry on `v*` tag pushes using its `GITHUB_TOKEN`. A manually dispatched Release workflow builds and tests the images. GHCR packages are private on first publication by default. For a private package, sign in to `ghcr.io` with a personal access token (classic) that has `read:packages` access before pulling.
 
@@ -77,11 +77,14 @@ The Release workflow publishes the multi-platform image to GitHub Container Regi
 
 | Crate | Binary | Default FHS Install Path | Role |
 | :--- | :--- | :--- | :--- |
-| [`crates/anix-proto`](crates/anix-proto) | _(lib)_ | — | Single source of truth for Canonical IR v1 JSONL, Tree WAL events, Maildir envelope headers, Provider events, `$ANIX_CTL` frames, Trace envelope, and standard exit codes. |
-| [`crates/anix-core`](crates/anix-core) | `anix` | `~/.local/bin/anix` | Pure Core kernel: CLI (`run`, `send`, `fork`, `fsck`, `log`, `--doctor`), 4-layer config, FD 0/1/2/4..9 & `--trace-fd`, Tree WAL + cross-file `fork`, unified Maildir loop (`--inbox`/`hold`/`--notify`/`--lock-wait`), POSIX `StrictModes`, signals, Landlock. |
-| [`crates/msh`](crates/msh) | `msh` | `~/.local/libexec/anix/msh` | Model-oriented non-interactive shell wrapper: anti-hang env, binary circuit breaker, ANSI stripping, output folding, background reaper notifying `$ANIX_INBOX` via Maildir + `$ANIX_CTL` `hold` leases. |
-| [`crates/anix-providers`](crates/anix-providers) | `anix-provider` (BusyBox symlinks: `anix-provider-{openai-responses,openai-compat,anthropic}`) | `~/.local/libexec/anix/anix-provider` | Unified Canonical IR v1 HTTP/SSE adapter supporting persistent `coprocess` and `oneshot` modes across OpenAI Responses, OpenAI-compatible Chat Completions, and Anthropic Messages. |
-| [`crates/anix-tools`](crates/anix-tools) | `aview`, `aclr`, `anix-approve` | `~/.local/libexec/anix/{tools/,anix-approve}` | Layer 2 model tools (`aview`, `aclr`) and composable shell approval wrapper (`anix-approve -- msh`). |
+| [`core/anix-proto`](core/anix-proto) | _(lib, `no_std`)_ | — | Single source of truth for Canonical IR v1 JSONL, Tree WAL events, Maildir envelope headers, Provider events, `$ANIX_CTL` frames, Trace envelope, and standard exit codes. |
+| [`core/anix-kernel`](core/anix-kernel) | _(lib, `no_std`)_ | — | Pure Sans-I/O Agent Loop, Tree WAL lineage/recovery, and Mailbox/Hold/Steering state machine (`step(KernelEvent, now_ms) -> Vec<KernelEffect>`). |
+| [`core/anix-transport`](core/anix-transport) | _(lib, `no_std`)_ | — | Transport-decoupled ports (`MailboxTransport`, `InferenceTransport`, `ToolTransport`, `JournalTransport`), opaque `Endpoint` URIs, wire codecs, and `InMemoryBus`. |
+| [`host/anix-os`](host/anix-os) | _(lib)_ | — | Layer 0 modern OS primitives (POSIX & Win32). |
+| [`host/anix-core`](host/anix-core) | `anix` | `~/.local/bin/anix` | Modern OS host interpreter: CLI (`run`, `send`, `fork`, `fsck`, `log`, `--doctor`), 4-layer config, FD 0/1/2/4..9 & `--trace-fd`, Tree WAL + cross-file `fork`, unified Maildir loop (`--inbox`/`hold`/`--notify`/`--lock-wait`), POSIX `StrictModes`, signals, Landlock. |
+| [`host/msh`](host/msh) | `msh` | `~/.local/libexec/anix/msh` | Model-oriented non-interactive shell wrapper: anti-hang env, binary circuit breaker, ANSI stripping, output folding, background reaper notifying `$ANIX_INBOX` via Maildir + `$ANIX_CTL` `hold` leases. |
+| [`host/anix-providers`](host/anix-providers) | `anix-provider` (BusyBox symlinks: `anix-provider-{openai-responses,openai-compat,anthropic}`) | `~/.local/libexec/anix/anix-provider` | Unified Canonical IR v1 HTTP/SSE adapter supporting persistent `coprocess` and `oneshot` modes across OpenAI Responses, OpenAI-compatible Chat Completions, and Anthropic Messages. |
+| [`host/anix-tools`](host/anix-tools) | `aview`, `aclr`, `aplan`, `asub`, `aedit`, `anix-hook`, `anix-approve` | `~/.local/libexec/anix/{tools/,anix-hook,anix-approve}` | Layer 2 model tools and composable shell approval wrapper (`anix-approve -- msh`). |
 
 ## Development Commands
 

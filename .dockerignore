@@ -1,5 +1,5 @@
 *
 !artifacts/
 !artifacts/anix-*-unknown-linux-musl.tar.gz
-!examples/
-!examples/container.config.toml
+!docker/
+!docker/config.toml

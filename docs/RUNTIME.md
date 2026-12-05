@@ -7,7 +7,7 @@
 
 ## 1. 与 Layer 1（Core）的边界
 
-* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`crates/anix-core` 与 `crates/anix-proto` **零依赖**本文档中的任何非 Core 组件。
+* **Layer 1（[RFC.md](RFC.md)）** 定义 `anix` 极简三原语内核（`*.agent` + 树状 WAL + Maildir IPC）与跨进程线协议；`host/anix-core` 与 `core/*` **零依赖**本文档中的任何非 Core 组件。
 * **Layer 2（本文档）** 提供面向开发者的开箱即用参考实现。你可以自由替换其中任意一块：
   * 用原生 `/bin/sh`、`bash` 或自研沙箱 Shell 替换 `msh`；
   * 用自研规则引擎或 Layer 3 交互弹窗包装器替换 `anix-approve`；
