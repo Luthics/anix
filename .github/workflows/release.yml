@@ -41,6 +41,9 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             FULL="${{ inputs.full_matrix }}"
+            if [[ -z "$FULL" ]]; then
+              FULL="true"
+            fi
             REQ_TAG="${{ inputs.release_tag }}"
             if [[ -n "$REQ_TAG" ]]; then
               if [[ ! "$REQ_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
