@@ -25,4 +25,4 @@ pub use ports::{
     InferenceTransport, JournalTransport, MailboxTransport, NullJournal, NullMailbox,
     ToolInvocationResult, ToolTransport,
 };
-pub use runner::{SerialPortHost, SessionSpec};
+pub use runner::{KernelRunner, SerialPortHost, SessionSpec};

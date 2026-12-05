@@ -1,8 +1,8 @@
 //! Freestanding legacy Linux i386 (0.01–2.4+, `a.out`/ELF) HAL for `anix-kernel`.
 //!
-//! All agent loop orchestration, serial wire framing, WAL replay/resume, live delta streaming,
-//! in-band compaction, and mailbox replies live once in `anix_transport::runner`. This crate
-//! only bridges raw Linux `int 0x80` syscalls (`abi.rs`) to [`SerialPortHost`].
+//! Aligns with the canonical Anix POSIX CLI contract (`anix [-c WAL] [--model MODEL]
+//! [--max-turns N] AGENT [PROMPT...]`, reading stdin to EOF when `PROMPT` is omitted), while
+//! sharing the single `#![no_std]` driver (`anix_transport::runner`) with `ports/esp32c3`.
 
 #![no_std]
 #![no_main]
@@ -22,12 +22,12 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use anix_transport::ToolInvocationResult;
 use anix_transport::codec::jsonl;
 use anix_transport::codec::serial_wire::{self, SerialFrame};
-use anix_transport::runner::{self, SerialPortHost, SessionSpec};
+use anix_transport::runner::{self, KernelRunner, SerialPortHost, SessionSpec};
 
 use abi::{File, Invocation, Lines};
 
 const DEFAULT_MAX_TURNS: u32 = 4;
-const WAL_PATH: &CStr = c"/anix.wal";
+const BOOT_WAL_PATH: &CStr = c"/anix.wal";
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
 const O_RDWR: usize = 2;
@@ -56,7 +56,7 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
     let result = match invocation {
         Invocation::Help => abi::write(
             1,
-            b"Usage: anix [--resume] AGENT [PROMPT]\n       anix --version\n",
+            b"Usage: anix [-c WAL] [--model MODEL] [--max-turns N] AGENT [PROMPT...]\n       anix --version\n",
         )
         .map_err(io_error),
         Invocation::Version => abi::write(
@@ -64,18 +64,31 @@ extern "C" fn rust_main(stack: *const usize) -> i32 {
             format!("anix {} (IR {IR_VERSION})\n", env!("CARGO_PKG_VERSION")).as_bytes(),
         )
         .map_err(io_error),
-        Invocation::Agent {
-            path,
+        Invocation::Run {
+            agent,
+            context,
+            model,
+            max_turns,
             prompt,
-            resume,
-        } => read_text(path).and_then(|agent| run(agent.trim(), Some(prompt), resume)),
-        Invocation::Repl { path, resume } => {
-            read_text(path).and_then(|agent| run(agent.trim(), None, resume))
-        }
+        } => (|| {
+            let agent_text = read_text(agent)?;
+            let input = match prompt {
+                Some(text) => text,
+                None => read_stdin_all(4096)?,
+            };
+            run(agent_text.trim(), &input, context, model, max_turns, false)
+        })(),
         Invocation::Boot => (|| {
             let agent = read_text(c"/etc/anix.agent")?;
             let prompt = read_text(c"/etc/anix.ask")?;
-            run(agent.trim(), Some(prompt.trim()), false)?;
+            run(
+                agent.trim(),
+                prompt.trim(),
+                Some(BOOT_WAL_PATH),
+                None,
+                None,
+                true,
+            )?;
             abi::wait_forever()
         })(),
     };
@@ -108,8 +121,23 @@ fn read_text(path: &CStr) -> Result<String> {
     }
 }
 
-fn read_existing_wal() -> Result<Vec<String>> {
-    let file = match File::open(WAL_PATH, O_RDONLY) {
+fn read_stdin_all(limit: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+        let n = abi::read_fd(0, &mut buffer).map_err(io_error)?;
+        if n == 0 {
+            return String::from_utf8(bytes).map_err(|_| "stdin prompt must be UTF-8".into());
+        }
+        if bytes.len() + n > limit {
+            return Err("stdin prompt exceeds 4096 bytes".into());
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+}
+
+fn read_existing_wal(path: &CStr) -> Result<Vec<String>> {
+    let file = match File::open(path, O_RDONLY) {
         Ok(file) => file,
         Err(-2) => return Ok(Vec::new()),
         Err(code) => return Err(io_error(code)),
@@ -118,7 +146,7 @@ fn read_existing_wal() -> Result<Vec<String>> {
     let mut raw = Vec::new();
     let mut out = Vec::new();
     while lines.read(&mut raw, 65536).map_err(io_error)? {
-        let text = core::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 in /anix.wal")?;
+        let text = core::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 in WAL file")?;
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             out.push(String::from(trimmed));
@@ -137,7 +165,10 @@ fn send_raw_frame(serial: &File, frame: &SerialFrame) -> Result<()> {
     send_raw_line(serial, &encoded)
 }
 
-fn turn_budget() -> Result<u32> {
+fn turn_budget(override_turns: Option<u32>) -> Result<u32> {
+    if let Some(turns) = override_turns {
+        return Ok(turns);
+    }
     let file = match File::open(c"/etc/anix-turns", O_RDONLY) {
         Ok(file) => file,
         Err(-2) => return Ok(DEFAULT_MAX_TURNS),
@@ -221,6 +252,7 @@ fn invoke_guest_tool(shell: &CStr, serial: &File, call: &ToolCall) -> ToolInvoca
 struct LinuxHost<'a> {
     serial: &'a File,
     serial_in: Lines,
+    /// Present when `-c <WAL>` (or Boot mode) persists locally; `None` streams WAL over COM1.
     wal_file: Option<File>,
     shell: &'a CStr,
     buf: Vec<u8>,
@@ -252,11 +284,13 @@ impl<'a> SerialPortHost for LinuxHost<'a> {
     }
 
     fn persist_wal(&mut self, event: &WalEvent) -> Result<()> {
-        let Some(ref wal) = self.wal_file else {
-            return Ok(());
-        };
-        let line = jsonl::encode_wal_event(event).map_err(|e| format!("WAL: {e}"))?;
-        send_raw_line(wal, &line)
+        if let Some(ref wal) = self.wal_file {
+            let line = jsonl::encode_wal_event(event).map_err(|e| format!("WAL: {e}"))?;
+            send_raw_line(wal, &line)
+        } else {
+            // Stateless mode (`-c` omitted): stream WAL frames straight out COM1 without disk writes.
+            send_raw_frame(self.serial, &SerialFrame::Wal(event.clone()))
+        }
     }
 
     fn invoke_tool(&mut self, _assistant_turn: u64, call: &ToolCall) -> ToolInvocationResult {
@@ -277,7 +311,14 @@ impl<'a> SerialPortHost for LinuxHost<'a> {
     }
 }
 
-fn run(agent: &str, prompt: Option<&str>, resume: bool) -> Result<()> {
+fn run(
+    agent: &str,
+    prompt: &str,
+    context: Option<&CStr>,
+    model: Option<&str>,
+    max_turns: Option<u32>,
+    force_fresh_wal: bool,
+) -> Result<()> {
     let tools: Vec<ToolDef> = serde_json::from_str(&read_text(c"/etc/anix.tools")?)
         .map_err(|error| format!("invalid tool manifest: {error}"))?;
     let shell_path = read_text(c"/etc/anix-shell")?;
@@ -300,25 +341,28 @@ fn run(agent: &str, prompt: Option<&str>, resume: bool) -> Result<()> {
         abi::remount_root_writable().map_err(io_error)?;
     }
 
-    let existing_wal = if resume {
-        read_existing_wal()?
-    } else {
-        Vec::new()
+    let existing_wal = match context {
+        Some(path) if !force_fresh_wal => read_existing_wal(path)?,
+        _ => Vec::new(),
     };
-    let wal_flags = if !existing_wal.is_empty() {
-        O_WRONLY | O_CREAT | O_APPEND
-    } else {
-        O_WRONLY | O_CREAT | O_TRUNC
-    };
-    host.wal_file = Some(File::open(WAL_PATH, wal_flags).map_err(io_error)?);
+    if let Some(path) = context {
+        let wal_flags = if !existing_wal.is_empty() {
+            O_WRONLY | O_CREAT | O_APPEND
+        } else {
+            O_WRONLY | O_CREAT | O_TRUNC
+        };
+        host.wal_file = Some(File::open(path, wal_flags).map_err(io_error)?);
+    }
 
-    let turns = turn_budget()?;
+    let turns = turn_budget(max_turns)?;
     let tool_name = tools
         .first()
         .filter(|_| tools.len() == 1)
         .map(|tool| tool.name.clone());
     let spec = SessionSpec {
         session_id: format!("rust-tiny-{}-{}", abi::pid(), host.timestamp()),
+        req_prefix: String::from("tiny"),
+        model: model.map(String::from),
         system_prompt: String::from(agent),
         tools,
         max_turns: turns,
@@ -333,50 +377,32 @@ fn run(agent: &str, prompt: Option<&str>, resume: bool) -> Result<()> {
         context_limit_tokens: None,
     };
 
-    let mut kernel = runner::open_session(&mut host, spec, &existing_wal)?;
-    let run_result = match prompt {
-        Some(text) => runner::submit_prompt(&mut host, &mut kernel, "tiny", text),
-        None => run_repl(&mut host, &mut kernel),
-    };
+    let mut kernel_runner = KernelRunner::open(&mut host, spec, &existing_wal)?;
+    let run_result = kernel_runner.submit_prompt(&mut host, prompt);
 
     drop(host);
-    abi::sync();
+    if context.is_some() {
+        abi::sync();
+    }
     match run_result {
         Ok(()) => {
-            export_wal(&serial)?;
+            if let Some(path) = context {
+                export_wal(&serial, path)?;
+            }
             send_raw_frame(&serial, &SerialFrame::Complete)
         }
         Err(error) => {
-            let _ = export_wal(&serial);
+            if let Some(path) = context {
+                let _ = export_wal(&serial, path);
+            }
             let _ = send_raw_frame(&serial, &SerialFrame::Error(error.clone()));
             Err(error)
         }
     }
 }
 
-fn run_repl(host: &mut LinuxHost<'_>, kernel: &mut anix_kernel::AgentKernel) -> Result<()> {
-    let mut stdin = Lines::from_fd(0);
-    let mut line = Vec::new();
-    loop {
-        abi::write(1, b"anix> ").map_err(io_error)?;
-        if !stdin.read(&mut line, 4096).map_err(io_error)? {
-            return Ok(());
-        }
-        let text = core::str::from_utf8(&line)
-            .map_err(|_| "stdin prompt must be UTF-8")?
-            .trim();
-        if text.is_empty() {
-            continue;
-        }
-        if matches!(text, "/exit" | "/quit") {
-            return Ok(());
-        }
-        runner::submit_prompt(host, kernel, "tiny", text)?;
-    }
-}
-
-fn export_wal(serial: &File) -> Result<()> {
-    let file = File::open(WAL_PATH, O_RDONLY).map_err(io_error)?;
+fn export_wal(serial: &File, path: &CStr) -> Result<()> {
+    let file = File::open(path, O_RDONLY).map_err(io_error)?;
     let mut input = Lines::new(&file);
     let mut line = Vec::new();
     while input.read(&mut line, 65536).map_err(io_error)? {

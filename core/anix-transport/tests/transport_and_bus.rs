@@ -219,7 +219,7 @@ impl anix_transport::SerialPortHost for MockSerialHost {
 #[test]
 fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
     use anix_proto::ir::{ToolCall, ToolDef};
-    use anix_transport::{SessionSpec, runner};
+    use anix_transport::{KernelRunner, SessionSpec, runner};
 
     let mut host = MockSerialHost::default();
     host.push_in(serial_wire::PREFIX_START);
@@ -248,6 +248,8 @@ fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
 
     let spec = SessionSpec {
         session_id: "tiny-1".into(),
+        req_prefix: "tiny".into(),
+        model: Some("gpt-5.4-mini".into()),
         system_prompt: "You are a retro OS assistant.".into(),
         tools: vec![ToolDef {
             name: "sh".into(),
@@ -261,12 +263,13 @@ fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
         context_limit_tokens: None,
     };
 
-    let mut kernel = runner::open_session(&mut host, spec.clone(), &[]).unwrap();
-    runner::submit_prompt(&mut host, &mut kernel, "tiny", "what kernel is this?").unwrap();
+    let mut kr = KernelRunner::open(&mut host, spec.clone(), &[]).unwrap();
+    kr.submit_prompt(&mut host, "what kernel is this?").unwrap();
 
     assert_eq!(host.tool_calls, vec!["sh"]);
     assert_eq!(host.streamed, "Running Linux 0.01");
     assert_eq!(host.replies, vec![("Running Linux 0.01".into(), true)]);
+    assert!(host.outbound[1].contains("\"model\":\"gpt-5.4-mini\""));
     assert!(host.wal_lines.len() >= 5);
 
     // Simulate crash with an unclosed trailing tool call, then resume from WAL.
@@ -301,12 +304,12 @@ fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
         finish_reason: "stop".into(),
     }));
 
-    let mut resumed = runner::open_session(&mut host2, spec, &crashed_wal).unwrap();
-    assert_eq!(resumed.session.session_id, "tiny-1");
+    let mut resumed = KernelRunner::open(&mut host2, spec, &crashed_wal).unwrap();
+    assert_eq!(resumed.kernel.session.session_id, "tiny-1");
     // Unclosed dangling tool call must have been pruned on replay!
-    assert!(resumed.session.validate_invariants().is_ok());
+    assert!(resumed.kernel.session.validate_invariants().is_ok());
 
-    runner::submit_prompt(&mut host2, &mut resumed, "tiny", "confirm again").unwrap();
+    resumed.submit_prompt(&mut host2, "confirm again").unwrap();
     assert_eq!(host2.streamed, "Still Linux 0.01");
     // Follow-up request must contain the replayed prior conversation.
     assert!(host2.outbound[0].contains("what kernel is this?"));
@@ -316,7 +319,7 @@ fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
 
 #[test]
 fn runner_handles_in_band_compaction_and_envelope_reply() {
-    use anix_transport::{SessionSpec, runner};
+    use anix_transport::{KernelRunner, SessionSpec};
 
     let mut host = MockSerialHost::default();
     // 1. Trigger NeedCompact via low compact_threshold on an inbound envelope with reply_to.
@@ -373,6 +376,8 @@ fn runner_handles_in_band_compaction_and_envelope_reply() {
 
     let spec = SessionSpec {
         session_id: "esp-1".into(),
+        req_prefix: "esp32c3".into(),
+        model: None,
         system_prompt: "Device agent".into(),
         tools: Vec::new(),
         max_turns: 4,
@@ -382,8 +387,8 @@ fn runner_handles_in_band_compaction_and_envelope_reply() {
         context_limit_tokens: None,
     };
 
-    let mut kernel = runner::open_session(&mut host, spec, &[]).unwrap();
-    runner::run_envelope_loop(&mut host, &mut kernel, "esp32c3").unwrap();
+    let mut kr = KernelRunner::open(&mut host, spec, &[]).unwrap();
+    kr.run_envelope_loop(&mut host).unwrap();
 
     // Must have persisted a Checkpoint WAL event during in-band compaction.
     assert!(

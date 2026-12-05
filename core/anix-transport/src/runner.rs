@@ -36,6 +36,8 @@ pub const MAX_WIRE_LINE_BYTES: usize = 8192;
 #[derive(Debug, Clone)]
 pub struct SessionSpec {
     pub session_id: String,
+    pub req_prefix: String,
+    pub model: Option<String>,
     pub system_prompt: String,
     pub tools: Vec<ToolDef>,
     pub max_turns: u32,
@@ -43,6 +45,15 @@ pub struct SessionSpec {
     pub wal_config: WalConfigSnapshot,
     pub compact_threshold_tokens: Option<u64>,
     pub context_limit_tokens: Option<u32>,
+}
+
+/// Stateful `#![no_std]` driver binding an [`AgentKernel`] with request metadata (`req_prefix`,
+/// optional `model` override) so ports never repeat effect-loop orchestration.
+#[derive(Debug)]
+pub struct KernelRunner {
+    pub kernel: AgentKernel,
+    req_prefix: String,
+    model: Option<String>,
 }
 
 impl SessionSpec {
@@ -135,232 +146,243 @@ pub fn handshake<H: SerialPortHost>(host: &mut H, peer_id: &str) -> Result<(), S
     send_frame(host, &SerialFrame::Hello(peer_id.into()))
 }
 
-/// Open either a fresh session or resume an existing session by replaying linear WAL JSONL lines.
-///
-/// When `existing_wal_lines` contains at least one valid WAL event, [`SessionState::replay_events`]
-/// reconstructs the active window (honoring `Checkpoint` resets, `Fold` segments, and pruning
-/// unclosed trailing tool calls after crashes) without duplicating `SessionInit`.
-pub fn open_session<H: SerialPortHost>(
-    host: &mut H,
-    spec: SessionSpec,
-    existing_wal_lines: &[String],
-) -> Result<AgentKernel, String> {
-    let (session_id, system_prompt, header, wal_config, config) = spec.into_header_and_config();
+impl KernelRunner {
+    /// Open either a fresh session or resume an existing session by replaying linear WAL JSONL lines.
+    ///
+    /// When `existing_wal_lines` contains at least one valid WAL event, [`SessionState::replay_events`]
+    /// reconstructs the active window (honoring `Checkpoint` resets, `Fold` segments, and pruning
+    /// unclosed trailing tool calls after crashes) without duplicating `SessionInit`.
+    pub fn open<H: SerialPortHost>(
+        host: &mut H,
+        spec: SessionSpec,
+        existing_wal_lines: &[String],
+    ) -> Result<Self, String> {
+        let req_prefix = spec.req_prefix.clone();
+        let model = spec.model.clone();
+        let (session_id, system_prompt, header, wal_config, config) = spec.into_header_and_config();
 
-    let mut replayed_events = Vec::new();
-    for raw in existing_wal_lines {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+        let mut replayed_events = Vec::new();
+        for raw in existing_wal_lines {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev = jsonl::decode_wal_event(trimmed)
+                .map_err(|e| format!("invalid WAL event during resume: {e}"))?;
+            replayed_events.push(ev);
         }
-        let ev = jsonl::decode_wal_event(trimmed)
-            .map_err(|e| format!("invalid WAL event during resume: {e}"))?;
-        replayed_events.push(ev);
-    }
 
-    let session = if !replayed_events.is_empty() {
-        SessionState::replay_events(header, replayed_events, session_id)
-    } else {
-        let ts = host.timestamp();
-        let (fresh, init_wal) = SessionState::start_fresh(
-            session_id,
-            header,
-            vec![IrMessage::system(0, system_prompt)],
-            wal_config,
-            true,
-            &ts,
-        );
-        for ev in &init_wal {
-            host.persist_wal(ev)?;
-        }
-        fresh
-    };
-
-    Ok(AgentKernel::new(config, session, host.now_ms()))
-}
-
-/// Submit a single user prompt and drive [`AgentKernel`] to completion.
-pub fn submit_prompt<H: SerialPortHost>(
-    host: &mut H,
-    kernel: &mut AgentKernel,
-    req_prefix: &str,
-    prompt: impl Into<String>,
-) -> Result<(), String> {
-    let pending = kernel.step(
-        KernelEvent::SubmitPrompt {
-            text: prompt.into(),
-            media: Vec::new(),
-            ts: host.timestamp(),
-        },
-        host.now_ms(),
-    );
-    drive_effects(host, kernel, req_prefix, pending)
-}
-
-/// Stay alive after initial work, driving follow-up `ANIX MSG <envelope_json>` frames
-/// until EOF on the serial/UART link.
-pub fn run_envelope_loop<H: SerialPortHost>(
-    host: &mut H,
-    kernel: &mut AgentKernel,
-    req_prefix: &str,
-) -> Result<(), String> {
-    while let Some(raw) = host.recv_line(MAX_WIRE_LINE_BYTES)? {
-        if raw.is_empty() || raw == serial_wire::PREFIX_START {
-            continue;
-        }
-        if let Ok(SerialFrame::Envelope(envelope)) = serial_wire::decode(&raw) {
-            let pending = kernel.step(
-                KernelEvent::ReceiveEnvelope {
-                    envelope,
-                    ts: host.timestamp(),
-                },
-                host.now_ms(),
+        let session = if !replayed_events.is_empty() {
+            SessionState::replay_events(header, replayed_events, session_id)
+        } else {
+            let ts = host.timestamp();
+            let (fresh, init_wal) = SessionState::start_fresh(
+                session_id,
+                header,
+                vec![IrMessage::system(0, system_prompt)],
+                wal_config,
+                true,
+                &ts,
             );
-            drive_effects(host, kernel, req_prefix, pending)?;
-            send_frame(host, &SerialFrame::Complete)?;
-        }
+            for ev in &init_wal {
+                host.persist_wal(ev)?;
+            }
+            fresh
+        };
+
+        Ok(Self {
+            kernel: AgentKernel::new(config, session, host.now_ms()),
+            req_prefix,
+            model,
+        })
     }
-    Ok(())
-}
 
-/// Execute all queued [`KernelEffect`]s until the current cycle settles.
-pub fn drive_effects<H: SerialPortHost>(
-    host: &mut H,
-    kernel: &mut AgentKernel,
-    req_prefix: &str,
-    mut pending: Vec<KernelEffect>,
-) -> Result<(), String> {
-    let mut streamed_text = false;
-    while !pending.is_empty() {
-        let batch = core::mem::take(&mut pending);
-        for effect in batch {
-            match effect {
-                KernelEffect::PersistWal(ev) => {
-                    host.persist_wal(&ev)?;
-                }
-                KernelEffect::EmitDelta { kind, text } => {
-                    if kind == DeltaKind::Text && !text.is_empty() {
-                        streamed_text = true;
-                    }
-                    host.on_delta(kind, &text);
-                }
-                KernelEffect::StartInference { turn } => {
-                    streamed_text = false;
-                    let req_id = format!("{req_prefix}-{turn}");
-                    // Zero-copy borrowed request serialization (no IrStream::clone on tiny heaps).
-                    let view = kernel.request_view(Some(&req_id), None, Some(80));
-                    let req_json = jsonl::encode_request(&view)
-                        .map_err(|e| format!("Provider request: {e}"))?;
-                    host.send_line(&req_json)?;
+    /// Submit a single user prompt and drive [`AgentKernel`] to completion.
+    pub fn submit_prompt<H: SerialPortHost>(
+        &mut self,
+        host: &mut H,
+        prompt: impl Into<String>,
+    ) -> Result<(), String> {
+        let pending = self.kernel.step(
+            KernelEvent::SubmitPrompt {
+                text: prompt.into(),
+                media: Vec::new(),
+                ts: host.timestamp(),
+            },
+            host.now_ms(),
+        );
+        self.drive_effects(host, pending)
+    }
 
-                    let mut terminated = false;
-                    while let Some(raw) = host.recv_line(MAX_WIRE_LINE_BYTES)? {
-                        if raw.is_empty() || raw == serial_wire::PREFIX_START {
-                            continue;
-                        }
-                        match serial_wire::decode(&raw) {
-                            Ok(SerialFrame::Start) => continue,
-                            Ok(SerialFrame::Envelope(envelope)) => {
-                                let next = kernel.step(
-                                    KernelEvent::ReceiveEnvelope {
-                                        envelope,
-                                        ts: host.timestamp(),
-                                    },
-                                    host.now_ms(),
-                                );
-                                pending.extend(next);
-                            }
-                            Ok(SerialFrame::ProviderEvent(event)) => {
-                                let is_terminal = matches!(
-                                    event,
-                                    ProviderEvent::Done { .. } | ProviderEvent::Error { .. }
-                                );
-                                let next = kernel.step(
-                                    KernelEvent::ProviderFrame {
-                                        event,
-                                        ts: host.timestamp(),
-                                    },
-                                    host.now_ms(),
-                                );
-                                pending.extend(next);
-                                if is_terminal {
-                                    terminated = true;
-                                    break;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(e) => return Err(format!("invalid Provider event: {e}")),
-                        }
-                    }
-                    if !terminated {
-                        return Err("Provider connection closed".into());
-                    }
-                }
-                KernelEffect::InvokeTool {
-                    assistant_turn,
-                    call,
-                } => {
-                    let res = host.invoke_tool(assistant_turn, &call);
-                    let next = kernel.step(
-                        KernelEvent::ToolFinished {
-                            call_id: call.id,
-                            exit_code: res.exit_code,
-                            is_error: res.is_error,
-                            output: res.output,
-                            media: res.media,
-                            ctl_frames: res.ctl_frames,
-                            ts: host.timestamp(),
-                        },
-                        host.now_ms(),
-                    );
-                    pending.extend(next);
-                }
-                KernelEffect::NeedCompact { .. } => {
-                    let event = run_in_band_compaction(host, kernel, req_prefix)?;
-                    let next = kernel.step(event, host.now_ms());
-                    pending.extend(next);
-                }
-                KernelEffect::SendReply {
-                    reply_to,
-                    in_reply_to,
-                    body,
-                    exit_code,
-                } => {
-                    let reply_env = MaildirEnvelope {
-                        headers: MaildirHeaders {
-                            from: Some(kernel.session.session_id.clone()),
-                            reply_to: Some(reply_to),
-                            in_reply_to: Some(in_reply_to),
-                            exit_code: Some(exit_code),
-                            ..Default::default()
-                        },
-                        body,
-                    };
-                    send_frame(host, &SerialFrame::Envelope(reply_env))?;
-                }
-                KernelEffect::CycleCompleted { reply, .. } => {
-                    host.on_reply(&reply, streamed_text)?;
-                    streamed_text = false;
-                }
-                KernelEffect::CycleFailed { reason, .. } => {
-                    return Err(reason.to_string());
-                }
-                KernelEffect::IdleTimeout => {
-                    return Err("idle timeout".into());
-                }
-                KernelEffect::NeedFoldSummary { .. }
-                | KernelEffect::FoldCommitted { .. }
-                | KernelEffect::AckEnvelopes { .. }
-                | KernelEffect::HoldStarted { .. }
-                | KernelEffect::HoldReleased { .. }
-                | KernelEffect::HoldExpired { .. }
-                | KernelEffect::PlanUpdated { .. }
-                | KernelEffect::SubagentUpdated { .. }
-                | KernelEffect::Warning(_) => {}
+    /// Stay alive after initial work, driving follow-up `ANIX MSG <envelope_json>` frames
+    /// until EOF on the serial/UART link.
+    pub fn run_envelope_loop<H: SerialPortHost>(&mut self, host: &mut H) -> Result<(), String> {
+        while let Some(raw) = host.recv_line(MAX_WIRE_LINE_BYTES)? {
+            if raw.is_empty() || raw == serial_wire::PREFIX_START {
+                continue;
+            }
+            if let Ok(SerialFrame::Envelope(envelope)) = serial_wire::decode(&raw) {
+                let pending = self.kernel.step(
+                    KernelEvent::ReceiveEnvelope {
+                        envelope,
+                        ts: host.timestamp(),
+                    },
+                    host.now_ms(),
+                );
+                self.drive_effects(host, pending)?;
+                send_frame(host, &SerialFrame::Complete)?;
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Execute all queued [`KernelEffect`]s until the current cycle settles.
+    pub fn drive_effects<H: SerialPortHost>(
+        &mut self,
+        host: &mut H,
+        mut pending: Vec<KernelEffect>,
+    ) -> Result<(), String> {
+        let mut streamed_text = false;
+        while !pending.is_empty() {
+            let batch = core::mem::take(&mut pending);
+            for effect in batch {
+                match effect {
+                    KernelEffect::PersistWal(ev) => {
+                        host.persist_wal(&ev)?;
+                    }
+                    KernelEffect::EmitDelta { kind, text } => {
+                        if kind == DeltaKind::Text && !text.is_empty() {
+                            streamed_text = true;
+                        }
+                        host.on_delta(kind, &text);
+                    }
+                    KernelEffect::StartInference { turn } => {
+                        streamed_text = false;
+                        let req_id = format!("{}-{turn}", self.req_prefix);
+                        // Zero-copy borrowed request serialization (no IrStream::clone on tiny heaps).
+                        let view = self.kernel.request_view(
+                            Some(&req_id),
+                            self.model.as_deref(),
+                            Some(80),
+                        );
+                        let req_json = jsonl::encode_request(&view)
+                            .map_err(|e| format!("Provider request: {e}"))?;
+                        host.send_line(&req_json)?;
+
+                        let mut terminated = false;
+                        while let Some(raw) = host.recv_line(MAX_WIRE_LINE_BYTES)? {
+                            if raw.is_empty() || raw == serial_wire::PREFIX_START {
+                                continue;
+                            }
+                            match serial_wire::decode(&raw) {
+                                Ok(SerialFrame::Start) => continue,
+                                Ok(SerialFrame::Envelope(envelope)) => {
+                                    let next = self.kernel.step(
+                                        KernelEvent::ReceiveEnvelope {
+                                            envelope,
+                                            ts: host.timestamp(),
+                                        },
+                                        host.now_ms(),
+                                    );
+                                    pending.extend(next);
+                                }
+                                Ok(SerialFrame::ProviderEvent(event)) => {
+                                    let is_terminal = matches!(
+                                        event,
+                                        ProviderEvent::Done { .. } | ProviderEvent::Error { .. }
+                                    );
+                                    let next = self.kernel.step(
+                                        KernelEvent::ProviderFrame {
+                                            event,
+                                            ts: host.timestamp(),
+                                        },
+                                        host.now_ms(),
+                                    );
+                                    pending.extend(next);
+                                    if is_terminal {
+                                        terminated = true;
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => return Err(format!("invalid Provider event: {e}")),
+                            }
+                        }
+                        if !terminated {
+                            return Err("Provider connection closed".into());
+                        }
+                    }
+                    KernelEffect::InvokeTool {
+                        assistant_turn,
+                        call,
+                    } => {
+                        let res = host.invoke_tool(assistant_turn, &call);
+                        let next = self.kernel.step(
+                            KernelEvent::ToolFinished {
+                                call_id: call.id,
+                                exit_code: res.exit_code,
+                                is_error: res.is_error,
+                                output: res.output,
+                                media: res.media,
+                                ctl_frames: res.ctl_frames,
+                                ts: host.timestamp(),
+                            },
+                            host.now_ms(),
+                        );
+                        pending.extend(next);
+                    }
+                    KernelEffect::NeedCompact { .. } => {
+                        let event = run_in_band_compaction(
+                            host,
+                            &self.kernel,
+                            &self.req_prefix,
+                            self.model.as_deref(),
+                        )?;
+                        let next = self.kernel.step(event, host.now_ms());
+                        pending.extend(next);
+                    }
+                    KernelEffect::SendReply {
+                        reply_to,
+                        in_reply_to,
+                        body,
+                        exit_code,
+                    } => {
+                        let reply_env = MaildirEnvelope {
+                            headers: MaildirHeaders {
+                                from: Some(self.kernel.session.session_id.clone()),
+                                reply_to: Some(reply_to),
+                                in_reply_to: Some(in_reply_to),
+                                exit_code: Some(exit_code),
+                                ..Default::default()
+                            },
+                            body,
+                        };
+                        send_frame(host, &SerialFrame::Envelope(reply_env))?;
+                    }
+                    KernelEffect::CycleCompleted { reply, .. } => {
+                        host.on_reply(&reply, streamed_text)?;
+                        streamed_text = false;
+                    }
+                    KernelEffect::CycleFailed { reason, .. } => {
+                        return Err(reason.to_string());
+                    }
+                    KernelEffect::IdleTimeout => {
+                        return Err("idle timeout".into());
+                    }
+                    KernelEffect::NeedFoldSummary { .. }
+                    | KernelEffect::FoldCommitted { .. }
+                    | KernelEffect::AckEnvelopes { .. }
+                    | KernelEffect::HoldStarted { .. }
+                    | KernelEffect::HoldReleased { .. }
+                    | KernelEffect::HoldExpired { .. }
+                    | KernelEffect::PlanUpdated { .. }
+                    | KernelEffect::SubagentUpdated { .. }
+                    | KernelEffect::Warning(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Perform lightweight `#![no_std]` in-band compaction over the same serial/UART inference link.
@@ -368,6 +390,7 @@ fn run_in_band_compaction<H: SerialPortHost>(
     host: &mut H,
     kernel: &AgentKernel,
     req_prefix: &str,
+    model: Option<&str>,
 ) -> Result<KernelEvent, String> {
     let session = &kernel.session;
     let system_prompt = session
@@ -402,7 +425,7 @@ fn run_in_band_compaction<H: SerialPortHost>(
         record_type: RequestTag::Request,
         request_id: Some(&req_id),
         session_id: Some(session.session_id.as_str()),
-        model: None,
+        model,
         timeout_sec: Some(80),
         header: RequestHeaderRef {
             tools: &empty_tools,

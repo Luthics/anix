@@ -1,6 +1,6 @@
 //! Freestanding legacy Linux i386 (`int 0x80`, 0.01–2.4+ `a.out`/ELF) user ABI and bounded arena allocator.
 
-use alloc::{ffi::CString, vec::Vec};
+use alloc::{ffi::CString, string::String, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
@@ -14,15 +14,25 @@ pub enum Invocation {
     Boot,
     Help,
     Version,
-    Repl {
-        path: &'static CStr,
-        resume: bool,
+    Run {
+        agent: &'static CStr,
+        context: Option<&'static CStr>,
+        model: Option<&'static str>,
+        max_turns: Option<u32>,
+        prompt: Option<String>,
     },
-    Agent {
-        path: &'static CStr,
-        prompt: &'static str,
-        resume: bool,
-    },
+}
+
+fn cstr_suffix(arg: &'static CStr, prefix_len: usize) -> Option<&'static CStr> {
+    let bytes = arg.to_bytes_with_nul();
+    CStr::from_bytes_with_nul(bytes.get(prefix_len..)?).ok()
+}
+
+fn parse_positive_u32(raw: &str) -> Result<u32, &'static str> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or("expected a positive integer for --max-turns")
 }
 
 /// Read the arguments placed on the initial stack by the kernel's program loader.
@@ -36,9 +46,6 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
     if count <= 1 || pid() == 1 {
         return Ok(Invocation::Boot);
     }
-    if count > 4 {
-        return Err("usage: anix [--resume] AGENT [PROMPT]");
-    }
     // SAFETY: with at least two arguments, both layouts have these words.
     // Early a.out puts the argv pointer in the second word and stores argv at word 3.
     let argv = unsafe {
@@ -50,42 +57,124 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
             inline
         }
     };
-    // SAFETY: the kernel has supplied argv[1] as a C string.
-    let first = unsafe { CStr::from_ptr(argv.add(1).read() as *const _) };
-    if count == 2 {
-        return match first.to_bytes() {
-            b"--version" | b"-V" => Ok(Invocation::Version),
-            b"--help" | b"-h" => Ok(Invocation::Help),
-            b"--resume" | b"-r" => Err("expected an agent path after --resume"),
-            _ => Ok(Invocation::Repl {
-                path: first,
-                resume: false,
-            }),
-        };
-    }
 
-    let (resume, idx) = if matches!(first.to_bytes(), b"--resume" | b"-r") {
-        (true, 2usize)
-    } else {
-        if count > 3 {
-            return Err("usage: anix [--resume] AGENT [PROMPT]");
-        }
-        (false, 1usize)
+    let arg_at = |idx: usize| -> &'static CStr {
+        // SAFETY: callers only index `1..count`, where the kernel placed valid C strings.
+        unsafe { CStr::from_ptr(argv.add(idx).read() as *const _) }
     };
 
-    // SAFETY: idx < count and argv[idx] is a C string on the initial stack.
-    let path = unsafe { CStr::from_ptr(argv.add(idx).read() as *const _) };
-    if idx + 1 == count {
-        return Ok(Invocation::Repl { path, resume });
+    let mut context: Option<&'static CStr> = None;
+    let mut model: Option<&'static str> = None;
+    let mut max_turns: Option<u32> = None;
+    let mut agent: Option<&'static CStr> = None;
+    let mut prompt_words: Vec<&'static str> = Vec::new();
+    let mut after_dashdash = false;
+    let mut idx = 1usize;
+
+    while idx < count {
+        let arg = arg_at(idx);
+        let bytes = arg.to_bytes();
+
+        if agent.is_some() {
+            let word = arg.to_str().map_err(|_| "prompt must be UTF-8")?;
+            prompt_words.push(word);
+            idx += 1;
+            continue;
+        }
+
+        if !after_dashdash {
+            match bytes {
+                b"--version" | b"-V" => return Ok(Invocation::Version),
+                b"--help" | b"-h" => return Ok(Invocation::Help),
+                b"--" => {
+                    after_dashdash = true;
+                    idx += 1;
+                    continue;
+                }
+                b"-c" | b"--context" => {
+                    idx += 1;
+                    if idx >= count {
+                        return Err("missing WAL path after -c/--context");
+                    }
+                    let val = arg_at(idx);
+                    context = (!val.to_bytes().is_empty()).then_some(val);
+                    idx += 1;
+                    continue;
+                }
+                b"--model" => {
+                    idx += 1;
+                    if idx >= count {
+                        return Err("missing model name after --model");
+                    }
+                    let val = arg_at(idx).to_str().map_err(|_| "--model must be UTF-8")?;
+                    model = (!val.is_empty()).then_some(val);
+                    idx += 1;
+                    continue;
+                }
+                b"--max-turns" => {
+                    idx += 1;
+                    if idx >= count {
+                        return Err("missing value after --max-turns");
+                    }
+                    let val = arg_at(idx)
+                        .to_str()
+                        .map_err(|_| "--max-turns must be UTF-8")?;
+                    max_turns = Some(parse_positive_u32(val)?);
+                    idx += 1;
+                    continue;
+                }
+                _ if bytes.starts_with(b"--context=") => {
+                    let val =
+                        cstr_suffix(arg, b"--context=".len()).ok_or("invalid --context value")?;
+                    context = (!val.to_bytes().is_empty()).then_some(val);
+                    idx += 1;
+                    continue;
+                }
+                _ if bytes.starts_with(b"--model=") => {
+                    let val = arg
+                        .to_str()
+                        .map_err(|_| "--model must be UTF-8")?
+                        .strip_prefix("--model=")
+                        .unwrap_or("");
+                    model = (!val.is_empty()).then_some(val);
+                    idx += 1;
+                    continue;
+                }
+                _ if bytes.starts_with(b"--max-turns=") => {
+                    let val = arg
+                        .to_str()
+                        .map_err(|_| "--max-turns must be UTF-8")?
+                        .strip_prefix("--max-turns=")
+                        .unwrap_or("");
+                    max_turns = Some(parse_positive_u32(val)?);
+                    idx += 1;
+                    continue;
+                }
+                _ if bytes.starts_with(b"-") && bytes.len() > 1 => {
+                    return Err("unknown option (see --help)");
+                }
+                _ => {}
+            }
+        }
+
+        agent = Some(arg);
+        idx += 1;
     }
-    // SAFETY: idx + 1 < count and argv[idx + 1] is a C string on the initial stack.
-    let prompt = unsafe { CStr::from_ptr(argv.add(idx + 1).read() as *const _) }
-        .to_str()
-        .map_err(|_| "prompt must be UTF-8")?;
-    Ok(Invocation::Agent {
-        path,
+
+    let Some(agent) = agent else {
+        return Err("missing AGENT path (see --help)");
+    };
+    let prompt = if prompt_words.is_empty() {
+        None
+    } else {
+        Some(prompt_words.join(" "))
+    };
+    Ok(Invocation::Run {
+        agent,
+        context,
+        model,
+        max_turns,
         prompt,
-        resume,
     })
 }
 

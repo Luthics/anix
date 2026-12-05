@@ -21,7 +21,9 @@ use anix_proto::ir::{OutputMode, ToolCall, ToolDef};
 use anix_proto::wal::{WalConfigSnapshot, WalEvent};
 use anix_transport::ToolInvocationResult;
 use anix_transport::codec::serial_wire::{self, SerialFrame};
-use anix_transport::runner::{self, MAX_WIRE_LINE_BYTES, SerialPortHost, SessionSpec};
+use anix_transport::runner::{
+    self, KernelRunner, MAX_WIRE_LINE_BYTES, SerialPortHost, SessionSpec,
+};
 use esp_hal::Blocking;
 use esp_hal::time::Instant;
 use esp_hal::uart::{Config, Uart};
@@ -78,6 +80,8 @@ fn timestamp() -> String {
 #[derive(Deserialize)]
 struct SessionConfig {
     id: String,
+    #[serde(default)]
+    model: Option<String>,
     agent: String,
     prompt: String,
     tools: Vec<DeviceTool>,
@@ -287,6 +291,8 @@ fn run_device(host: &mut Esp32Host<'_>) -> Result<()> {
 
     let spec = SessionSpec {
         session_id: session_cfg.id,
+        req_prefix: String::from("esp32c3"),
+        model: session_cfg.model,
         system_prompt: session_cfg.agent,
         tools: tool_defs,
         max_turns: MAX_TURNS,
@@ -299,12 +305,12 @@ fn run_device(host: &mut Esp32Host<'_>) -> Result<()> {
         context_limit_tokens: None,
     };
 
-    let mut kernel = runner::open_session(host, spec, &[])?;
+    let mut kernel_runner = KernelRunner::open(host, spec, &[])?;
 
     // 3. Drive initial prompt cycle.
-    runner::submit_prompt(host, &mut kernel, "esp32c3", session_cfg.prompt)?;
+    kernel_runner.submit_prompt(host, session_cfg.prompt)?;
     runner::send_frame(host, &SerialFrame::Complete)?;
 
     // 4. Persistent UART Mailbox loop: accept follow-up `ANIX MSG <envelope_json>` frames.
-    runner::run_envelope_loop(host, &mut kernel, "esp32c3")
+    kernel_runner.run_envelope_loop(host)
 }
