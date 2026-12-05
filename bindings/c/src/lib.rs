@@ -26,7 +26,12 @@ use anix_transport::codec::jsonl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const VERSION_CSTR: &CStr = c"0.0.13 (anix-kernel IR 1)";
+const VERSION_CSTR: &CStr = match CStr::from_bytes_with_nul(
+    concat!(env!("CARGO_PKG_VERSION"), " (anix-kernel IR 1)\0").as_bytes(),
+) {
+    Ok(s) => s,
+    Err(_) => unreachable!(),
+};
 const ABI_VERSION: u32 = 1;
 
 thread_local! {

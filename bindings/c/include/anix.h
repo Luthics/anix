@@ -32,7 +32,7 @@ extern "C" {
 typedef struct AnixKernel AnixKernel;
 typedef struct AnixLlmDecoder AnixLlmDecoder;
 
-/* Static version string (e.g. "0.0.13 (anix-kernel IR 1)"). Do not free. */
+/* Static version string (e.g. "0.0.14 (anix-kernel IR 1)"). Do not free. */
 const char* anix_version(void);
 
 /* Numeric C ABI version matching ANIX_ABI_VERSION. */

@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "anix-core"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-kernel",
  "anix-os",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "anix-kernel"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-proto",
  "serde",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "anix-llm-codec"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-proto",
  "base64 0.22.1",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "anix-os"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "libc",
  "time",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "anix-proto"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "anix-providers"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-llm-codec",
  "anix-os",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "anix-tools"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-os",
  "anix-proto",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "anix-transport"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-kernel",
  "anix-proto",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "msh"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anix-os",
  "anix-proto",

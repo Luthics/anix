@@ -5,7 +5,7 @@
 #   irm https://raw.githubusercontent.com/Luthics/anix/main/install.ps1 | iex
 #
 # Environment overrides (for `irm ... | iex`):
-#   $env:ANIX_VERSION = "v0.0.13"            # Pin a specific release tag (default: latest)
+#   $env:ANIX_VERSION = "v0.0.14"            # Pin a specific release tag (default: latest)
 #   $env:ANIX_PREFIX  = "$HOME\.local"       # Install prefix (default: %USERPROFILE%\.local)
 #   $env:ANIX_REPO    = "Luthics/anix"
 #   $env:ANIX_NO_MODIFY_PATH = "1"           # Skip adding bin dir to User PATH

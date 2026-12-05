@@ -1,7 +1,7 @@
 [package]
 name = "anix-esp32c3"
 description = "Bare-metal ESP32-C3 (RISC-V) host adapter for anix-kernel and anix-transport"
-version = "0.0.13"
+version = "0.0.14"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"

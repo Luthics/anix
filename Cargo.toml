@@ -14,7 +14,7 @@ members = [
 exclude = ["bindings", "ports", "packaging"]
 
 [workspace.package]
-version = "0.0.13"
+version = "0.0.14"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"

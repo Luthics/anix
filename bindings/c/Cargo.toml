@@ -1,7 +1,7 @@
 [package]
 name = "anix-capi"
 description = "C ABI shared/static library (libanix.so / libanix.dylib / anix.dll) wrapping the Sans-I/O anix-kernel"
-version = "0.0.13"
+version = "0.0.14"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
