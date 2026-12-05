@@ -6,7 +6,7 @@ Anix separates **what an Agent is** (a deterministic inference loop + asynchrono
 
 ```text
 Ring 0: core/anix-proto        (#![no_std] + alloc)
-        Canonical IR v1, Tree WAL, MaildirEnvelope, ProviderEvent, CtlFrame, Trace, ExitCode.
+        Canonical IR v1, Tree WAL, MaildirEnvelope (incl. `Anix-X-*` headers), ProviderEvent, CtlFrame, Trace, ExitCode.
         Zero OS, zero async, zero I/O, zero-copy `ProviderRequestRef<'a>`.
             │
 Ring 1: core/anix-kernel       (#![no_std] + alloc)  ── Layer 1: Runtime Decoupling
@@ -22,6 +22,7 @@ Ring 2: core/anix-transport    (#![no_std] + alloc)  ── Layer 2: Transport D
         • ToolTransport      : invoke `ToolCall`, return `ToolInvocationResult` + `CtlFrame`s
         • JournalTransport   : append / flush `WalEvent`
         • codec              : `jsonl`, `envelope`, unified `serial_wire`, `mem::InMemoryBus`
+        • runner             : shared `#![no_std]` `KernelRunner` + `SerialPortHost` HAL (reused by `ports/linux-i386` & `ports/esp32c3`)
             │
     ┌───────┼──────────────────────────────┬────────────────────────┐
     ▼       ▼                              ▼                        ▼

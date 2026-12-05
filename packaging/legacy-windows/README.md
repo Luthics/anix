@@ -28,7 +28,7 @@ Build glue and Win32 IAT compatibility shim for running real native Rust `anix`,
 
 ## Runtime Tips for Win95 / Win98
 
-- Point `HOME` to a writable directory (e.g. `SET HOME=C:\ANIXLAB\HOME`) and place `config.toml` at `%HOME%\.config\anix\config.toml`.
+- Point `HOME` to a writable directory (e.g. `SET HOME=C:\ANIXLAB\HOME`) and place `config.toml` at `%HOME%\.config\anix\config.toml`, or pass `SET ANIX_CONFIG=...` directly (`anix` automatically falls back to `%WINDIR%` / current working directory if neither `HOME` nor `USERPROFILE` is set).
 - For native `COMMAND.COM` execution via `MSH.EXE`, set `SET MSH_WIN_SHELL=C:\COMMAND.COM` (OEM console text decoding is enabled automatically on Windows; set `MSH_WINDOWS_CONSOLE_TEXT=0` to disable).
 - Without TLS (`Win9x` / `XP`), point the provider `base_url` at a local/LAN HTTP OpenAI-compatible proxy.
 - On consoles without VT/ANSI support, `anix` automatically falls back to native `SetConsoleTextAttribute` dim styling instead of emitting ANSI escapes, and `$ANIX_CTL` falls back to a temporary file relay when Win32 Named Pipe Server creation is unavailable.

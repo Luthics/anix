@@ -4,7 +4,7 @@
 **状态**：Working Specification（`0.x` 演进期草案；`v1.0.0` 正式定稿前保留契约收口空间）  
 **适用范围**：`anix-core` 内核与全部外部线协议（参考运行底座组件见 [RUNTIME.md](RUNTIME.md)）  
 **协议版本**：`ir_version = 1`  
-**目标平台**：Linux (`x86_64` / `arm64`)、macOS (Apple Silicon / Intel)、WSL2  
+**目标平台**：Linux (`x86_64` / `arm64`)、macOS (Apple Silicon / Intel)、Windows（现代 Win10/11 及 [legacy-windows](../packaging/legacy-windows/README.md)）、WSL2（以及见 [ARCHITECTURE.md](ARCHITECTURE.md) 的 `no_std` Core / C ABI / WASM / 嵌入式移植）  
 
 ---
 
@@ -30,7 +30,7 @@ Anix 生态按**逐级递进、严格单向依赖**划分为四层；**本 RFC �
 | 层级 | 名称 | 归属与规范定位 | 职责边界 |
 | :--- | :--- | :--- | :--- |
 | **Layer 1** | **`anix-core`** | **本文档（Normative）** | 仅包含 `anix` 核心解释器与 `anix-proto` 线协议契约：Agent 文件、树状 WAL（含跨文件 `fork`/`fsck`/`log`）、Maildir 统一事件循环（`--inbox`/`send`/`--wait`/`--notify`/`hold` 租约）、FD 契约、信号与 Provider/Compact/`pre-context.d` 协议。**零依赖**任何具体 Shell、审批策略、LLM SDK 或 TUI。 |
-| **Layer 2** | **`anix-runtime`** | [RUNTIME.md](RUNTIME.md)（Informative） | 开箱即用的参考发行包：`anix` + `msh`（含后台 reaper）+ `anix-approve`（Shell 审批包装器）+ `a*`（`aclr`/`aview`）+ `anix-provider` + 独立钩子脚本（`20-skills`/`30-tips`）+ 安装分发。所有非 Core 组件均可按本 RFC 自由替换。 |
+| **Layer 2** | **`anix-runtime`** | [RUNTIME.md](RUNTIME.md)（Informative） | 开箱即用的参考发行包：`anix` + `msh`（含后台 reaper）+ `anix-approve`（Shell 审批包装器）+ `a*` 工具集（`aview`/`aclr`/`aplan`/`asub`/`aedit`）+ `anix-provider` + 独立钩子脚本（`10-agents-md`/`15-memory`/`20-skills`/`30-tips`）+ 安装分发。所有非 Core 组件均可按本 RFC 自由替换。 |
 | **Layer 3** | **`anix-agent`** | **独立分仓**（非本 RFC 范围） | 面向人类日常工作流的交互式高阶控制壳（类 Claude Code / Pi）：TUI、可视化审批弹窗、多会话/分支浏览、团队编排、Diff 预览。完全通过本 RFC 的外部协议（`--trace-fd`、`-c`/`--leaf`/`fork`、`--inbox`/`anix send --wait`、`shell` 包装链）驱动底层，不限定实现语言。 |
 | **Layer 4** | **`anix-*`** | **独立分仓**（非本 RFC 范围） | 第三方与社区生态项目（自定义 Provider、审批策略引擎、Socket 桥接、Trace 采集面板、领域 `*.agent` / Skills 包等），只需遵守本 RFC 线协议即可即插即用。 |
 
@@ -69,10 +69,11 @@ Anix 生态按**逐级递进、严格单向依赖**划分为四层；**本 RFC �
 
 ```sh
 anix [OPTIONS] <SCRIPT.agent> [--] [<SCRIPT_ARGS>...]
-anix send <MAILDIR> [--wait [--timeout <SEC>]] [--in-reply-to <ID>] [--control <OP>] [--from <LABEL>] [MSG...]
+anix send <MAILDIR> [--wait [--timeout <SEC>]] [--in-reply-to <ID>] [--control <OP>] [--from <LABEL>] [--x-header <KEY=VALUE>]... [MSG...]
 anix fork <SRC_WAL> [--leaf <ID>] -o <DST_WAL>
 anix fsck <WAL>
 anix log <WAL> [--leaf <ID>]
+anix models [--json] [--provider <NAME>] [--offline] [--timeout <SEC>]
 anix --doctor
 anix --version
 ```
@@ -370,6 +371,11 @@ enabled = false
 strict = false
 ```
 
+* **`[routes]` 确定性回退契约**：
+  1. 路由列表每一项 **必须（MUST）** 为含 `/` 的 `<provider>/<model>` 具体目标（严禁嵌套路由别名，加载时静态校验所有引用的 Provider 均已配置，违规退出 `2`）；
+  2. 仅当当前候选尚未发出任何增量输出（`0 deltas`）且失败类型为可切换错误（`rate_limit`、`server_error`、`network_error`、`timeout`、`auth_error`、`payment_required`、`not_found`）时，自动切换至列表下一候选；跨 Provider 切换时自动剥离不兼容的 `provider_opaque` 状态并发出 `provider_fallback` Trace 事件；
+  3. **周期粘性（Cycle-Sticky）**：同一周期（cycle）内某个回退候选成功后，本周期剩余 Turn 直接从该已成功候选继续（避免反复撞击已知失效的上游），并保留同周期同 Provider 的 `provider_opaque`；下一周期自动恢复从路由列表首项起试。
+
 ### 7.2 钩子目录（`pre-context.d/` 与可选 `pre-tool.d/` / `post-tool.d/`）与 POSIX `StrictModes`
 
 * 内核提供精简的三阶段生命周期目录，均位于 `$ANIX_HOOKS_DIR/`（未设时取生效配置文件同级 `hooks/`）：
@@ -403,7 +409,7 @@ strict = false
 ### 8.4 结构化 Trace 线协议（`--trace-fd=<N>` / `ANIX_TRACE_FD=<N>` / `journal.sock`）
 
 * 显式激活、非阻塞、遇 `EPIPE` 静默关闭；公共信封含 `v`、`ts`、`pid`、`ppid`、`agent`、`type`。
-* 核心事件：`run_start`（含 `session_id`/`provider`/`model`/`shell`/`output`/`fresh_session`/`inbox_mode`/`leaf_id?`）、`cycle_start`（含 `cycle_id`/`source`/`message_ids?`/`start_turn_id`）、`llm_request_start`、`llm_response`、`provider_error`、`tool_start`、`tool_end`、`hold_started`、`hold_released`、`hold_expired`、`compact`（含 `checkpoint_node_id?`/`leaf_id?`）、`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）、`cycle_end`（严格提交屏障，含 `leaf_id?`/`message_ids?`）、`idle`（含 `active_holds`）、`warning`、`error`、`run_end`（含 `leaf_id?`）。
+* 核心事件：`run_start`（含 `session_id`/`provider`/`model`/`shell`/`output`/`fresh_session`/`inbox_mode`/`leaf_id?`）、`cycle_start`（含 `cycle_id`/`source`/`message_ids?`/`start_turn_id`）、`llm_request_start`、`llm_response`、`provider_error`、`provider_fallback`、`tool_start`、`tool_end`、`hold_started`、`hold_released`、`hold_expired`、`compact`（含 `checkpoint_node_id?`/`leaf_id?`）、`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）、`cycle_end`（严格提交屏障，含 `leaf_id?`/`message_ids?`）、`idle`（含 `active_holds`）、`warning`、`error`、`run_end`（含 `leaf_id?`）。
 
 ---
 

@@ -3,7 +3,7 @@
 Standalone `#![no_std]` RISC-V host adapter built on **`anix-kernel`** + **`anix-transport::codec::serial_wire`**.
 
 - Kept outside the root `Cargo.toml` workspace so `esp-hal` / `esp-alloc` and its MSRV (`1.88`) never pollute native OS builds.
-- Zero per-turn `IrStream::clone()` and zero duplicate RAM WAL buffering (streams `KernelEffect::PersistWal` straight over UART0 as `ANIX WAL <json>`).
+- Shares the unified `#![no_std]` kernel driver (`anix_transport::runner::KernelRunner`) with `ports/linux-i386` — zero per-turn `IrStream::clone()`, zero duplicate RAM WAL buffering (streams `KernelEffect::PersistWal` straight over UART0 as `ANIX WAL <json>`), live `EmitDelta` streaming, and in-band `NeedCompact`.
 - Supports persistent multi-cycle UART mailbox messaging via `ANIX MSG <envelope_json>` after the initial prompt completes.
 
 ## Build & Run (Espressif QEMU)

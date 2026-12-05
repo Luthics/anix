@@ -20,7 +20,7 @@
 
 | 组件 | 默认安装路径 | 职责边界 |
 | :--- | :--- | :--- |
-| **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |
+| **`anix`** | `~/.local/bin/anix` | Layer 1 核心解释器与工具链（`send`/`fork`/`fsck`/`log`/`models`/`--doctor`）。唯一默认进入用户 `$PATH` 的用户入口。 |
 | **`msh`** | `~/.local/libexec/anix/msh` | 面向模型的非交互 Shell 包装器：防挂起环境、二进制熔断、ANSI 清洗、输出折叠、按需超时转后台 + reaper 自动通过 `anix send` 回流 `$ANIX_INBOX`。 |
 | **`anix-approve`** | `~/.local/libexec/anix/anix-approve` | 独立 Shell 审批包装器（如 `shell: anix-approve -- msh`）：支持 `safe_commands` 白名单、外部裁决器 `--decider`、`/dev/tty` `[y/n/a/e]` 交互审批与无 TTY Fail-Closed（退出 `75`）。 |
 | **`anix-provider`** | `~/.local/libexec/anix/anix-provider` | 统一多方言 HTTP/SSE Provider 二进制，通过 `[providers.<name>].args`（如 `args = ["openai-responses"]` / `["openai-compat"]` / `["anthropic"]`）指定方言，无需多份副本或软链。 |
@@ -70,12 +70,13 @@ shell: anix-approve --decider ~/.config/anix/my-policy -- msh
 * **`aclr -s`**：向 `$ANIX_CTL` 写入 `{"op":"compact"}`，触发全量压缩。
 * **`aclr -t <turn_id> ["<summary>"]`**：向 `$ANIX_CTL` 写入 `fold` 帧，执行手工或自动摘要尾部折叠（保留冻结前缀缓存）。
 * **`aplan`**：向 `$ANIX_CTL` 写入瞬态 `{"op":"plan","steps":[...]}` 帧，实时刷新 Layer 3 前端任务进度条而不写入 WAL、不破坏前缀缓存；支持标准输入 Markdown 清单（`- [x]` / `- [~]` / `- [ ]` / `- [-]` / `- [!]`）、标志参数（`-d`/`-i`/`-p`/`-s`/`-f`）及 `aplan clear`。
+* **`asub [--fork] [--async] [-a <AGENT>] [-m <MODEL_REF>] ...`**：单命令派生子 Agent（自动继承当前 `$ANIX_AGENT`、配置、`<provider>/<model>` 或 `[routes]` 目标及审批包装链），通过 `$ANIX_CTL` 上报子 Agent 实时状态，支持 `--fork` 自动分叉 `$ANIX_WAL` 与 `--async` 后台完成后自动回调 `$ANIX_INBOX`。
 
 ---
 
 ## 6. 参考 Provider 驱动：`anix-provider`
 
-单二进制通过 `argv[0]` 软链分流（`openai-responses` / `openai-compat` / `anthropic`），支持 `coprocess`（HTTP/2 连接复用）与 `oneshot` 模式：
+基于 `codecs/anix-llm-codec`（`#![no_std]` Sans-I/O 编解码器）的薄 `ureq` HTTP/SSE 单二进制驱动，通过 `[providers.<name>].args` 指定方言（`["openai-responses"]` / `["openai-compat"]` / `["anthropic"]`），支持 `coprocess`（HTTP/2 连接复用）与 `oneshot` 模式，并原生配合 `<provider>/<model>` 与 `[routes]` 周期粘性多 Provider 回退：
 
 * **OpenAI Responses（`/v1/responses`）**：冻结首条 `system` 映射至 `input[0]` 的 `role: "developer"`（保障 GPT-6.2+ 前缀缓存命中），顶层 `instructions` 保留给 `params.instructions`；默认 `prompt_cache_key = session_id` 与 `session_id` 请求头；自动透传响应/请求头 `x-codex-turn-state` 及加密 `reasoning` 项 via `provider_opaque`。
 * **OpenAI-Compatible（`/v1/chat/completions`）**：兼容 DeepSeek / vLLM / Ollama / OpenRouter；免鉴权本地端点自动省略 `Authorization`。
@@ -97,16 +98,17 @@ shell: anix-approve --decider ~/.config/anix/my-policy -- msh
 
 ## 8. 安装分发与自检（`install.sh` / `anix --doctor`）
 
-* **一键安装**：`install.sh` / `scripts/install-local.sh` 安装静态零依赖二进制至 `~/.local/{bin,libexec/anix}`，释放默认 `hooks/pre-context.d/{20-skills,30-tips}` 与初始配置模板。
+* **一键安装**：`install.sh` / `scripts/install-local.sh` 安装静态零依赖二进制至 `~/.local/{bin,libexec/anix}`，释放默认 `hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}` 与初始配置模板。
 * **Linux 强化**：支持纯静态 `x86_64/aarch64-unknown-linux-musl` 构建，及 `--sandbox` Linux Landlock 只读/读写隔离。
-* **`anix --doctor`**：检查内核环境、配置文件、权限位、`shell` 与默认 Provider 连通性。
+* **自检与模型发现**：`anix --doctor` 检查内核环境、配置文件、权限位、`shell` 与默认目标/路由连通性；`anix models` 聚合在线 `/models` 与静态配置列表。
 
-## 9. Windows 原生运行说明（Win10 1809+ / Win11）
+## 9. Windows 原生运行说明（现代 Win10 1809+ / Win11 及历史版本）
 
 * **一键安装**：`irm https://raw.githubusercontent.com/Luthics/anix/main/install.ps1 | iex`（下载统一 `.tar.gz` 发行包、SHA-256 校验、使用系统内置 `tar.exe` 解压并自动配置用户 `PATH`）。
-* **Shell 选择与 PowerShell 5.1 注意事项**：
-  * `msh.exe` 优先调用 PowerShell 7（`pwsh.exe`），未安装时自动回退至系统自带 Windows PowerShell 5.1（`powershell.exe`）；也可通过 `MSH_WIN_SHELL` 显式指定。
-  * 命令统一通过 UTF-16LE Base64 `-EncodedCommand` 传递并强制 UTF-8 无 BOM 编码；PowerShell 5.1 下不支持 `&&` / `||` 链式操作符，建议安装 PowerShell 7 以获得更好性能与语法体验。
+* **Shell 选择与控制台编码**：
+  * `msh.exe` 优先调用 PowerShell 7（`pwsh.exe`），未安装时自动回退至系统自带 Windows PowerShell 5.1（`powershell.exe`）；也可通过 `MSH_WIN_SHELL` 显式指定（如历史系统的 `C:\COMMAND.COM` 或 `cmd.exe`）。
+  * 命令统一通过 UTF-16LE Base64 `-EncodedCommand` 传递并强制 UTF-8 无 BOM 编码；Windows 下默认启用 OEM 控制台代码页自动转 UTF-8 解码（兼容中文 GBK/CP936 等系统命令输出，设 `MSH_WINDOWS_CONSOLE_TEXT=0` 可关闭）。PowerShell 5.1 下不支持 `&&` / `||` 链式操作符，建议安装 PowerShell 7 以获得更好性能与语法体验。
 * **侧信道与 Trace**：
   * `$env:ANIX_OUT` 与 `$env:ANIX_ERR` 为只写输出通道（使用 `Add-Content` / `Set-Content` 写入）；`$env:ANIX_CTL` 为 Win32 Named Pipe（由 `aview` / `aclr` / `aplan` / `asub` 自动写入）。
   * 结构化 Trace 通道通过环境变量 `ANIX_TRACE_PIPE=\\.\pipe\...` 接入（替代 POSIX `--trace-fd=<N>`）。
+* **历史 Windows 支持**：Win95 / Win98 / NT 4.0 / WinXP SP3 / 干净 Win7 SP1（静态 CRT 零 UCRT 依赖）的交叉编译与运行说明见 [packaging/legacy-windows/README.md](../packaging/legacy-windows/README.md)。
