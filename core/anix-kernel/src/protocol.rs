@@ -111,6 +111,24 @@ impl KernelFailure {
     }
 }
 
+impl core::fmt::Display for KernelFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MaxTurns => f.write_str("maximum turns exhausted"),
+            Self::MaxTokens { estimated, limit } => {
+                write!(f, "context tokens ({estimated}) exceed limit ({limit})")
+            }
+            Self::InvalidRequest(reason) => write!(f, "IR: {reason}"),
+            Self::Provider { code, message, .. } => write!(f, "Provider {code}: {message}"),
+            Self::EmptyProviderResponse => {
+                f.write_str("Provider returned neither text nor tool calls")
+            }
+            Self::GateBlocked(reason) | Self::HostError(reason) => f.write_str(reason),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
 /// Current execution phase of [`crate::AgentKernel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]

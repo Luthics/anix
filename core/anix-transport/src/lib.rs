@@ -17,6 +17,7 @@ pub mod codec;
 pub mod endpoint;
 pub mod mem;
 pub mod ports;
+pub mod runner;
 
 pub use endpoint::Endpoint;
 pub use mem::{InMemoryBus, InMemoryMailbox};
@@ -24,3 +25,4 @@ pub use ports::{
     InferenceTransport, JournalTransport, MailboxTransport, NullJournal, NullMailbox,
     ToolInvocationResult, ToolTransport,
 };
+pub use runner::{SerialPortHost, SessionSpec};

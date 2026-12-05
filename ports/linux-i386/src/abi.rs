@@ -14,9 +14,14 @@ pub enum Invocation {
     Boot,
     Help,
     Version,
+    Repl {
+        path: &'static CStr,
+        resume: bool,
+    },
     Agent {
         path: &'static CStr,
         prompt: &'static str,
+        resume: bool,
     },
 }
 
@@ -31,8 +36,8 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
     if count <= 1 || pid() == 1 {
         return Ok(Invocation::Boot);
     }
-    if count > 3 {
-        return Err("expected an agent path and one prompt");
+    if count > 4 {
+        return Err("usage: anix [--resume] AGENT [PROMPT]");
     }
     // SAFETY: with at least two arguments, both layouts have these words.
     // Early a.out puts the argv pointer in the second word and stores argv at word 3.
@@ -45,22 +50,42 @@ pub unsafe fn invocation(stack: *const usize) -> Result<Invocation, &'static str
             inline
         }
     };
-    // SAFETY: the kernel has supplied the first argument as a C string.
-    let argument = unsafe { CStr::from_ptr(argv.add(1).read() as *const _) };
+    // SAFETY: the kernel has supplied argv[1] as a C string.
+    let first = unsafe { CStr::from_ptr(argv.add(1).read() as *const _) };
     if count == 2 {
-        return match argument.to_bytes() {
+        return match first.to_bytes() {
             b"--version" | b"-V" => Ok(Invocation::Version),
             b"--help" | b"-h" => Ok(Invocation::Help),
-            _ => Err("expected one prompt after the agent path"),
+            b"--resume" | b"-r" => Err("expected an agent path after --resume"),
+            _ => Ok(Invocation::Repl {
+                path: first,
+                resume: false,
+            }),
         };
     }
-    // SAFETY: argc is three, and argv[2] is a C string on the initial stack.
-    let prompt = unsafe { CStr::from_ptr(argv.add(2).read() as *const _) }
+
+    let (resume, idx) = if matches!(first.to_bytes(), b"--resume" | b"-r") {
+        (true, 2usize)
+    } else {
+        if count > 3 {
+            return Err("usage: anix [--resume] AGENT [PROMPT]");
+        }
+        (false, 1usize)
+    };
+
+    // SAFETY: idx < count and argv[idx] is a C string on the initial stack.
+    let path = unsafe { CStr::from_ptr(argv.add(idx).read() as *const _) };
+    if idx + 1 == count {
+        return Ok(Invocation::Repl { path, resume });
+    }
+    // SAFETY: idx + 1 < count and argv[idx + 1] is a C string on the initial stack.
+    let prompt = unsafe { CStr::from_ptr(argv.add(idx + 1).read() as *const _) }
         .to_str()
         .map_err(|_| "prompt must be UTF-8")?;
     Ok(Invocation::Agent {
-        path: argument,
+        path,
         prompt,
+        resume,
     })
 }
 
@@ -163,6 +188,15 @@ impl Drop for File {
     }
 }
 
+pub fn read_fd(fd: i32, output: &mut [u8]) -> Result<usize, i32> {
+    loop {
+        let n = syscall(3, fd as usize, output.as_mut_ptr().addr(), output.len());
+        if n != -4 {
+            return if n < 0 { Err(n) } else { Ok(n as usize) };
+        }
+    }
+}
+
 pub fn write(fd: i32, mut bytes: &[u8]) -> Result<(), i32> {
     while !bytes.is_empty() {
         match syscall(4, fd as usize, bytes.as_ptr().addr(), bytes.len()) {
@@ -174,17 +208,21 @@ pub fn write(fd: i32, mut bytes: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-pub struct Lines<'a> {
-    file: &'a File,
+pub struct Lines {
+    fd: i32,
     bytes: [u8; 256],
     start: usize,
     end: usize,
 }
 
-impl<'a> Lines<'a> {
-    pub fn new(file: &'a File) -> Self {
+impl Lines {
+    pub fn new(file: &File) -> Self {
+        Self::from_fd(file.0)
+    }
+
+    pub fn from_fd(fd: i32) -> Self {
         Self {
-            file,
+            fd,
             bytes: [0; 256],
             start: 0,
             end: 0,
@@ -195,7 +233,7 @@ impl<'a> Lines<'a> {
         line.clear();
         loop {
             if self.start == self.end {
-                self.end = self.file.read(&mut self.bytes)?;
+                self.end = read_fd(self.fd, &mut self.bytes)?;
                 self.start = 0;
                 if self.end == 0 {
                     return Ok(!line.is_empty());

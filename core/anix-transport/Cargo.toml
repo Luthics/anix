@@ -16,9 +16,7 @@ default = ["std"]
 std = ["anix-proto/std", "serde/std", "serde_json/std"]
 
 [dependencies]
+anix-kernel = { workspace = true }
 anix-proto = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-anix-kernel = { workspace = true }

@@ -142,3 +142,276 @@ fn two_kernels_exchange_request_and_reply_over_in_memory_bus() {
     assert_eq!(replies[0].headers.in_reply_to.as_deref(), Some("req-42"));
     assert_eq!(replies[0].headers.exit_code, Some(0));
 }
+
+#[derive(Default)]
+struct MockSerialHost {
+    inbound: std::collections::VecDeque<String>,
+    outbound: Vec<String>,
+    wal_lines: Vec<String>,
+    streamed: String,
+    replies: Vec<(String, bool)>,
+    tool_calls: Vec<String>,
+    tick: u64,
+}
+
+impl MockSerialHost {
+    fn push_in(&mut self, line: impl Into<String>) {
+        self.inbound.push_back(line.into());
+    }
+
+    fn push_frame(&mut self, frame: &SerialFrame) {
+        self.push_in(serial_wire::encode(frame).unwrap());
+    }
+}
+
+impl anix_transport::SerialPortHost for MockSerialHost {
+    fn now_ms(&self) -> u64 {
+        self.tick * 1000
+    }
+
+    fn timestamp(&self) -> String {
+        format!("2026-01-01T00:00:{:02}Z", self.tick % 60)
+    }
+
+    fn send_line(&mut self, line: &str) -> Result<(), String> {
+        self.tick += 1;
+        self.outbound.push(line.to_string());
+        Ok(())
+    }
+
+    fn recv_line(&mut self, _max_bytes: usize) -> Result<Option<String>, String> {
+        Ok(self.inbound.pop_front())
+    }
+
+    fn persist_wal(&mut self, event: &anix_proto::wal::WalEvent) -> Result<(), String> {
+        let line = anix_transport::codec::jsonl::encode_wal_event(event)
+            .map_err(|e| format!("wal encode: {e}"))?;
+        self.wal_lines.push(line);
+        Ok(())
+    }
+
+    fn invoke_tool(
+        &mut self,
+        _assistant_turn: u64,
+        call: &anix_proto::ir::ToolCall,
+    ) -> anix_transport::ToolInvocationResult {
+        self.tool_calls.push(call.name.clone());
+        anix_transport::ToolInvocationResult {
+            exit_code: 0,
+            is_error: false,
+            output: "Linux 0.01 i386".into(),
+            ..Default::default()
+        }
+    }
+
+    fn on_delta(&mut self, kind: anix_kernel::DeltaKind, text: &str) {
+        if kind == anix_kernel::DeltaKind::Text {
+            self.streamed.push_str(text);
+        }
+    }
+
+    fn on_reply(&mut self, reply: &str, streamed_text: bool) -> Result<(), String> {
+        self.replies.push((reply.to_string(), streamed_text));
+        Ok(())
+    }
+}
+
+#[test]
+fn runner_drives_handshake_streaming_tool_loop_and_wal_resume() {
+    use anix_proto::ir::{ToolCall, ToolDef};
+    use anix_transport::{SessionSpec, runner};
+
+    let mut host = MockSerialHost::default();
+    host.push_in(serial_wire::PREFIX_START);
+    // Turn 1: tool call
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::ToolCall {
+        id: "call-1".into(),
+        name: "sh".into(),
+        arguments: serde_json::json!({"cmd": "uname -a"}),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "tool_calls".into(),
+    }));
+    // Turn 2: streamed final answer
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "Running ".into(),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "Linux 0.01".into(),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "stop".into(),
+    }));
+
+    runner::handshake(&mut host, "rust-tiny 0.01").unwrap();
+    assert_eq!(host.outbound[0], "ANIX HELLO rust-tiny 0.01");
+
+    let spec = SessionSpec {
+        session_id: "tiny-1".into(),
+        system_prompt: "You are a retro OS assistant.".into(),
+        tools: vec![ToolDef {
+            name: "sh".into(),
+            description: "Run shell".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+        max_turns: 4,
+        max_output_tokens: Some(256),
+        wal_config: WalConfigSnapshot::default(),
+        compact_threshold_tokens: None,
+        context_limit_tokens: None,
+    };
+
+    let mut kernel = runner::open_session(&mut host, spec.clone(), &[]).unwrap();
+    runner::submit_prompt(&mut host, &mut kernel, "tiny", "what kernel is this?").unwrap();
+
+    assert_eq!(host.tool_calls, vec!["sh"]);
+    assert_eq!(host.streamed, "Running Linux 0.01");
+    assert_eq!(host.replies, vec![("Running Linux 0.01".into(), true)]);
+    assert!(host.wal_lines.len() >= 5);
+
+    // Simulate crash with an unclosed trailing tool call, then resume from WAL.
+    let mut crashed_wal = host.wal_lines.clone();
+    let unclosed = anix_proto::wal::WalEvent::Message {
+        id: Some(99),
+        parent_id: Some(5),
+        turn_id: 99,
+        role: anix_proto::wal::WalRole::Assistant,
+        ts: "2026-01-01T00:00:59Z".into(),
+        text: None,
+        reasoning: None,
+        tool_calls: vec![ToolCall {
+            id: "dangling".into(),
+            name: "sh".into(),
+            arguments: serde_json::json!({"cmd": "sleep 999"}),
+        }],
+        tool_call_id: None,
+        is_error: false,
+        media: Vec::new(),
+        provider_opaque: None,
+        usage: None,
+        message_ids: Vec::new(),
+    };
+    crashed_wal.push(anix_transport::codec::jsonl::encode_wal_event(&unclosed).unwrap());
+
+    let mut host2 = MockSerialHost::default();
+    host2.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "Still Linux 0.01".into(),
+    }));
+    host2.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "stop".into(),
+    }));
+
+    let mut resumed = runner::open_session(&mut host2, spec, &crashed_wal).unwrap();
+    assert_eq!(resumed.session.session_id, "tiny-1");
+    // Unclosed dangling tool call must have been pruned on replay!
+    assert!(resumed.session.validate_invariants().is_ok());
+
+    runner::submit_prompt(&mut host2, &mut resumed, "tiny", "confirm again").unwrap();
+    assert_eq!(host2.streamed, "Still Linux 0.01");
+    // Follow-up request must contain the replayed prior conversation.
+    assert!(host2.outbound[0].contains("what kernel is this?"));
+    assert!(host2.outbound[0].contains("Running Linux 0.01"));
+    assert!(!host2.outbound[0].contains("dangling"));
+}
+
+#[test]
+fn runner_handles_in_band_compaction_and_envelope_reply() {
+    use anix_transport::{SessionSpec, runner};
+
+    let mut host = MockSerialHost::default();
+    // 1. Trigger NeedCompact via low compact_threshold on an inbound envelope with reply_to.
+    let inbound_env = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("msg-7".into()),
+            from: Some("host://supervisor".into()),
+            reply_to: Some("host://supervisor".into()),
+            ..Default::default()
+        },
+        body: "check status".into(),
+    };
+    host.push_frame(&SerialFrame::Envelope(inbound_env));
+    // First inference: normal reply + usage that exceeds compact_threshold (10 tokens).
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "all green".into(),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Usage {
+        input_tokens: 150,
+        output_tokens: 20,
+        cached_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        cost: None,
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "stop".into(),
+    }));
+    // Second envelope triggers NeedCompact -> runner performs in-band compaction -> then answers.
+    let inbound_env2 = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("msg-8".into()),
+            from: Some("host://supervisor".into()),
+            reply_to: Some("host://supervisor".into()),
+            ..Default::default()
+        },
+        body: "next check".into(),
+    };
+    host.push_frame(&SerialFrame::Envelope(inbound_env2));
+    // Compaction summary inference response:
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "Prior status was all green.".into(),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "stop".into(),
+    }));
+    // Post-compact answer:
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::TextDelta {
+        text: "still green".into(),
+    }));
+    host.push_frame(&SerialFrame::ProviderEvent(ProviderEvent::Done {
+        finish_reason: "stop".into(),
+    }));
+
+    let spec = SessionSpec {
+        session_id: "esp-1".into(),
+        system_prompt: "Device agent".into(),
+        tools: Vec::new(),
+        max_turns: 4,
+        max_output_tokens: Some(128),
+        wal_config: WalConfigSnapshot::default(),
+        compact_threshold_tokens: Some(100),
+        context_limit_tokens: None,
+    };
+
+    let mut kernel = runner::open_session(&mut host, spec, &[]).unwrap();
+    runner::run_envelope_loop(&mut host, &mut kernel, "esp32c3").unwrap();
+
+    // Must have persisted a Checkpoint WAL event during in-band compaction.
+    assert!(
+        host.wal_lines
+            .iter()
+            .any(|l| l.contains("\"type\":\"checkpoint\"")),
+        "expected checkpoint WAL event, got: {:?}",
+        host.wal_lines
+    );
+
+    // Must have emitted correlated ANIX MSG replies for both envelopes.
+    let reply_frames: Vec<MaildirEnvelope> = host
+        .outbound
+        .iter()
+        .filter_map(|line| match serial_wire::decode(line).ok()? {
+            SerialFrame::Envelope(env) => Some(env),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reply_frames.len(), 2);
+    assert_eq!(reply_frames[0].body, "all green");
+    assert_eq!(
+        reply_frames[0].headers.in_reply_to.as_deref(),
+        Some("msg-7")
+    );
+    assert_eq!(reply_frames[1].body, "still green");
+    assert_eq!(
+        reply_frames[1].headers.in_reply_to.as_deref(),
+        Some("msg-8")
+    );
+}

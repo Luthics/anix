@@ -101,6 +101,10 @@ def relay(port, provider, output, hello, session, startup_timeout):
                             wal.write(line.removeprefix(b'ANIX WAL ') + b'\n')
                             wal.flush()
                             continue
+                        if line.startswith(b'ANIX MSG '):
+                            with (output / 'replies.jsonl').open('ab') as replies:
+                                replies.write(line.removeprefix(b'ANIX MSG ') + b'\n')
+                            continue
                         if line == b'ANIX COMPLETE':
                             print('The guest returned its Rust WAL')
                             return

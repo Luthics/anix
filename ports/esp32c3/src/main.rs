@@ -1,11 +1,8 @@
-//! Bare-metal ESP32-C3 (RISC-V) host adapter for `anix-kernel` + `anix-transport`.
+//! Bare-metal ESP32-C3 (RISC-V) HAL for `anix-kernel`.
 //!
-//! Improvements over a naive callback adapter:
-//! - **Zero `IrStream::clone()`** per turn (uses zero-copy `AgentKernel::request_view`).
-//! - **Zero duplicate RAM WAL buffer**: streams every `KernelEffect::PersistWal` straight out
-//!   UART0 as `ANIX WAL <json>`, saving precious SRAM in the 144 KiB heap.
-//! - **Persistent Mailbox loop**: after the initial session prompt completes, stays alive listening
-//!   for follow-up `ANIX MSG <envelope_json>` frames over UART0.
+//! All agent loop orchestration, serial wire framing, in-band compaction, and persistent mailbox
+//! loops live once in `anix_transport::runner`. This crate only bridges `esp_hal` UART0 and the
+//! bounded device expression tool table to [`SerialPortHost`].
 
 #![no_std]
 #![no_main]
@@ -16,22 +13,15 @@ use alloc::{
     collections::BTreeMap,
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 use core::panic::PanicInfo;
 
-use anix_kernel::{
-    AgentKernel, KernelConfig, KernelEffect, KernelEvent, KernelFailure, SessionState,
-};
-use anix_proto::IR_VERSION;
-use anix_proto::ir::{
-    HeaderTag, IrHeader, IrMessage, IrMeta, OutputMode, StderrMode, ToolCall, ToolDef,
-};
-use anix_proto::provider::ProviderEvent;
-use anix_proto::wal::WalConfigSnapshot;
-use anix_transport::codec::jsonl;
+use anix_proto::ir::{OutputMode, ToolCall, ToolDef};
+use anix_proto::wal::{WalConfigSnapshot, WalEvent};
+use anix_transport::ToolInvocationResult;
 use anix_transport::codec::serial_wire::{self, SerialFrame};
+use anix_transport::runner::{self, MAX_WIRE_LINE_BYTES, SerialPortHost, SessionSpec};
 use esp_hal::Blocking;
 use esp_hal::time::Instant;
 use esp_hal::uart::{Config, Uart};
@@ -62,9 +52,9 @@ fn main() -> ! {
         idle();
     };
     let uart = uart.with_rx(peripherals.GPIO20).with_tx(peripherals.GPIO21);
-    let mut link = UartLink::new(uart);
-    if let Err(error) = run_device(&mut link) {
-        let _ = link.send_frame(&SerialFrame::Error(error));
+    let mut host = Esp32Host::new(uart);
+    if let Err(error) = run_device(&mut host) {
+        let _ = runner::send_frame(&mut host, &SerialFrame::Error(error));
     }
     idle();
 }
@@ -151,16 +141,18 @@ fn tool_text(value: Value) -> String {
     }
 }
 
-struct UartLink<'d> {
+struct Esp32Host<'d> {
     uart: Uart<'d, Blocking>,
     line: Vec<u8>,
+    tools: BTreeMap<String, Expression>,
 }
 
-impl<'d> UartLink<'d> {
+impl<'d> Esp32Host<'d> {
     fn new(uart: Uart<'d, Blocking>) -> Self {
         Self {
             uart,
             line: Vec::new(),
+            tools: BTreeMap::new(),
         }
     }
 
@@ -177,6 +169,16 @@ impl<'d> UartLink<'d> {
         }
         Ok(())
     }
+}
+
+impl<'d> SerialPortHost for Esp32Host<'d> {
+    fn now_ms(&self) -> u64 {
+        uptime_ms()
+    }
+
+    fn timestamp(&self) -> String {
+        timestamp()
+    }
 
     fn send_line(&mut self, line: &str) -> Result<()> {
         self.write_all(line.as_bytes())?;
@@ -186,12 +188,7 @@ impl<'d> UartLink<'d> {
             .map_err(|error| format!("UART flush: {error:?}"))
     }
 
-    fn send_frame(&mut self, frame: &SerialFrame) -> Result<()> {
-        let encoded = serial_wire::encode(frame).map_err(|e| format!("serial encode: {e}"))?;
-        self.send_line(&encoded)
-    }
-
-    fn receive_line(&mut self) -> Result<&str> {
+    fn recv_line(&mut self, max_bytes: usize) -> Result<Option<String>> {
         self.line.clear();
         loop {
             let mut byte = [0];
@@ -204,66 +201,73 @@ impl<'d> UartLink<'d> {
             }
             match byte[0] {
                 b'\n' => {
-                    return core::str::from_utf8(&self.line)
-                        .map_err(|_| "invalid UTF-8 on UART0".into());
+                    let text =
+                        core::str::from_utf8(&self.line).map_err(|_| "invalid UTF-8 on UART0")?;
+                    return Ok(Some(String::from(text)));
                 }
                 b'\r' => {}
-                b if self.line.len() < 8192 => self.line.push(b),
-                _ => return Err("UART line exceeds 8192 bytes".into()),
+                b if self.line.len() < max_bytes => self.line.push(b),
+                _ => return Err(format!("UART line exceeds {max_bytes} bytes")),
             }
         }
     }
-}
 
-fn eval_device_tool(tools: &BTreeMap<String, Expression>, call: &ToolCall) -> (i32, String) {
-    match tools.get(&call.name) {
-        Some(expr) => match expr.evaluate(&call.arguments) {
-            Ok(value) => {
-                let text = tool_text(value);
-                if text.len() > 2048 {
-                    (1, "device tool output exceeds 2048 bytes".into())
-                } else {
-                    (0, text)
+    /// Stream WAL directly out UART0 (zero duplicate WAL buffer in 144 KiB SRAM).
+    fn persist_wal(&mut self, event: &WalEvent) -> Result<()> {
+        runner::send_frame(self, &SerialFrame::Wal(event.clone()))
+    }
+
+    fn invoke_tool(&mut self, _assistant_turn: u64, call: &ToolCall) -> ToolInvocationResult {
+        match self.tools.get(&call.name) {
+            Some(expr) => match expr.evaluate(&call.arguments) {
+                Ok(value) => {
+                    let text = tool_text(value);
+                    if text.len() > 2048 {
+                        ToolInvocationResult {
+                            exit_code: 1,
+                            is_error: true,
+                            output: "device tool output exceeds 2048 bytes".into(),
+                            ..Default::default()
+                        }
+                    } else {
+                        ToolInvocationResult {
+                            exit_code: 0,
+                            is_error: false,
+                            output: text,
+                            ..Default::default()
+                        }
+                    }
                 }
-            }
-            Err(reason) => (1, reason),
-        },
-        None => (2, format!("Unknown device tool: {}", call.name)),
+                Err(reason) => ToolInvocationResult {
+                    exit_code: 1,
+                    is_error: true,
+                    output: reason,
+                    ..Default::default()
+                },
+            },
+            None => ToolInvocationResult {
+                exit_code: 2,
+                is_error: true,
+                output: format!("Unknown device tool: {}", call.name),
+                ..Default::default()
+            },
+        }
     }
 }
 
-fn format_failure(failure: &KernelFailure) -> String {
-    match failure {
-        KernelFailure::MaxTurns => "maximum turns exhausted".into(),
-        KernelFailure::InvalidRequest(reason) => format!("IR: {reason}"),
-        KernelFailure::Provider { code, message, .. } => format!("Provider {code}: {message}"),
-        KernelFailure::EmptyProviderResponse => {
-            "Provider returned neither text nor tool calls".into()
-        }
-        KernelFailure::MaxTokens { estimated, limit } => {
-            format!("context tokens ({estimated}) exceed limit ({limit})")
-        }
-        KernelFailure::GateBlocked(r) | KernelFailure::HostError(r) => r.clone(),
-        KernelFailure::Cancelled => "cancelled".into(),
-    }
-}
-
-fn run_device(link: &mut UartLink<'_>) -> Result<()> {
-    // 1. UART handshake.
-    loop {
-        if link.receive_line()? == serial_wire::PREFIX_START {
-            break;
-        }
-    }
-    link.send_frame(&SerialFrame::Hello("esp32c3".into()))?;
+fn run_device(host: &mut Esp32Host<'_>) -> Result<()> {
+    // 1. Canonical UART handshake.
+    runner::handshake(host, "esp32c3")?;
 
     // 2. Receive device session manifest.
     let session_cfg: SessionConfig = loop {
-        let raw = link.receive_line()?;
+        let Some(raw) = host.recv_line(MAX_WIRE_LINE_BYTES)? else {
+            return Err("UART closed before session manifest".into());
+        };
         if raw.is_empty() || raw == serial_wire::PREFIX_START {
             continue;
         }
-        match serial_wire::decode(raw) {
+        match serial_wire::decode(&raw) {
             Ok(SerialFrame::SessionJson(json)) => {
                 break serde_json::from_str(&json)
                     .map_err(|error| format!("invalid session: {error}"))?;
@@ -273,166 +277,34 @@ fn run_device(link: &mut UartLink<'_>) -> Result<()> {
     };
 
     let mut tool_defs = Vec::with_capacity(session_cfg.tools.len());
-    let mut tool_exprs = BTreeMap::new();
     for tool in session_cfg.tools {
         let name = tool.definition.name.clone();
-        if tool_exprs.insert(name, tool.expression).is_some() {
+        if host.tools.insert(name, tool.expression).is_some() {
             return Err("duplicate device tool".into());
         }
         tool_defs.push(tool.definition);
     }
 
-    let header = IrHeader {
-        ir_version: IR_VERSION,
-        record_type: HeaderTag::Header,
+    let spec = SessionSpec {
+        session_id: session_cfg.id,
+        system_prompt: session_cfg.agent,
         tools: tool_defs,
+        max_turns: MAX_TURNS,
         max_output_tokens: Some(512),
-        params: BTreeMap::new(),
-        meta: IrMeta {
-            stderr_mode: StderrMode::Auto,
-            output_mode: Some(OutputMode::Reply),
-            cwd: "/".into(),
-            turn_budget: Some(MAX_TURNS),
-            extra: BTreeMap::new(),
-        },
-        extra: BTreeMap::new(),
-    };
-
-    let (session, init_wal) = SessionState::start_fresh(
-        session_cfg.id,
-        header,
-        vec![IrMessage::system(0, session_cfg.agent)],
-        WalConfigSnapshot {
+        wal_config: WalConfigSnapshot {
             output: Some(OutputMode::Reply),
             ..Default::default()
         },
-        true,
-        &timestamp(),
-    );
-    // Stream WAL directly out UART (zero duplicate WAL buffer in SRAM!).
-    for ev in init_wal {
-        link.send_frame(&SerialFrame::Wal(ev))?;
-    }
-
-    let config = KernelConfig {
-        max_turns: MAX_TURNS,
-        ..Default::default()
+        compact_threshold_tokens: None,
+        context_limit_tokens: None,
     };
-    let mut kernel = AgentKernel::new(config, session, uptime_ms());
+
+    let mut kernel = runner::open_session(host, spec, &[])?;
 
     // 3. Drive initial prompt cycle.
-    let initial = kernel.step(
-        KernelEvent::SubmitPrompt {
-            text: session_cfg.prompt,
-            media: Vec::new(),
-            ts: timestamp(),
-        },
-        uptime_ms(),
-    );
-    drive_effects(link, &mut kernel, &tool_exprs, initial)?;
-    link.send_frame(&SerialFrame::Complete)?;
+    runner::submit_prompt(host, &mut kernel, "esp32c3", session_cfg.prompt)?;
+    runner::send_frame(host, &SerialFrame::Complete)?;
 
     // 4. Persistent UART Mailbox loop: accept follow-up `ANIX MSG <envelope_json>` frames.
-    loop {
-        let raw = link.receive_line()?;
-        if raw.is_empty() || raw == serial_wire::PREFIX_START {
-            continue;
-        }
-        if let Ok(SerialFrame::Envelope(envelope)) = serial_wire::decode(raw) {
-            let next = kernel.step(
-                KernelEvent::ReceiveEnvelope {
-                    envelope,
-                    ts: timestamp(),
-                },
-                uptime_ms(),
-            );
-            drive_effects(link, &mut kernel, &tool_exprs, next)?;
-            link.send_frame(&SerialFrame::Complete)?;
-        }
-    }
-}
-
-fn drive_effects(
-    link: &mut UartLink<'_>,
-    kernel: &mut AgentKernel,
-    tools: &BTreeMap<String, Expression>,
-    mut pending: Vec<KernelEffect>,
-) -> Result<()> {
-    while !pending.is_empty() {
-        let batch = core::mem::take(&mut pending);
-        for effect in batch {
-            match effect {
-                KernelEffect::PersistWal(ev) => {
-                    link.send_frame(&SerialFrame::Wal(ev))?;
-                }
-                KernelEffect::StartInference { turn } => {
-                    let req_id = format!("esp32c3-{turn}");
-                    // Zero-copy request serialization straight from kernel active slice.
-                    let view = kernel.request_view(Some(&req_id), None, Some(80));
-                    let req_json = jsonl::encode_request(&view)
-                        .map_err(|e| format!("Provider request: {e}"))?;
-                    link.send_line(&req_json)?;
-
-                    loop {
-                        let raw = link.receive_line()?;
-                        if raw.is_empty() || raw == serial_wire::PREFIX_START {
-                            continue;
-                        }
-                        match serial_wire::decode(raw) {
-                            Ok(SerialFrame::Envelope(env)) => {
-                                let next = kernel.step(
-                                    KernelEvent::ReceiveEnvelope {
-                                        envelope: env,
-                                        ts: timestamp(),
-                                    },
-                                    uptime_ms(),
-                                );
-                                pending.extend(next);
-                            }
-                            Ok(SerialFrame::ProviderEvent(event)) => {
-                                let is_terminal = matches!(
-                                    event,
-                                    ProviderEvent::Done { .. } | ProviderEvent::Error { .. }
-                                );
-                                let next = kernel.step(
-                                    KernelEvent::ProviderFrame {
-                                        event,
-                                        ts: timestamp(),
-                                    },
-                                    uptime_ms(),
-                                );
-                                pending.extend(next);
-                                if is_terminal {
-                                    break;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(e) => return Err(format!("Provider event: {e}")),
-                        }
-                    }
-                }
-                KernelEffect::InvokeTool { call, .. } => {
-                    let (exit_code, output) = eval_device_tool(tools, &call);
-                    let next = kernel.step(
-                        KernelEvent::ToolFinished {
-                            call_id: call.id,
-                            exit_code,
-                            is_error: exit_code != 0,
-                            output,
-                            media: Vec::new(),
-                            ctl_frames: Vec::new(),
-                            ts: timestamp(),
-                        },
-                        uptime_ms(),
-                    );
-                    pending.extend(next);
-                }
-                KernelEffect::CycleFailed { reason, .. } => {
-                    return Err(format_failure(&reason));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
+    runner::run_envelope_loop(host, &mut kernel, "esp32c3")
 }
