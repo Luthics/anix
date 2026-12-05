@@ -5,6 +5,16 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: 'Build full mega matrix (C ABI, WASM, ESP32-C3, Linux 0.01, legacy Windows)'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Optional existing/target v* tag to publish (empty = dry-run artifacts only)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,8 +27,51 @@ env:
   ESPFLASH_VERSION: v4.7.0
 
 jobs:
+  plan:
+    name: Plan Release Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.decide.outputs.tag }}
+      full_matrix: ${{ steps.decide.outputs.full_matrix }}
+      should_publish: ${{ steps.decide.outputs.should_publish }}
+    steps:
+      - id: decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            FULL="${{ inputs.full_matrix }}"
+            REQ_TAG="${{ inputs.release_tag }}"
+            if [[ -n "$REQ_TAG" ]]; then
+              if [[ ! "$REQ_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+                echo "ERROR: release_tag must look like v0.0.14 (got '$REQ_TAG')" >&2
+                exit 1
+              fi
+              TAG="$REQ_TAG"
+              PUBLISH="true"
+            else
+              TAG="dev-${GITHUB_SHA::7}"
+              PUBLISH="false"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+            # Fast-track patch & 0.0.x tags (host + Docker only); auto-enable mega matrix
+            # on Minor / Major tags (v0.1.0, v0.2.0, v1.0.0, v1.2.0, ...).
+            if [[ "$TAG" =~ ^v([0-9]+\.[1-9][0-9]*\.0|[1-9][0-9]*\.0\.0)$ ]]; then
+              FULL="true"
+            else
+              FULL="false"
+            fi
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "full_matrix=${FULL}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Planned release: tag=${TAG}, full_matrix=${FULL}, should_publish=${PUBLISH}"
+
   build-host:
     name: Host CLI (${{ matrix.target }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -83,14 +136,11 @@ jobs:
           done
 
       - name: Package FHS archive (Unix)
-        id: package
         if: "!matrix.windows"
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="dev-${GITHUB_SHA::7}"
-          fi
           STAGE="dist/anix-${TAG}-${{ matrix.target }}"
           BIN_DIR="target/${{ matrix.target }}/release"
 
@@ -113,18 +163,15 @@ jobs:
 
           mkdir -p artifacts
           tar -C dist -czf "artifacts/anix-${TAG}-${{ matrix.target }}.tar.gz" "anix-${TAG}-${{ matrix.target }}"
-          printf 'version=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Package FHS archive (Windows)
         if: matrix.windows
         shell: pwsh
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
-          }
-          $dirName = "anix-$tag-${{ matrix.target }}"
+          $dirName = "anix-$($env:TAG)-${{ matrix.target }}"
           $stage = Join-Path "dist" $dirName
           $binDir = "target/${{ matrix.target }}/release"
 
@@ -154,7 +201,7 @@ jobs:
       - name: Build and smoke test the runtime image
         if: matrix.musl
         env:
-          ANIX_VERSION: ${{ steps.package.outputs.version }}
+          ANIX_VERSION: ${{ needs.plan.outputs.tag }}
         run: |
           docker buildx build -f packaging/docker/Dockerfile --load --tag anix-runtime:smoke \
             --build-arg "ANIX_SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -167,7 +214,7 @@ jobs:
           path: artifacts/*.tar.gz
 
       - name: Log in to GHCR
-        if: matrix.musl && github.event_name == 'push'
+        if: matrix.musl && needs.plan.outputs.should_publish == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -175,9 +222,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the platform image by digest
-        if: matrix.musl && github.event_name == 'push'
+        if: matrix.musl && needs.plan.outputs.should_publish == 'true'
         env:
-          ANIX_VERSION: ${{ steps.package.outputs.version }}
+          ANIX_VERSION: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/anix-runtime"
@@ -190,7 +237,7 @@ jobs:
             "$RUNNER_TEMP/anix-image.json" > "image-digests/$TARGET"
 
       - name: Upload the image digest
-        if: matrix.musl && github.event_name == 'push'
+        if: matrix.musl && needs.plan.outputs.should_publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: image-digest-${{ matrix.target }}
@@ -199,6 +246,8 @@ jobs:
 
   build-bindings-c:
     name: C ABI Binding (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.full_matrix == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -262,11 +311,9 @@ jobs:
       - name: Package libanix archive (Unix)
         if: "!matrix.windows"
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="dev-${GITHUB_SHA::7}"
-          fi
           STAGE="dist/libanix-${TAG}-${{ matrix.target }}"
           OUT_DIR="bindings/c/target/${{ matrix.target }}/release"
 
@@ -282,13 +329,11 @@ jobs:
       - name: Package libanix archive (Windows)
         if: matrix.windows
         shell: pwsh
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
-          }
-          $dirName = "libanix-$tag-${{ matrix.target }}"
+          $dirName = "libanix-$($env:TAG)-${{ matrix.target }}"
           $stage = Join-Path "dist" $dirName
           $outDir = "bindings/c/target/${{ matrix.target }}/release"
 
@@ -312,6 +357,8 @@ jobs:
 
   build-bindings-wasm:
     name: WebAssembly Binding (wasm32)
+    needs: plan
+    if: needs.plan.outputs.full_matrix == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -332,13 +379,10 @@ jobs:
 
       - name: Generate web, bundler, and nodejs packages with matching wasm-bindgen-cli
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="dev-${GITHUB_SHA::7}"
-          fi
-
           WB_VER=$(cargo metadata --manifest-path bindings/wasm/Cargo.toml --format-version 1 \
             | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | head -n 1)
           echo "Resolved wasm-bindgen version: ${WB_VER}"
@@ -368,6 +412,8 @@ jobs:
 
   build-ports-esp32c3:
     name: Embedded Port (ESP32-C3 RISC-V)
+    needs: plan
+    if: needs.plan.outputs.full_matrix == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -389,13 +435,10 @@ jobs:
 
       - name: Convert ELF to flashable merged .bin and package
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="dev-${GITHUB_SHA::7}"
-          fi
-
           mkdir -p "$RUNNER_TEMP/espflash"
           curl -fsSL "https://github.com/esp-rs/espflash/releases/download/${ESPFLASH_VERSION}/espflash-x86_64-unknown-linux-gnu.zip" \
             -o "$RUNNER_TEMP/espflash.zip"
@@ -419,6 +462,8 @@ jobs:
 
   build-ports-linux001:
     name: Retro Port (Linux 0.01 i386)
+    needs: plan
+    if: needs.plan.outputs.full_matrix == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -431,13 +476,10 @@ jobs:
 
       - name: Build Linux 0.01 a.out and ELF artifacts
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="dev-${GITHUB_SHA::7}"
-          fi
-
           OUT_AOUT="$RUNNER_TEMP/linux001-aout"
           OUT_ELF="$RUNNER_TEMP/linux001-elf"
           RUSTC_BOOTSTRAP=1 sh ports/linux001/boot/build.sh "${OUT_AOUT}" aout
@@ -461,6 +503,8 @@ jobs:
 
   build-legacy-windows:
     name: Legacy Windows (${{ matrix.legacy_target }})
+    needs: plan
+    if: needs.plan.outputs.full_matrix == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -538,13 +582,10 @@ jobs:
 
       - name: Build and package legacy Windows binaries
         shell: pwsh
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
-          }
-
           if ('${{ matrix.legacy_target }}' -eq 'Win7' -and (Test-Path 'C:\msys64\mingw64\bin\gcc.exe')) {
             $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
           }
@@ -564,7 +605,7 @@ jobs:
           $binDir = (& ./packaging/legacy-windows/build.ps1 @buildArgs | Select-Object -Last 1).Trim()
           if ($LASTEXITCODE -ne 0) { throw "legacy Windows build failed" }
 
-          $dirName = "anix-$tag-${{ matrix.archive_suffix }}"
+          $dirName = "anix-$($env:TAG)-${{ matrix.archive_suffix }}"
           $stage = Join-Path "dist" $dirName
           New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/libexec/anix", "artifacts" | Out-Null
           Copy-Item "$binDir/anix.exe" "$stage/bin/anix.exe"
@@ -586,13 +627,24 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs:
+      - plan
       - build-host
       - build-bindings-c
       - build-bindings-wasm
       - build-ports-esp32c3
       - build-ports-linux001
       - build-legacy-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.should_publish == 'true' &&
+      needs.build-host.result == 'success' &&
+      (needs.build-bindings-c.result == 'success' || needs.build-bindings-c.result == 'skipped') &&
+      (needs.build-bindings-wasm.result == 'success' || needs.build-bindings-wasm.result == 'skipped') &&
+      (needs.build-ports-esp32c3.result == 'success' || needs.build-ports-esp32c3.result == 'skipped') &&
+      (needs.build-ports-linux001.result == 'success' || needs.build-ports-linux001.result == 'skipped') &&
+      (needs.build-legacy-windows.result == 'success' || needs.build-legacy-windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -612,6 +664,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.plan.outputs.tag }}
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
@@ -619,8 +672,10 @@ jobs:
 
   publish-image:
     name: Publish multi-platform runtime image
-    needs: publish
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - plan
+      - publish
+    if: needs.plan.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -639,9 +694,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish the version tag
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/anix-runtime"
           amd64=$(cat image-digests/x86_64-unknown-linux-musl)
           arm64=$(cat image-digests/aarch64-unknown-linux-musl)
-          docker buildx imagetools create --tag "$image:$GITHUB_REF_NAME" \
+          docker buildx imagetools create --tag "$image:$TAG" \
             "$image@$amd64" "$image@$arm64"

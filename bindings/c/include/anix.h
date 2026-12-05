@@ -3,8 +3,11 @@
  *
  * Pure Sans-I/O Agent Loop, Mailbox Kernel, and LLM Wire Codec: zero threads,
  * zero blocking I/O, zero signal handlers, zero async runtime. Safe to embed in
- * C, C++, Python, Go, C#, Swift, Node.js, Bun, Lua, game engines, and legacy
- * Win32/POSIX apps.
+ * Safe to embed in C, C++, Python, Go, C#, Swift, Node.js, Bun, Lua, game
+ * engines, and legacy Win32/POSIX apps.
+ *
+ * Stability note: While Anix is in `0.0.x` rapid iteration, check
+ * `anix_abi_version()` at load time; breaking ABI changes bump that integer.
  *
  * Ownership rules:
  *   - Every non-NULL `char*` returned by `anix_kernel_*` / `anix_llm_*` (or
@@ -24,11 +27,16 @@
 extern "C" {
 #endif
 
+#define ANIX_ABI_VERSION 1
+
 typedef struct AnixKernel AnixKernel;
 typedef struct AnixLlmDecoder AnixLlmDecoder;
 
 /* Static version string (e.g. "0.0.13 (anix-kernel IR 1)"). Do not free. */
 const char* anix_version(void);
+
+/* Numeric C ABI version matching ANIX_ABI_VERSION. */
+uint32_t anix_abi_version(void);
 
 /* Thread-local error message from the last failed call, or NULL if none. Do not free. */
 const char* anix_last_error(void);

@@ -28,6 +28,7 @@ def load_libanix() -> ctypes.CDLL:
         )
 
     lib.anix_version.restype = ctypes.c_char_p
+    lib.anix_abi_version.restype = ctypes.c_uint32
     lib.anix_last_error.restype = ctypes.c_char_p
     lib.anix_kernel_new.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)]
     lib.anix_kernel_new.restype = ctypes.c_void_p
@@ -73,7 +74,8 @@ def take_string(lib: ctypes.CDLL, ptr: int) -> str:
 
 def main() -> None:
     lib = load_libanix()
-    print("Loaded libanix:", lib.anix_version().decode("utf-8"))
+    assert lib.anix_abi_version() == 1, f"unexpected ABI version: {lib.anix_abi_version()}"
+    print("Loaded libanix:", lib.anix_version().decode("utf-8"), f"(ABI v{lib.anix_abi_version()})")
 
     init_cfg = {
         "session_id": "py-ffi-demo",

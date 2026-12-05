@@ -27,6 +27,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const VERSION_CSTR: &CStr = c"0.0.13 (anix-kernel IR 1)";
+const ABI_VERSION: u32 = 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -235,6 +236,12 @@ pub struct AnixLlmDecoder {
 #[unsafe(no_mangle)]
 pub extern "C" fn anix_version() -> *const c_char {
     VERSION_CSTR.as_ptr()
+}
+
+/// Numeric C ABI version for runtime compatibility checks (`0.x` releases may bump on breaking changes).
+#[unsafe(no_mangle)]
+pub extern "C" fn anix_abi_version() -> u32 {
+    ABI_VERSION
 }
 
 /// Thread-local last error string, or NULL when the last call succeeded. Do not free.
