@@ -99,6 +99,7 @@ shell: anix-approve --decider ~/.config/anix/my-policy -- msh
 ## 8. 安装分发与自检（`install.sh` / `anix --doctor`）
 
 * **一键安装**：`install.sh` / `scripts/install-local.sh` 安装静态零依赖二进制至 `~/.local/{bin,libexec/anix}`，释放默认 `hooks/pre-context.d/{10-agents-md,15-memory,20-skills,30-tips}` 与初始配置模板。
+* **共享数据目录约定（Layer 3+）**：上层前端与渠道（如 `anix-tui`、`anix-web`、`anix-channel-*`）建议将会话与 Tree WAL 统一存放在 `${XDG_DATA_HOME:-~/.local/share}/anix/sessions/<project-slug>/<session-id>/`（与 `15-memory` 的 `~/.local/share/anix/memory/` 同级，便于跨端共享与恢复；`anix-core` 内核本身仍不感知该目录，只认 `-c <WAL>`）。
 * **Linux 强化**：支持纯静态 `x86_64/aarch64-unknown-linux-musl` 构建，及 `--sandbox` Linux Landlock 只读/读写隔离。
 * **自检与模型发现**：`anix --doctor` 检查内核环境、配置文件、权限位、`shell` 与默认目标/路由连通性；`anix models` 聚合在线 `/models` 与静态配置列表。
 
