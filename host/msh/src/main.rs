@@ -6,10 +6,13 @@ use anix_proto::exit_code::ExitCode;
 use msh::exec::{ExecOptions, ExecOutcome};
 use msh::{ansi, binary, exec, fold};
 
+anix_os::install_legacy_win9x_allocator!();
+
 const BG_PREVIEW_MAX_LINES: usize = 40;
 const BG_PREVIEW_MAX_BYTES: usize = 4096;
 
 fn main() -> StdExitCode {
+    anix_os::init_legacy_win9x();
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("msh {}", env!("CARGO_PKG_VERSION"));
@@ -142,6 +145,20 @@ fn main() -> StdExitCode {
 }
 
 fn format_completed_output(raw_output: &[u8], exit_code: i32) -> Option<String> {
+    #[cfg(windows)]
+    let decoded = if std::env::var("MSH_WINDOWS_CONSOLE_TEXT").as_deref() == Ok("1")
+        && std::str::from_utf8(raw_output).is_err()
+        && raw_output
+            .iter()
+            .all(|byte| !byte.is_ascii_control() || matches!(byte, b'\r' | b'\n' | b'\t' | 0x1b))
+        && binary::sniff_mime(raw_output) == "application/octet-stream"
+    {
+        anix_os::decode_oem_console_text(raw_output)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let raw_output = decoded.as_deref().map_or(raw_output, str::as_bytes);
     match binary::inspect_or_suppress(raw_output) {
         Ok(binary::OutputKind::BinarySuppressed { bytes, mime, path }) => {
             let mut line = binary::format_suppression_line(bytes, mime, &path);

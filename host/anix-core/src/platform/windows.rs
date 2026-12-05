@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, FALSE, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    BOOL, CloseHandle, ERROR_BROKEN_PIPE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_NO_DATA,
+    ERROR_NOT_SUPPORTED, ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
@@ -329,12 +330,13 @@ impl Drop for SideChannelGuard {
     }
 }
 
-/// Owned side-channel relays for `$ANIX_OUT` (temp file), `$ANIX_ERR` (temp file), and `$ANIX_CTL` (Named Pipe).
+/// Owned side-channel relays for `$ANIX_OUT` (temp file), `$ANIX_ERR` (temp file),
+/// and `$ANIX_CTL` (Named Pipe, or temp file fallback on Win9x).
 #[derive(Debug)]
 pub struct ShellSideChannels {
     out_path: Option<std::path::PathBuf>,
     err_path: std::path::PathBuf,
-    ctl_name: String,
+    ctl_path: std::path::PathBuf,
     guard: SideChannelGuard,
 }
 
@@ -358,7 +360,13 @@ fn spawn_temp_file_relay(
 ) -> io::Result<(std::path::PathBuf, Box<dyn Read + Send>, JoinHandle<()>)> {
     let (path, file) = anix_os::create_tmp_0600(&format!("anix_{label}"), "tmp")?;
     drop(file);
-    let (r_file, mut w_file) = create_anon_pipe()?;
+    let (r_file, mut w_file) = match create_anon_pipe() {
+        Ok(pipe) => pipe,
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+    };
     let stop = Arc::clone(stop_flag);
     let path_clone = path.clone();
     let th = thread::spawn(move || {
@@ -461,40 +469,54 @@ fn spawn_pipe_relay(
 pub fn create_shell_side_channels(
     mount_anix_out: bool,
 ) -> io::Result<(ShellSideChannels, SideChannelReaders)> {
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let mut pipe_names = Vec::new();
-    let mut temp_files = Vec::new();
-    let mut temp_threads = Vec::new();
-    let mut pipe_done = Vec::new();
+    let mut guard = SideChannelGuard {
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        pipe_names: Vec::new(),
+        temp_files: Vec::new(),
+        temp_threads: Vec::new(),
+        pipe_done: Vec::new(),
+    };
 
     let (out_path, out_reader) = if mount_anix_out {
-        let (path, reader, th) = spawn_temp_file_relay("out", &stop_flag)?;
-        temp_files.push(path.clone());
-        temp_threads.push(th);
+        let (path, reader, th) = spawn_temp_file_relay("out", &guard.stop_flag)?;
+        guard.temp_files.push(path.clone());
+        guard.temp_threads.push(th);
         (Some(path), Some(reader))
     } else {
         (None, None)
     };
 
-    let (err_path, err_reader, err_th) = spawn_temp_file_relay("err", &stop_flag)?;
-    temp_files.push(err_path.clone());
-    temp_threads.push(err_th);
+    let (err_path, err_reader, err_th) = spawn_temp_file_relay("err", &guard.stop_flag)?;
+    guard.temp_files.push(err_path.clone());
+    guard.temp_threads.push(err_th);
 
-    let (ctl_name, ctl_reader, ctl_done) = spawn_pipe_relay("ctl", &stop_flag)?;
-    pipe_names.push(ctl_name.clone());
-    pipe_done.push(ctl_done);
+    let (ctl_path, ctl_reader) = match spawn_pipe_relay("ctl", &guard.stop_flag) {
+        Ok((name, reader, done_rx)) => {
+            let path = std::path::PathBuf::from(&name);
+            guard.pipe_names.push(name);
+            guard.pipe_done.push(done_rx);
+            (path, reader)
+        }
+        Err(err)
+            if matches!(
+                err.raw_os_error().map(|code| code as u32),
+                Some(ERROR_CALL_NOT_IMPLEMENTED | ERROR_NOT_SUPPORTED)
+            ) =>
+        {
+            // Windows 9x has no named pipe server. Relay the same control frames from a temp file.
+            let (path, reader, th) = spawn_temp_file_relay("ctl", &guard.stop_flag)?;
+            guard.temp_files.push(path.clone());
+            guard.temp_threads.push(th);
+            (path, reader)
+        }
+        Err(err) => return Err(err),
+    };
 
     let channels = ShellSideChannels {
         out_path,
         err_path,
-        ctl_name,
-        guard: SideChannelGuard {
-            stop_flag,
-            pipe_names,
-            temp_files,
-            temp_threads,
-            pipe_done,
-        },
+        ctl_path,
+        guard,
     };
     let readers = SideChannelReaders {
         out: out_reader,
@@ -512,7 +534,7 @@ impl ShellSideChannels {
     ) -> io::Result<IsolatedChild> {
         command
             .env("ANIX_ERR", &self.err_path)
-            .env("ANIX_CTL", &self.ctl_name);
+            .env("ANIX_CTL", &self.ctl_path);
         if let Some(ref out) = self.out_path {
             command.env("ANIX_OUT", out);
         } else {
@@ -934,10 +956,7 @@ pub fn probe_side_channel_relay() -> SideChannelProbe {
         let Ok((channels, readers)) = create_shell_side_channels(false) else {
             return false;
         };
-        let ctl_name = channels.ctl_name.clone();
-        let write_ok = OpenOptions::new()
-            .write(true)
-            .open(&ctl_name)
+        let write_ok = anix_os::open_ctl_writer(&channels.ctl_path.to_string_lossy())
             .and_then(|mut f| f.write_all(b"anix-doctor-ok"))
             .is_ok();
         drop(channels);
@@ -949,9 +968,9 @@ pub fn probe_side_channel_relay() -> SideChannelProbe {
 
     SideChannelProbe {
         ok,
-        ok_message: "Named Pipe side-channel relay ($ANIX_ERR / $ANIX_CTL) OK",
-        fail_message: "Named Pipe side-channel relay check failed",
-        fix_hint: "Ensure local Win32 Named Pipe creation is permitted in this session.",
+        ok_message: "Shell side-channel relay ($ANIX_ERR / $ANIX_CTL) OK",
+        fail_message: "Shell side-channel relay check failed",
+        fix_hint: "Check access to local named pipes and the temporary directory.",
     }
 }
 

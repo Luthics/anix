@@ -57,12 +57,15 @@ impl StderrTracker {
     pub fn writeln_dim_if_tty(&self, line: &str) {
         self.ensure_newline();
         let mut err = io::stderr().lock();
-        if anix_os::isatty(anix_os::StdStream::Stderr) {
+        if anix_os::supports_ansi(anix_os::StdStream::Stderr) {
             let _ = writeln!(err, "\x1b[2m{line}\x1b[0m");
+            let _ = err.flush();
         } else {
-            let _ = writeln!(err, "{line}");
+            anix_os::with_native_stderr_style(|| {
+                let _ = writeln!(err, "{line}");
+                let _ = err.flush();
+            });
         }
-        let _ = err.flush();
         self.needs_newline.store(false, Ordering::SeqCst);
     }
 }

@@ -1,13 +1,13 @@
-//! Native Windows execution backend for `msh` using PowerShell 7 (`pwsh.exe`,
-//! falling back to `powershell.exe`), a Rust watchdog process for background reaping,
-//! Win32 Job Objects for process-tree termination, and `WaitForMultipleObjects` +
-//! `SetConsoleCtrlHandler` for zero-polling event-driven waits.
+//! Native Windows execution backend for `msh` using PowerShell or the system
+//! command interpreter (`cmd.exe` / `COMMAND.COM`), a Rust watchdog process for
+//! background reaping, Win32 Job Objects for process-tree termination, and
+//! `WaitForMultipleObjects` + `SetConsoleCtrlHandler` for zero-polling waits.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use anix_proto::exit_code::ExitCode;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    BOOL, CloseHandle, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, MAX_PATH,
     SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, GetStdHandle, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -147,8 +148,8 @@ impl Drop for WinJob {
     }
 }
 
-/// Resolve the PowerShell executable (`MSH_WIN_SHELL` -> `pwsh.exe` -> `powershell.exe`).
-pub fn resolve_powershell_bin() -> PathBuf {
+/// Resolve the Windows shell executable (`MSH_WIN_SHELL` -> `pwsh.exe` -> `powershell.exe` -> `%COMSPEC%`).
+fn resolve_shell_bin() -> PathBuf {
     if let Ok(explicit) = env::var("MSH_WIN_SHELL")
         && !explicit.trim().is_empty()
     {
@@ -164,14 +165,101 @@ pub fn resolve_powershell_bin() -> PathBuf {
             }
         }
     }
-    PathBuf::from("powershell.exe")
+    if let Some(root) = env::var_os("SystemRoot") {
+        let powershell =
+            PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if powershell.is_file() {
+            return powershell;
+        }
+    }
+    env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from)
+}
+
+fn shell_command(program: &Path, command: &str) -> Command {
+    let mut child = Command::new(program);
+    match program
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("cmd") => {
+            // /S removes the outer quotes and preserves the command's own quoting.
+            child
+                .args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{command}\""));
+        }
+        _ => {
+            child.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+            child.arg(encode_ps_command(command));
+        }
+    }
+    child
+}
+
+fn watchdog_command(command: &str, log_path: &Path) -> io::Result<Command> {
+    let program = resolve_shell_bin();
+    let is_dos_shell = program
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("command"));
+    if is_dos_shell {
+        // COMMAND.COM may ignore a Win32 caller's redirected standard handles.
+        // It accepts redirection on the direct command, but not on a driver batch file.
+        let mut in_quotes = false;
+        let redirects_stdout = command.chars().any(|ch| {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+            }
+            ch == '>' && !in_quotes
+        });
+        let mut child = Command::new(program);
+        child.arg("/C").stdin(Stdio::null());
+        if redirects_stdout {
+            child.raw_arg(command);
+        } else {
+            let target = dos_output_path(log_path);
+            child.raw_arg(format!("{command} > {target}"));
+        }
+        return Ok(child);
+    }
+
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    let mut child = shell_command(&program, command);
+    child
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(log.try_clone()?))
+        .stdout(Stdio::from(log))
+        .creation_flags(CREATE_NO_WINDOW);
+    Ok(child)
+}
+
+fn dos_output_path(log_path: &Path) -> String {
+    let mut short = [0u16; MAX_PATH as usize];
+    let path = to_wide_null(log_path.as_os_str());
+    // SAFETY: The input is null-terminated and the output buffer has MAX_PATH units.
+    let len = unsafe { GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), MAX_PATH) } as usize;
+    if len > 0 && len < short.len() {
+        let short = OsString::from_wide(&short[..len]);
+        let short = short.to_string_lossy();
+        if !short.contains(char::is_whitespace) {
+            return short.into_owned();
+        }
+    }
+    format!("\"{}\"", log_path.display())
 }
 
 /// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (immune to quoting bugs).
 fn encode_ps_command(user_command: &str) -> String {
     let wrapped = format!(
-        "try {{ [Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) }} catch {{}}\n\
-         $OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n\
+        "$anixUtf8=New-Object System.Text.UTF8Encoding($false)\n\
+         try {{ [Console]::InputEncoding=[Console]::OutputEncoding=$anixUtf8 }} catch {{}}\n\
+         $OutputEncoding=$anixUtf8\n\
          $ErrorActionPreference='Continue'\n\
          $global:LASTEXITCODE=0\n\
          {user_command}\n\
@@ -248,33 +336,19 @@ pub fn run_win_watch_job(
 ) -> i32 {
     clear_std_handle_inheritance();
 
-    let log_file = match OpenOptions::new().create(true).append(true).open(log_path) {
-        Ok(f) => f,
+    let mut cmd = match watchdog_command(command, log_path) {
+        Ok(prepared) => prepared,
         Err(err) => {
-            eprintln!(
-                "msh watchdog: failed opening log `{}`: {err}",
-                log_path.display()
-            );
+            if let Ok(mut log) = OpenOptions::new().append(true).open(log_path) {
+                let _ = writeln!(log, "msh: cannot prepare shell execution: {err}");
+            }
             return 1;
         }
-    };
-    let stderr_file = match log_file.try_clone() {
-        Ok(f) => f,
-        Err(_) => return 1,
     };
 
     let cancel_name = cancel_event_name(job_id);
     // SAFETY: Creating/opening named manual-reset Win32 Event shared with parent `msh`.
     let cancel_ev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, cancel_name.as_ptr()) };
-
-    let ps_bin = resolve_powershell_bin();
-    let encoded = encode_ps_command(command);
-    let mut cmd = Command::new(&ps_bin);
-    cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file))
-        .creation_flags(CREATE_NO_WINDOW);
 
     for &(k, v) in ANTI_HANG_ENV {
         cmd.env(k, v);
@@ -284,7 +358,11 @@ pub fn run_win_watch_job(
         Ok(c) => c,
         Err(err) => {
             if let Ok(mut f) = OpenOptions::new().append(true).open(log_path) {
-                let _ = writeln!(f, "msh: failed to spawn `{}`: {err}", ps_bin.display());
+                let _ = writeln!(
+                    f,
+                    "msh: failed to spawn `{}`: {err}",
+                    cmd.get_program().to_string_lossy()
+                );
             }
             if !cancel_ev.is_null() {
                 unsafe {

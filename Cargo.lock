@@ -61,6 +61,7 @@ dependencies = [
 name = "anix-providers"
 version = "0.0.13"
 dependencies = [
+ "anix-os",
  "anix-proto",
  "base64 0.22.1",
  "serde",

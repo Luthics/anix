@@ -132,6 +132,21 @@ fn msh_executes_powershell_utf8_exit_codes_and_hard_timeout_kill() {
 }
 
 #[test]
+fn msh_executes_cmd_metacharacters_and_preserves_exit_codes() {
+    let out = Command::new(companion_bin("msh"))
+        .env("MSH_WIN_SHELL", "cmd.exe")
+        .args(["-c", r#"echo "anix & cmd" && exit /b 7"#])
+        .output()
+        .expect("run msh with cmd.exe");
+    assert_eq!(out.status.code(), Some(7));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(r#""anix & cmd""#),
+        "unexpected stdout: {stdout:?}"
+    );
+}
+
+#[test]
 fn msh_immediate_background_delivers_maildir_reap_notify() {
     let tmp = make_temp_dir("msh-bg");
     let inbox = tmp.join("inbox");

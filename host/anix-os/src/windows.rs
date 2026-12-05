@@ -3,6 +3,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,11 +14,15 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GetLastError, HANDLE,
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
 };
+use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::{
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
 };
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FOREGROUND_BLUE,
+    FOREGROUND_GREEN, FOREGROUND_INTENSITY, FOREGROUND_RED, GetConsoleMode,
+    GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleTextAttribute,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -26,6 +31,23 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
 use crate::StdStream;
+
+/// Decode bytes from a Windows console program using the system OEM code page.
+pub fn decode_oem_console_text(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let mut units = vec![0u16; bytes.len()];
+    // SAFETY: Both buffers are valid for the supplied lengths. Conversion of an
+    // OEM code page uses at most one UTF-16 code unit per input byte.
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, units.as_mut_ptr(), len) };
+    if written <= 0 {
+        return None;
+    }
+    String::from_utf16(&units[..written as usize]).ok()
+}
 
 pub fn discover_home_dir() -> Option<PathBuf> {
     if let Some(v) = env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -103,6 +125,64 @@ pub fn default_script_ext() -> &'static str {
 }
 
 pub fn isatty(stream: StdStream) -> bool {
+    console_mode(stream).is_some()
+}
+
+/// Whether the console will interpret ANSI escapes written to this stream.
+pub fn supports_ansi(stream: StdStream) -> bool {
+    console_mode(stream).is_some_and(|mode| mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0)
+}
+
+/// Write a diagnostic with native console attributes when available.
+pub fn with_native_stderr_style<T>(write: impl FnOnce() -> T) -> T {
+    let _style = ConsoleTextStyle::for_stderr();
+    write()
+}
+
+#[derive(Debug)]
+struct ConsoleTextStyle {
+    handle: HANDLE,
+    original: u16,
+}
+
+impl ConsoleTextStyle {
+    fn for_stderr() -> Option<Self> {
+        // SAFETY: The handle is borrowed from the process, and the buffer is
+        // read only after GetConsoleScreenBufferInfo initializes it.
+        unsafe {
+            let handle = GetStdHandle(STD_ERROR_HANDLE);
+            let mut info = MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
+            if handle.is_null()
+                || handle == INVALID_HANDLE_VALUE
+                || GetConsoleScreenBufferInfo(handle, info.as_mut_ptr()) == 0
+            {
+                return None;
+            }
+            let original = info.assume_init().wAttributes;
+            let foreground =
+                FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+            let background = (original >> 4) & foreground;
+            // Intensity without any RGB bits selects the console's dark gray.
+            if background == FOREGROUND_INTENSITY {
+                return None;
+            }
+            let attributes = (original & !foreground) | FOREGROUND_INTENSITY;
+            if SetConsoleTextAttribute(handle, attributes) == 0 {
+                return None;
+            }
+            Some(Self { handle, original })
+        }
+    }
+}
+
+impl Drop for ConsoleTextStyle {
+    fn drop(&mut self) {
+        // SAFETY: The process still owns this standard console handle.
+        unsafe { SetConsoleTextAttribute(self.handle, self.original) };
+    }
+}
+
+fn console_mode(stream: StdStream) -> Option<u32> {
     let std_id = match stream {
         StdStream::Stdin => STD_INPUT_HANDLE,
         StdStream::Stdout => STD_OUTPUT_HANDLE,
@@ -112,10 +192,10 @@ pub fn isatty(stream: StdStream) -> bool {
     unsafe {
         let h = GetStdHandle(std_id);
         if h.is_null() || h == INVALID_HANDLE_VALUE {
-            return false;
+            return None;
         }
         let mut mode = 0u32;
-        GetConsoleMode(h, &mut mode) != 0
+        (GetConsoleMode(h, &mut mode) != 0).then_some(mode)
     }
 }
 
@@ -222,6 +302,20 @@ pub fn lock_file_exclusive_nonblocking(file: &File) -> io::Result<bool> {
     }
     // SAFETY: Reading last Win32 error code immediately after `LockFileEx`.
     let code = unsafe { GetLastError() };
+    #[cfg(all(target_arch = "x86", feature = "legacy-win9x"))]
+    let code = if code == windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED {
+        // SAFETY: Win9x implements `LockFile` within the 32-bit range when
+        // `LockFileEx` is unavailable. Lock one byte beyond the FAT32 file size limit.
+        let rc =
+            unsafe { windows_sys::Win32::Storage::FileSystem::LockFile(handle, u32::MAX, 0, 1, 0) };
+        if rc != 0 {
+            return Ok(true);
+        }
+        // SAFETY: Read the error immediately after the failed `LockFile`.
+        unsafe { GetLastError() }
+    } else {
+        code
+    };
     if code == ERROR_LOCK_VIOLATION || code == ERROR_SHARING_VIOLATION {
         Ok(false)
     } else {
@@ -278,5 +372,14 @@ pub fn configure_detached_child(cmd: &mut Command) {
 
 /// Open `$ANIX_CTL` (`\\.\pipe\...` or file path) for writing a JSONL control frame.
 pub fn open_ctl_writer(path: &str) -> io::Result<File> {
-    OpenOptions::new().write(true).open(path)
+    let pipe_prefix = br"\\.\pipe\";
+    if path
+        .as_bytes()
+        .get(..pipe_prefix.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(pipe_prefix))
+    {
+        OpenOptions::new().write(true).open(path)
+    } else {
+        OpenOptions::new().append(true).open(path)
+    }
 }

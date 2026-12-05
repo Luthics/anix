@@ -511,7 +511,7 @@ struct TurnAccumulator {
     turn: ProviderTurn,
     last_delta_ts: Option<String>,
     in_dim_ansi: bool,
-    is_tty_stderr: bool,
+    ansi_stderr: bool,
     render_stderr: bool,
     text_stream_mode: TextStreamMode,
     wrote_stdout_direct: bool,
@@ -539,7 +539,7 @@ impl TurnAccumulator {
             turn: ProviderTurn::default(),
             last_delta_ts: None,
             in_dim_ansi: false,
-            is_tty_stderr: anix_os::isatty(anix_os::StdStream::Stderr),
+            ansi_stderr: anix_os::supports_ansi(anix_os::StdStream::Stderr),
             render_stderr: stream_to_stderr && stderr_mode == StderrMode::Auto,
             text_stream_mode,
             wrote_stdout_direct: false,
@@ -612,12 +612,19 @@ impl TurnAccumulator {
             return;
         }
         let mut err = io::stderr().lock();
-        if self.is_tty_stderr && !self.in_dim_ansi {
-            let _ = err.write_all(b"\x1b[2m");
-            self.in_dim_ansi = true;
+        if self.ansi_stderr {
+            if !self.in_dim_ansi {
+                let _ = err.write_all(b"\x1b[2m");
+                self.in_dim_ansi = true;
+            }
+            let _ = err.write_all(delta.as_bytes());
+            let _ = err.flush();
+        } else {
+            anix_os::with_native_stderr_style(|| {
+                let _ = err.write_all(delta.as_bytes());
+                let _ = err.flush();
+            });
         }
-        let _ = err.write_all(delta.as_bytes());
-        let _ = err.flush();
         stderr_tracker.note_bytes(delta.as_bytes());
     }
 

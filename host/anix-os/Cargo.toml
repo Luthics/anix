@@ -11,6 +11,9 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+legacy-win9x = []
+
 [dependencies]
 time.workspace = true
 uuid.workspace = true
@@ -19,4 +22,4 @@ uuid.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }

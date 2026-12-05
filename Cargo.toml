@@ -36,7 +36,7 @@ signal-hook = "0.3"
 thiserror = { version = "2", default-features = false }
 time = { version = "0.3", features = ["formatting", "parsing"] }
 toml = "0.8"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["gzip"] }
 uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

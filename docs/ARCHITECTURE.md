@@ -27,10 +27,11 @@ Ring 2: core/anix-transport    (#![no_std] + alloc)  ── Layer 2: Transport D
     ▼                                                      ▼
 Modern OS Mainline (`host/`)                         Isolated Platforms (`platforms/`)
   • host/anix-os        (POSIX / Win32 Layer 0)        • platforms/browser/  (WASM + fetch/DOM)
-  • host/anix-core      (Maildir / msh / pidfd /       • platforms/linux001/ (i386 a.out + COM1)
-                         kqueue / Win32)               • platforms/esp32c3/  (RISC-V bare-metal)
-  • host/msh · host/anix-providers · host/anix-tools   • platforms/capi/     (.so / .dylib / .dll)
-                                                       • Future: rtos / evm / win95
+  • host/anix-core      (Maildir / msh / pidfd /       • platforms/capi/     (.so / .dylib / .dll)
+                         kqueue / Win32)               • platforms/win9x/    (Win95/98/NT4/XP/Win7)
+  • host/msh · host/anix-providers · host/anix-tools   • platforms/linux001/ (i386 a.out + COM1)
+                                                       • platforms/esp32c3/  (RISC-V bare-metal)
+                                                       • Future: rtos / evm
 ```
 
 ## Layer 1 — Runtime Decoupling (`anix-kernel`)
@@ -40,6 +41,7 @@ Modern OS Mainline (`host/`)                         Isolated Platforms (`platfo
 - **Modern OS (`anix-core`)**: native event-driven loop (`pidfd`/`kqueue`/`WaitForMultipleObjects`, hooks, sandbox, tracer) backed by `anix-kernel` with zero polling degradation.
 - **Browser WASM (`platforms/browser`)**: genuine JS `async/await` event loop driving `AgentKernel::step(...)` with automatic unclosed-tail recovery and `from_wal` persistence.
 - **Embedded / RTOS (`platforms/esp32c3`, FreeRTOS, Embassy)**: tiny blocking or event-queue loop sleeping until `kernel.next_deadline_ms()`, zero `IrStream::clone()`, streaming WAL directly to UART/Flash.
+- **Legacy Windows (`platforms/win9x`)**: compiles `host/` binaries (`anix`, `msh`, `anix-provider`) for Win95 / Win98 / NT 4.0 / XP / Win7 via a freestanding C11 IAT shim (`win9x-compat.c`), opt-in `legacy-win9x` feature, `COMMAND.COM` / `cmd.exe` fallback, and native Win32 console attributes.
 - **Transactional VMs (EVM / zkVM)**: one transaction = one deterministic `kernel.step(event, block_ts_ms)` emitting `KernelEffect`s as event logs.
 
 ## Layer 2 — Transport Decoupling (`anix-transport`)
