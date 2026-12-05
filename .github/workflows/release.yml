@@ -608,6 +608,21 @@ jobs:
           $binDir = (& ./packaging/legacy-windows/build.ps1 @buildArgs | Select-Object -Last 1).Trim()
           if ($LASTEXITCODE -ne 0) { throw "legacy Windows build failed" }
 
+          if ('${{ matrix.legacy_target }}' -eq 'Win9x') {
+            $objdump = Join-Path (Split-Path -Parent $env:WIN9X_CLANG) 'i686-w64-mingw32-objdump.exe'
+            $forbidden = @('CreateJobObjectW', 'AssignProcessToJobObject', 'TerminateJobObject', 'SystemFunction036', 'SetFilePointerEx')
+            foreach ($exe in @('anix.exe', 'msh.exe', 'anix-provider.exe')) {
+              $imports = & $objdump -p "$binDir/$exe" | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "objdump failed on $exe" }
+              foreach ($sym in $forbidden) {
+                if ($imports -match "\b$sym\b") {
+                  throw "Win9x binary $exe unexpectedly imports $sym directly"
+                }
+              }
+            }
+            Write-Host "Verified Win9x IAT shims on anix.exe, msh.exe, and anix-provider.exe"
+          }
+
           $dirName = "anix-$($env:TAG)-${{ matrix.archive_suffix }}"
           $stage = Join-Path "dist" $dirName
           New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/libexec/anix", "artifacts" | Out-Null

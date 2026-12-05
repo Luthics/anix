@@ -105,6 +105,9 @@ if ($Target -eq 'Win7') {
         '--cfg=getrandom_backend="windows_legacy"'
     )
     if ($Target -eq 'Win9x') {
+        # Keep release builds non-LTO on Win9x so lld-link loads win9x-compat.obj
+        # ahead of lazy import archive extraction from windows.0.52.0.lib.
+        $buildEnvironment['CARGO_PROFILE_RELEASE_LTO'] = 'false'
         $compatibilityObject = Get-Win9xLinkObject -Compiler $Win9xCompiler `
             -Prebuilt $Win9xCompatibilityObject -BuildDirectory $buildEnvironment['CARGO_TARGET_DIR']
         $rustTarget = 'i586-rust9x-windows-msvc'
