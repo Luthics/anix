@@ -100,6 +100,14 @@ pub fn run_full_compaction(
         stderr_tracker.writeln_line(&format!("[anix] compacting context ({reason})..."));
     }
 
+    let mut start_fields = Map::new();
+    start_fields.insert("reason".into(), Value::String(reason.to_owned()));
+    start_fields.insert(
+        "model".into(),
+        Value::String(cfg.compact_model_ref().to_owned()),
+    );
+    tracer.emit_event("compact_start", start_fields);
+
     let compact_ir = build_toolless_ir(cfg, current_messages.to_vec());
 
     let (summary, compact_usage) = if let Some(ref bin_spec) = cfg.compact.bin {

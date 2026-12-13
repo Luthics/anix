@@ -2806,11 +2806,28 @@ for raw in sys.stdin:
             );
         }
     }
-    // Compaction trace event must include updated post-compact `context` watermark.
-    let cmp_ev = events
+    // Compaction must emit `compact_start` before `compact`, and `compact` must include
+    // the updated post-compact `context` watermark.
+    let cmp_start_idx = events
         .iter()
-        .find(|e| e.event_type == "compact")
+        .position(|e| e.event_type == "compact_start")
+        .expect("expected compact_start trace event");
+    assert_eq!(
+        events[cmp_start_idx]
+            .fields
+            .get("reason")
+            .and_then(Value::as_str),
+        Some("Anix-Control: compact")
+    );
+    let cmp_idx = events
+        .iter()
+        .position(|e| e.event_type == "compact")
         .expect("expected compact trace event");
+    assert!(
+        cmp_start_idx < cmp_idx,
+        "compact_start must precede compact event"
+    );
+    let cmp_ev = &events[cmp_idx];
     let ctx = cmp_ev
         .fields
         .get("context")

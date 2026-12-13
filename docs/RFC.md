@@ -409,7 +409,7 @@ strict = false
 ### 8.4 结构化 Trace 线协议（`--trace-fd=<N>` / `ANIX_TRACE_FD=<N>` / `journal.sock`）
 
 * 显式激活、非阻塞、遇 `EPIPE` 静默关闭；公共信封含 `v`、`ts`、`pid`、`ppid`、`agent`、`type`。
-* 核心事件：`run_start`（含 `session_id`/`provider`/`model`/`shell`/`output`/`fresh_session`/`inbox_mode`/`leaf_id?`）、`cycle_start`（含 `cycle_id`/`source`/`message_ids?`/`start_turn_id`）、`llm_request_start`、`llm_response`、`provider_error`、`provider_fallback`、`tool_start`、`tool_end`、`hold_started`、`hold_released`、`hold_expired`、`compact`（含 `checkpoint_node_id?`/`leaf_id?`）、`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）、`cycle_end`（严格提交屏障，含 `leaf_id?`/`message_ids?`）、`idle`（含 `active_holds`）、`warning`、`error`、`run_end`（含 `leaf_id?`）。
+* 核心事件：`run_start`（含 `session_id`/`provider`/`model`/`shell`/`output`/`fresh_session`/`inbox_mode`/`leaf_id?`）、`cycle_start`（含 `cycle_id`/`source`/`message_ids?`/`start_turn_id`）、`llm_request_start`、`llm_response`、`provider_error`、`provider_fallback`、`tool_start`、`tool_end`、`hold_started`、`hold_released`、`hold_expired`、`compact_start`（含 `reason`/`model`）、`compact`（含 `checkpoint_node_id?`/`leaf_id?`）、`fold`（含 `node_id?`/`parent_id?`/`fold_usage?`）、`cycle_end`（严格提交屏障，含 `leaf_id?`/`message_ids?`）、`idle`（含 `active_holds`）、`warning`、`error`、`run_end`（含 `leaf_id?`）。
 
 ---
 
