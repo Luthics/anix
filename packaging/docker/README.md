@@ -4,10 +4,10 @@ Multi-architecture OCI runtime image (`linux/amd64`, `linux/arm64`) packaging th
 
 ## Run One-Shot
 
-Replace `vX.Y.Z` with a published release tag (e.g. `v0.0.14`). Set `OPENAI_API_KEY` and `ANIX_MODEL` (as `<provider>/<model>`):
+Replace `vX.Y.Z` with a published release tag (e.g. `v0.0.15`). Set `OPENAI_API_KEY` and `ANIX_MODEL` (as `<provider>/<model>`):
 
 ```sh
-image=ghcr.io/luthics/anix-runtime:v0.0.14
+image=ghcr.io/luthics/anix-runtime:v0.0.15
 config=/usr/share/anix/examples/config.toml
 agent=/usr/share/anix/examples/bash.agent
 
@@ -40,7 +40,7 @@ Pass your own `.agent` or `--config` bind-mounted readable by UID/GID `10001`. F
 Place the matching `anix-<version>-<target>.tar.gz` release archive in `artifacts/`, then build and run the offline Mock Provider smoke test:
 
 ```sh
-version=v0.0.14
+version=v0.0.15
 docker buildx build -f packaging/docker/Dockerfile --load \
   --build-arg "ANIX_VERSION=$version" -t anix-runtime:local .
 bash packaging/docker/smoke.sh anix-runtime:local
